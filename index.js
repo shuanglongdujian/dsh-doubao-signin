@@ -1,0 +1,1250 @@
+/**
+ * dsh-doubao-signin —— Host 半身。
+ *
+ * 双入口统一架构：
+ * 1. DeepSeek Harness 插件：
+ *    - 模型选择器（provider: `doubao`）接入全部 15 个豆包模型（真逐字流式、默认无痕）；
+ *    - Agent 工具：`doubao_login` / `doubao_chat` / `doubao_checkin` / `doubao_status` / `doubao_quota` / `doubao_accounts`；
+ *    - 设置页卡片路由（`/plugins/dsh-doubao-signin/*`）。
+ * 2. 本机 OpenAI + Anthropic 兼容反代网关（`127.0.0.1:8793`）：
+ *    - `/v1/models`、`/v1/chat/completions`、`/v1/messages` 直接反代豆包模型，供外部软件使用；
+ *    - 既可在 DSH 内随插件开启，也可通过 `npm run gateway` 独立启动。
+ *
+ * 本文件不 import 任何 `@deepseek-ai/*`：第三方插件跑在 profile 的 node_modules，
+ * 那里没有核心包，一切交互走 `ctx` 服务面。
+ *
+ * @module dsh-doubao-signin
+ */
+import fs from 'node:fs'
+import path from 'node:path'
+import os from 'node:os'
+import { findClient, listTargets, runCheckin } from './src/checkin.js'
+import { loadCredentials, loginWithBrowser, credentialsPath, resolveCookieHeader, readAccountCookies } from './src/login.js'
+import { CREATIVE_MODELS, MODELS } from './src/protocol.js'
+import { createDoubaoEngine, parseModelMode, resolveDoubaoModel } from './src/doubao-engine.js'
+import { ClientSigner } from './src/signer.js'
+import { parseQuotaSummary, renderQuota, QUOTA_PATH } from './src/quota.js'
+import { buildDirectQuery, directPostJson, installSystemCaCertificates } from './src/direct.js'
+import { invalidateDiscovery, refreshDiscovery } from './src/discovery.js'
+import { identityFromFingerprint } from './src/browser-fingerprint.js'
+import { findClientIdentity, toIdentity } from './src/identity.js'
+import { registerQuotaRoute } from './src/routes.js'
+import { createDoubaoAdapter, PROVIDER } from './src/doubao-adapter.js'
+import { createOpenAIGateway } from './src/openai-gateway.js'
+import { createMediaStudio, defaultJobsPath } from './src/media-jobs.js'
+import { downloadMediaToLocal, extractMediaFromMessageList, LATEST_MESSAGELIST_PATH, mediaKindForPath } from './src/media.js'
+import { notifyMediaEvent } from './src/notify.js'
+import {
+  accountCookieHeader,
+  addAccount,
+  listEnabledAccounts,
+  loadPool,
+  markAccountFailed,
+  markAccountOk,
+  pickAccount,
+  savePool,
+} from './src/account-pool.js'
+import { runAutoCheckin, loadAutoCheckinState } from './src/auto-checkin.js'
+
+/** Cordis 插件名。 */
+export const name = 'doubao-signin'
+
+/** 唯一硬依赖：tools（工具）和 llm（让豆包模型出现在模型选择器）。 */
+export const inject = ['tools', 'llm']
+
+/** 默认配置；patch 里的 config 会逐项覆盖。 */
+export const DEFAULTS = {
+  cdpPort: 9222,
+  relaunchClient: false,
+  exePath: '',
+  defaultModel: 'doubao',
+  timeoutMs: 180_000,
+  /** 轮间最小间隔（毫秒）。 */
+  minIntervalMs: 1500,
+  /** 风控熔断冷却（毫秒）。 */
+  riskCooldownMs: 10 * 60_000,
+  /** 直连优先：健康账号先直连；710022004 风控优先走独立浏览器中转（不依赖也不打开豆包桌面软件）。 */
+  directFirst: true,
+  /** 是否允许在直连失败后拉起/借助豆包桌面客户端 CDP 页面中继（默认 false，避免选豆包模型自动弹出桌面软件）。 */
+  allowBridgeFallback: false,
+  /** 每日自动签到（启动后延迟 autoCheckinDelayMs 跑一次；今天跑过就跳过）。 */
+  autoCheckin: true,
+  /** 自动签到启动延迟（毫秒）。 */
+  autoCheckinDelayMs: 30_000,
+  /** 多账号池：凭据失效时自动换下一个账号。 */
+  accountFailover: true,
+  /** 全部 15 个模型始终可见（含工作面模型）。 */
+  includeWorkModels: true,
+  /** 暂不在选择器与网关默认暴露「本地（:local）」模式（需开启时在配置里设为 true）。 */
+  includeLocalModels: false,
+  /**
+   * 无痕对话模式（默认 true，账号不留对话记录）：
+   * - 对话面模型走 `/samantha/chat/completion` (`memory_type=2`)，服务端不建档；
+   * - 工作面模型走 `/chat/completion` 并于流结束后自动调 `/im/conversation/batch_del_user_conv` 删除会话；
+   * - 标题请求全部本地拦截生成，不发往豆包。
+   */
+  ephemeral: true,
+  /** 服务端真会话（仅在 ephemeral: false 时生效）。 */
+  statefulChat: false,
+  /** 本机 OpenAI / Anthropic 兼容反代网关开关（供 Cursor / Cherry Studio / Claude Code 等外部软件直连）。 */
+  openaiGatewayEnabled: false,
+  openaiGatewayPort: 8793,
+  openaiGatewayKey: '',
+  openaiGatewayModelIds: [],
+  /** 媒体生成与消费保护配置（借鉴 dsh-jimeng 四重闸门与 dsh-video-gen-plugin 异步宽限策略）。 */
+  allowSpend: true,
+  allowVideoSpend: true,
+  minCreditsToKeep: 0,
+  videoWaitGraceMs: 120_000,
+  mediaOutputDir: '',
+  downloadSelectorMedia: true,
+  persistJobs: true,
+  notifyDesktop: true,
+  notifyWebhookUrl: '',
+  notifyMinDurationMs: 30_000,
+  fallbackImageBaseUrl: '',
+  fallbackImageModel: '',
+  fallbackImageApiKey: '',
+}
+
+/** 聊天工具的参数 JSON Schema（隐式根对象，逐属性写 required）。 */
+const CHAT_PARAMETERS = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    prompt: { type: 'string', description: '要发送的内容。' },
+    system: { type: 'string', description: '系统设定，会以「[系统设定]」前缀拼进 prompt。' },
+    model: {
+      type: 'string',
+      enum: [...Object.keys(CREATIVE_MODELS), ...Object.keys(MODELS)],
+      description: `模型，默认 ${DEFAULTS.defaultModel}。doubao-image / doubao-video 为生图/生视频直达模型；其余为豆包云端模型。`,
+    },
+    mode: {
+      type: 'string',
+      enum: ['cloud', 'local'],
+      description: '运行模式：cloud（豆包云端能力）或 local（专注调本机工具操控电脑）。',
+    },
+    reasoningEffort: {
+      type: 'string',
+      enum: ['low', 'medium', 'high', 'xhigh', 'max'],
+      description: '思考深度档位（部分模型支持）。',
+    },
+    ephemeral: {
+      type: 'boolean',
+      description: '是否开启无痕模式（不在豆包账号留下对话记录）。默认跟随插件配置（true）。',
+    },
+    tools: {
+      type: 'array',
+      description: 'OpenAI 风格 tools 数组；用 <tool_call> 文本协议仿真后解析回 toolCalls。',
+      items: { type: 'object', additionalProperties: true },
+    },
+    timeoutMs: { type: 'integer', description: `超时毫秒数，默认 ${DEFAULTS.timeoutMs}。` },
+  },
+  required: ['prompt'],
+}
+
+/** 聊天工具的返回 schema。 */
+const CHAT_OUTPUT = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    text: { type: 'string' },
+    model: { type: 'string' },
+    thinking: { type: 'string' },
+    toolCalls: { type: 'array', items: { type: 'object', additionalProperties: true } },
+    media: { type: 'array', items: { type: 'object', additionalProperties: true } },
+    unknownFrames: { type: 'integer' },
+    notes: { type: 'array', items: { type: 'string' } },
+  },
+  required: ['text', 'model', 'notes'],
+}
+
+/** 签到工具的参数 schema。 */
+const CHECKIN_PARAMETERS = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    dryRun: { type: 'boolean', description: '只判定状态、不点击。第一次用请先跑这个。' },
+    relaunchClient: { type: 'boolean', description: '端口没开时是否重启客户端。' },
+    exePath: { type: 'string', description: '显式指定客户端可执行文件，跳过自动发现。' },
+    timeoutMs: { type: 'integer', description: '等待签到页就绪的毫秒数，默认 25000。' },
+  },
+}
+
+/** 签到工具的返回 schema。 */
+const CHECKIN_OUTPUT = {
+  type: 'object',
+  additionalProperties: true,
+  properties: {
+    ok: { type: 'boolean' },
+    state: { type: 'string' },
+    message: { type: 'string' },
+  },
+  required: ['ok', 'state', 'message'],
+}
+
+/** 状态工具的参数 schema。 */
+const STATUS_PARAMETERS = { type: 'object', additionalProperties: false, properties: {} }
+
+/** 状态工具的返回 schema。 */
+const STATUS_OUTPUT = {
+  type: 'object',
+  additionalProperties: true,
+  properties: {
+    clientFound: { type: 'boolean' },
+    summary: { type: 'string' },
+  },
+  required: ['clientFound', 'summary'],
+}
+
+/**
+ * 取一个能用的 logger（兼容对象形态与工厂形态，缺服务时退回 console）。
+ * @param {object} ctx - Cordis 上下文。
+ * @returns {{info: Function, warn: Function, error: Function}} logger。
+ */
+function makeLogger(ctx) {
+  let raw
+  try {
+    raw = ctx?.logger
+  } catch {
+    raw = undefined
+  }
+  if (raw && typeof raw.info === 'function') {
+    return { info: raw.info.bind(raw), warn: raw.warn?.bind(raw) ?? raw.info, error: raw.error?.bind(raw) ?? raw.info }
+  }
+  if (typeof raw === 'function') {
+    try {
+      const sub = raw('doubao')
+      if (sub && typeof sub.info === 'function') {
+        return { info: sub.info.bind(sub), warn: sub.warn?.bind(sub) ?? sub.info, error: sub.error?.bind(sub) ?? sub.info }
+      }
+    } catch {
+      // 工厂调用失败落回 console
+    }
+  }
+  return { info: console.info, warn: console.warn, error: console.error }
+}
+
+/**
+ * 挂载插件。
+ * @param {object} ctx - Cordis 上下文。
+ * @param {object} [rawConfig] - patch 提供的配置，缺项用 DEFAULTS 补。
+ * @returns {Promise<void>} 注册完成。
+ */
+export async function apply(ctx, rawConfig = {}) {
+  installSystemCaCertificates()
+  const debugSink = (() => {
+    try {
+      if (process.env.DSH_DOUBAO_DEBUG !== '1') return null
+      const home = process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh')
+      const file = path.join(home, 'doubao-signin-debug.log')
+      return message => fs.appendFileSync(file, `${new Date().toISOString()} ${message}\n`, { encoding: 'utf8' })
+    } catch {
+      return null
+    }
+  })()
+  debugSink?.(`apply entered, pid=${process.pid}`)
+
+  const config = { ...DEFAULTS, ...rawConfig }
+  const logger = makeLogger(ctx)
+  const log = (...args) => {
+    debugSink?.(args.map(a => String(a)).join(' '))
+    try {
+      logger.info(...args)
+    } catch {
+      // 日志失败不影响工具本身
+    }
+  }
+
+  let signer = null
+  let gatewayListening = false
+  let identityCache
+
+  const getIdentity = () => {
+    if (identityCache !== undefined) return identityCache
+    const probe = findClientIdentity()
+    identityCache = probe.found ? { found: true, identity: toIdentity(probe.info), source: probe.dir } : { found: false }
+    return identityCache
+  }
+
+  const ensureSigner = async () => {
+    if (signer?.conn) return signer
+    signer = new ClientSigner({
+      port: config.cdpPort,
+      exePath: config.exePath || undefined,
+      relaunchClient: config.relaunchClient,
+      log,
+    })
+    await signer.connect()
+    return signer
+  }
+
+  const cookieSource = async () => resolveCookieHeader({
+    fromClient: async () => {
+      const client = await ensureSigner()
+      return client.cookieHeader()
+    },
+    fromPool: () => {
+      const picked = pickAccount(listEnabledAccounts())
+      if (!picked) return undefined
+      const header = accountCookieHeader(picked)
+      return header ? { header, source: 'pool', account: picked, ready: true } : undefined
+    },
+  })
+
+  const fetchQuotaSummary = async signal => {
+    const cookie = await cookieSource().catch(() => ({ header: '', source: 'none', ready: false }))
+    let payload
+    if (cookie.header) {
+      const probe = getIdentity()
+      const query = probe.found
+        ? buildDirectQuery(probe.identity)
+        : `aid=582478&device_platform=web&_t=${Date.now()}`
+      const res = await fetch(`https://www.doubao.com${QUOTA_PATH}?${query}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/plain, */*',
+          origin: 'https://www.doubao.com',
+          referer: 'https://www.doubao.com/chat/',
+          cookie: cookie.header,
+          'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36',
+        },
+        body: '{}',
+        signal: signal ?? AbortSignal.timeout(20_000),
+      })
+      if (!res.ok) throw new Error(`额度端点 HTTP ${res.status}`)
+      payload = await res.json()
+    } else {
+      const client = await ensureSigner()
+      payload = await client.getQuota(signal)
+    }
+    const parsed = parseQuotaSummary(payload)
+    if (!parsed) {
+      return {
+        ok: false,
+        summary: '额度端点返回了无法解析的结构（可能协议改版）。原始片段: '
+          + JSON.stringify(payload).slice(0, 300),
+      }
+    }
+    return {
+      ok: true,
+      total: parsed.total,
+      windows: parsed.windows,
+      source: cookie.source,
+      summary: renderQuota(parsed.windows, parsed.total),
+    }
+  }
+
+  const readCheckinStatus = async () => {
+    const cookie = await cookieSource().catch(() => ({ header: '' }))
+    if (!cookie.header) {
+      return { ok: false, state: 'unlogged', message: '没有登录凭据。先扫码登录，再查签到状态。' }
+    }
+    const { querySigninStatus } = await import('./src/signin-status.js')
+    return querySigninStatus(cookie.header)
+  }
+
+  // —— 统一核心引擎 ——
+  const engine = createDoubaoEngine({
+    config,
+    getIdentity,
+    cookieSource,
+    ensureSigner,
+    log,
+  })
+
+  // —— 专业生图 / 生视频媒体工作室（工具、MCP、画廊与反代网关共享） ——
+  const mediaStudio = createMediaStudio({
+    engine,
+    checkQuota: () => fetchQuotaSummary(AbortSignal.timeout(15_000)),
+    resolveCookie: () => cookieSource(),
+    checkConversationMedia: async cid => {
+      const cookie = await cookieSource().catch(() => ({ header: '' }))
+      const id = getIdentity()?.identity ?? identityFromFingerprint()
+      const res = await directPostJson({
+        path: LATEST_MESSAGELIST_PATH,
+        body: { request_list: [{ conversation_id: String(cid), message_index: 0, count: 20 }] },
+        identity: id,
+        getCookie: async () => cookie.header,
+        signal: AbortSignal.timeout(15_000),
+      })
+      if (!res?.ok || !res?.data) return { media: [], pending: true }
+      return extractMediaFromMessageList(res.data, String(cid))
+    },
+    onNotify: ev => notifyMediaEvent(ev, {
+      desktop: config.notifyDesktop !== false && !process.env.NODE_TEST_CONTEXT,
+      webhookUrl: config.notifyWebhookUrl,
+      minDurationMs: config.notifyMinDurationMs,
+    }),
+    jobsFile: config.persistJobs !== false ? defaultJobsPath() : false,
+    config,
+  })
+
+  // —— LLM provider：让豆包模型进入 DSH 选择器 ——
+  const adapter = createDoubaoAdapter({
+    config,
+    engine,
+    mediaStudio,
+    downloadMedia: async (url, dlOpts) => {
+      const cookie = await cookieSource().catch(() => ({ header: '' }))
+      const id = getIdentity()?.identity ?? identityFromFingerprint()
+      return downloadMediaToLocal(url, {
+        ...dlOpts,
+        ...(config.mediaOutputDir ? { outputDir: config.mediaOutputDir } : {}),
+        cookieHeader: cookie.header,
+        userAgent: id?.userAgent,
+      })
+    },
+    log,
+  })
+  try {
+    const releaseAdapter = ctx.llm.registerAdapter([PROVIDER], adapter)
+    ctx.effect(() => () => releaseAdapter(), 'doubao: llm adapter')
+    log('LLM provider 已注册: ' + PROVIDER + '（' + Object.keys(MODELS).length + ' 个模型进入选择器，无痕=' + (config.ephemeral !== false) + '）')
+  } catch (error) {
+    log('LLM provider 注册失败（工具仍可用）: ' + error.message)
+  }
+
+  // —— 本机 OpenAI / Anthropic 兼容反代网关 ——
+  if (config.openaiGatewayEnabled === true) {
+    ctx.effect(() => {
+      const port = config.openaiGatewayPort
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        log('反代网关未启动：openaiGatewayPort 必须是 1 到 65535 的整数。')
+        return
+      }
+      const key = process.env.DOUBAO_GATEWAY_KEY ?? config.openaiGatewayKey ?? ''
+      let server
+      try {
+        server = createOpenAIGateway({
+          engine,
+          mediaStudio,
+          key,
+          modelIds: config.openaiGatewayModelIds,
+          includeWorkModels: config.includeWorkModels !== false,
+          includeLocalModels: config.includeLocalModels !== false,
+          timeoutMs: config.timeoutMs,
+        })
+      } catch (error) {
+        log('反代网关未启动：' + error.message)
+        return
+      }
+      server.on('error', error => {
+        gatewayListening = false
+        log('反代网关监听失败：' + (error.code ?? error.name))
+      })
+      server.listen(port, '127.0.0.1', () => {
+        gatewayListening = true
+        log(`豆包反代网关已启动：OpenAI http://127.0.0.1:${port}/v1 | Anthropic http://127.0.0.1:${port}${key ? '' : '（仅本机回环免密）'}`)
+      })
+      return () => {
+        gatewayListening = false
+        server.close()
+        server.closeAllConnections?.()
+      }
+    }, 'doubao: OpenAI/Anthropic gateway')
+  }
+
+  // —— doubao_accounts：账号池管理 ——
+  ctx.tools.register({
+    name: 'doubao_accounts',
+    description:
+      '管理豆包账号池：列出账号与各自的额度、启用或停用某个账号。'
+      + '多个账号时，聊天和额度查询会自动用剩余额度最多的那个；'
+      + '某个账号凭据失效时会自动换下一个。加账号用 doubao_login（带 label 参数）。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'enable', 'disable'],
+          description: 'list=看账号池（默认）；enable/disable=启用或停用某个账号。',
+        },
+        accountId: { type: 'string', description: 'enable/disable 时指定账号 id。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: true,
+        properties: {
+          ok: { type: 'boolean' },
+          summary: { type: 'string' },
+        },
+        required: ['ok', 'summary'],
+      },
+      render(_args, value) {
+        return [{ type: 'text', text: value.summary }]
+      },
+    },
+    timeoutMs: 60_000,
+    isConcurrencySafe: () => true,
+    presentCall() {
+      return { card: 'generic', title: '豆包账号池', kind: 'other', rawInput: {} }
+    },
+    async execute(args) {
+      const pool = loadPool()
+      if (args.action === 'enable' || args.action === 'disable') {
+        const a = pool.accounts.find(x => x.id === args.accountId)
+        if (!a) return { ok: false, summary: `没有这个账号: ${args.accountId}` }
+        if (args.action === 'enable') {
+          a.enabled = true
+          a.disabledReason = null
+        } else {
+          a.enabled = false
+          a.disabledReason = '用户停用'
+        }
+        savePool(pool)
+        return { ok: true, summary: `账号 ${a.label ?? a.id} 已${args.action === 'enable' ? '启用' : '停用'}` }
+      }
+
+      const rows = []
+      for (const a of pool.accounts) {
+        let quota = a.quota ?? null
+        const header = accountCookieHeader(a)
+        if (header) {
+          try {
+            const res = await fetch(`https://www.doubao.com${QUOTA_PATH}?aid=497858&device_platform=web&_t=${Date.now()}`, {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json', accept: 'application/json, text/plain, */*',
+                origin: 'https://www.doubao.com', referer: 'https://www.doubao.com/chat/',
+                'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36',
+                cookie: header,
+              },
+              body: '{}',
+              signal: AbortSignal.timeout(15_000),
+            })
+            if (res.ok) {
+              const parsed = parseQuotaSummary(await res.json())
+              if (parsed) {
+                quota = { total: parsed.total, windows: parsed.windows.length }
+                markAccountOk(a.id, quota)
+              }
+            }
+          } catch (error) {
+            markAccountFailed(a.id, error.message, false)
+          }
+        }
+        rows.push(
+          `  ${a.label ?? a.id}  ${a.enabled === false ? '(已停用)' : ''}  `
+          + `剩余额度 ${quota?.total ?? '未知'}  ${a.lastError ? '上次错误: ' + a.lastError : ''}`,
+        )
+      }
+      const auto = loadAutoCheckinState()
+      const summary = [
+        `账号池（${pool.accounts.length} 个）:`,
+        ...(rows.length ? rows : ['  （空）—— 用 doubao_login 扫码登录一个账号']),
+        `自动签到: ${auto.enabled ? '开' : '关'} | 上次跑: ${auto.lastDate ?? '从未'}`,
+      ].join('\n')
+      return { ok: true, summary }
+    },
+  })
+
+  // —— doubao_login：浏览器扫码登录 ——
+  ctx.tools.register({
+    name: 'doubao_login',
+    description:
+      '打开浏览器扫码登录豆包（用抖音 App 扫），把会话 cookie 保存到本机，'
+      + '之后聊天/额度/签到都用这份凭据。**不需要安装豆包桌面客户端**。'
+      + '重复调用会复用同一个浏览器目录，通常免扫码。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        timeoutMs: { type: 'integer', description: '等待扫码的毫秒数，默认 180000（3 分钟）。' },
+        browserPath: { type: 'string', description: '显式指定 Chrome/Edge 路径，缺省自动发现。' },
+        dryRun: { type: 'boolean', description: '只看当前登录态、不拉起浏览器。' },
+        label: {
+          type: 'string',
+          description: '把这个登录存成独立的账号（多账号池用）。留空则用默认账号。',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: true,
+        properties: {
+          ok: { type: 'boolean' },
+          message: { type: 'string' },
+          cookieCount: { type: 'integer' },
+        },
+        required: ['ok', 'message'],
+      },
+      render(_args, value) {
+        const out = [`${value.ok ? '✓' : '✗'} ${value.message}`]
+        if (value.path) out.push(`  凭据: ${value.path}`)
+        if (value.cookieCount) out.push(`  cookie 数: ${value.cookieCount}`)
+        if (value.missingCore?.length) out.push(`  缺: ${value.missingCore.join(', ')}`)
+        return [{ type: 'text', text: out.join('\n') }]
+      },
+    },
+    timeoutMs: 240_000,
+    isConcurrencySafe: () => false,
+    presentCall(args) {
+      return { card: 'generic', title: args.dryRun ? '豆包登录状态' : '豆包扫码登录', kind: 'other', rawInput: args }
+    },
+    async execute(args) {
+      if (args.dryRun === true) {
+        const saved = loadCredentials()
+        if (!saved) {
+          return { ok: false, message: `尚未登录。没有找到 ${credentialsPath()}。去掉 dryRun 再调用即可拉起扫码。` }
+        }
+        return {
+          ok: true,
+          message: `已登录（保存于 ${saved.savedAt}，${saved.cookies.length} 个 cookie）`,
+          path: credentialsPath(),
+          cookieCount: saved.cookies.length,
+        }
+      }
+      const progress = []
+      const accountId = args.label
+        ? args.label.replace(/[^\w.-]+/g, '_').replace(/^_+|_+$/g, '') || ('acct-' + Date.now())
+        : undefined
+      const result = await loginWithBrowser({
+        timeoutMs: args.timeoutMs ?? 180_000,
+        browserPath: args.browserPath || undefined,
+        accountId,
+        onProgress: msg => progress.push(msg),
+      })
+      if (result.ok) {
+        engine.circuit.reset()
+        log('doubao_login 扫码登录成功，已自动解除风控冷却')
+        if (accountId) {
+          const pairs = readAccountCookies(accountId)
+          if (pairs.length) {
+            addAccount({ label: args.label, cookies: pairs, dirName: accountId })
+            result.message += `（已加入账号池：${args.label}）`
+          }
+        }
+      }
+      return { ...result, ...(progress.length ? { progress } : {}) }
+    },
+  })
+
+  // —— doubao_chat：统一引擎聊天工具 ——
+  ctx.tools.register({
+    name: 'doubao_chat',
+    description:
+      '向豆包发一次对话，返回回答文本（默认无痕模式，不在账号留下记录；支持全部 15 个模型与 <tool_call> 仿真）。'
+      + '优先使用本机凭据直连，遇到风控时自动降级到豆包电脑版客户端签名中继。',
+    parameters: CHAT_PARAMETERS,
+    output: {
+      schema: CHAT_OUTPUT,
+      render(_args, value) {
+        const blocks = [{ type: 'text', text: value.text || '(上游没有返回文本)' }]
+        if (value.toolCalls?.length) {
+          const names = value.toolCalls.map(c => c?.function?.name ?? '?').join(', ')
+          blocks.push({ type: 'text', text: `\n[工具调用 ${value.toolCalls.length} 个] ${names}` })
+        }
+        if (value.notes?.length) blocks.push({ type: 'text', text: `\n[说明] ${value.notes.join('；')}` })
+        return blocks
+      },
+    },
+    timeoutMs: config.timeoutMs + 30_000,
+    isConcurrencySafe: () => false,
+    presentCall(args) {
+      return {
+        card: 'generic',
+        title: `豆包 · ${args.model ?? config.defaultModel}`,
+        kind: 'other',
+        rawInput: { prompt: args.prompt?.slice(0, 200), system: args.system },
+      }
+    },
+    async execute(args, exec) {
+      const requestedModel = args.model ?? config.defaultModel
+      const parsedModel = parseModelMode(requestedModel)
+      const model = parsedModel.baseModel ?? resolveDoubaoModel(requestedModel)
+      if (!model) {
+        throw new Error(`未知模型: ${requestedModel}。可用: ${Object.keys(MODELS).join(', ')}`)
+      }
+
+      const ac = new AbortController()
+      const budget = args.timeoutMs ?? config.timeoutMs
+      const timer = setTimeout(() => ac.abort(new Error('doubao_chat 超时')), budget)
+      const onAbort = () => ac.abort(new Error('调用方取消'))
+      exec?.signal?.addEventListener('abort', onAbort, { once: true })
+
+      try {
+        const res = await engine.chatOnce({
+          model,
+          executionMode: args.mode ?? parsedModel.mode,
+          system: args.system,
+          messages: [{ role: 'user', content: args.prompt }],
+          tools: args.tools,
+          reasoningEffort: args.reasoningEffort,
+          ephemeral: args.ephemeral,
+          timeoutMs: budget,
+          signal: ac.signal,
+        })
+        return {
+          text: res.text,
+          model: res.model,
+          ...(res.thinking ? { thinking: res.thinking } : {}),
+          ...(res.toolCalls?.length ? { toolCalls: res.toolCalls } : {}),
+          ...(res.media?.length ? { media: res.media } : {}),
+          unknownFrames: res.unknownFrames,
+          notes: res.notes,
+        }
+      } finally {
+        clearTimeout(timer)
+        exec?.signal?.removeEventListener('abort', onAbort)
+      }
+    },
+  })
+
+  // —— doubao_checkin：每日签到 ——
+  ctx.tools.register({
+    name: 'doubao_checkin',
+    description:
+      '领取豆包「天天领额度」的每日签到（平日 200 额度，周一翻倍）。'
+      + '**只能在豆包电脑版客户端点真实按钮**——网页会话代签会返回 710010702 并作废当天额度，本工具绝不盲试接口。'
+      + 'dryRun: true 时用 Cookie 只读查询今天的签到状态。',
+    parameters: CHECKIN_PARAMETERS,
+    output: {
+      schema: CHECKIN_OUTPUT,
+      render(_args, value) {
+        const icon = value.ok ? '✓' : '✗'
+        const out = [`${icon} [${value.state}] ${value.message}`]
+        if (value.before) {
+          out.push(`  签到前: canSign=${value.before.canSign} 按钮=${JSON.stringify(value.before.buttonLabels ?? [])}`)
+        }
+        if (value.after && typeof value.after === 'object') {
+          out.push(`  签到后: canSign=${value.after.canSign} rewarded=${value.after.rewarded}`)
+        }
+        if (value.client) out.push(`  客户端: ${value.client}`)
+        return [{ type: 'text', text: out.join('\n') }]
+      },
+    },
+    timeoutMs: 120_000,
+    isConcurrencySafe: () => false,
+    presentCall(args) {
+      return {
+        card: 'generic',
+        title: args.dryRun ? '豆包签到（只看状态）' : '豆包每日签到',
+        kind: 'other',
+        rawInput: args,
+      }
+    },
+    async execute(args) {
+      if (args.dryRun === true) return readCheckinStatus()
+
+      try {
+        await findClient(args.exePath || config.exePath || undefined)
+      } catch {
+        return {
+          ok: false,
+          state: 'client_required',
+          message:
+            '签到只能在豆包电脑版客户端点真实按钮：网页会话代签会返回 710010702，'
+            + '并且会把你今天的签到机会作废（实测，不可补救）。'
+            + '请安装并登录豆包电脑版，然后我可以通过 CDP 帮你点按钮；'
+            + '或你自己去客户端点一下「免费领额度」。想先看今天签没签，用 dryRun: true。',
+        }
+      }
+      return runCheckin({
+        port: config.cdpPort,
+        exePath: args.exePath || config.exePath || undefined,
+        dryRun: false,
+        relaunchClient: args.relaunchClient ?? config.relaunchClient,
+        timeoutMs: args.timeoutMs ?? 25_000,
+      })
+    },
+  })
+
+  // —— doubao_status：只读环境体检 ——
+  ctx.tools.register({
+    name: 'doubao_status',
+    description:
+      '检查豆包环境：客户端装在哪、CDP 端口通不通、反代网关状态、签到卡片状态。'
+      + '不点击、不重启、不改任何东西。',
+    parameters: STATUS_PARAMETERS,
+    output: {
+      schema: STATUS_OUTPUT,
+      render(_args, value) {
+        return [{ type: 'text', text: value.summary }]
+      },
+    },
+    timeoutMs: 60_000,
+    isConcurrencySafe: () => true,
+    presentCall() {
+      return { card: 'generic', title: '豆包环境检查', kind: 'other', rawInput: {} }
+    },
+    async execute() {
+      const parts = []
+
+      let clientFound = false
+      let clientPath = ''
+      try {
+        clientPath = await findClient(config.exePath || undefined)
+        clientFound = true
+        parts.push(`客户端: ${clientPath}`)
+      } catch (error) {
+        parts.push(`客户端: 未找到（${error.message}）`)
+      }
+
+      let portOpen = false
+      if (clientFound) {
+        try {
+          const targets = await listTargets(config.cdpPort)
+          portOpen = true
+          const pages = targets.filter(t => t.type === 'page')
+          parts.push(`CDP ${config.cdpPort}: 已开，${pages.length} 个页面`)
+          const doubao = pages.find(p => /doubao\.com/.test(p.url ?? ''))
+          parts.push(
+            doubao
+              ? `豆包页面: ${doubao.url}`
+              : '豆包页面: 没有（降级使用时会自动打开）',
+          )
+        } catch {
+          parts.push(
+            `CDP ${config.cdpPort}: 未开（`
+            + (config.relaunchClient
+              ? '降级时会自动带端口重启客户端'
+              : '需要在启动客户端时带 --remote-debugging-port，或打开 relaunchClient')
+            + '）',
+          )
+        }
+      }
+
+      parts.push(`无痕模式: ${config.ephemeral !== false ? '开（零会话记录）' : '关（云端会话）'}`)
+      parts.push(
+        config.openaiGatewayEnabled === true
+          ? `本机反代网关: ${gatewayListening ? '运行中' : '已配置未监听'} -> http://127.0.0.1:${config.openaiGatewayPort}/v1`
+          : '本机反代网关: 未启用（设置 openaiGatewayEnabled: true 或运行 npm run gateway）',
+      )
+      if (engine.circuit.open) {
+        parts.push(`风控冷却: 熔断中（还剩 ${Math.ceil(engine.circuit.remainingMs / 1000)}s；完成验证后可在设置页点「解除风控冷却」）`)
+      }
+
+      let checkin
+      const cookie = await cookieSource().catch(() => ({ header: '', source: 'none', ready: false }))
+      if (cookie.header) {
+        const { querySigninStatus } = await import('./src/signin-status.js')
+        checkin = await querySigninStatus(cookie.header).catch(error => ({
+          ok: false, state: 'error', message: error.message,
+        }))
+        parts.push(`签到状态: [${checkin.state}] ${checkin.message}（只读查询）`)
+      } else {
+        checkin = await runCheckin({
+          port: config.cdpPort,
+          exePath: config.exePath || undefined,
+          dryRun: true,
+          relaunchClient: false,
+          timeoutMs: 8000,
+        }).catch(error => ({ ok: false, state: 'error', message: error.message }))
+        parts.push(`签到状态: [${checkin.state}] ${checkin.message}（CDP 探测）`)
+      }
+
+      return {
+        clientFound,
+        ...(clientPath ? { clientPath } : {}),
+        portOpen,
+        gatewayListening,
+        checkin,
+        summary: parts.join('\n'),
+      }
+    },
+  })
+
+  // —— doubao_quota：只读额度看板 ——
+  ctx.tools.register({
+    name: 'doubao_quota',
+    description:
+      '查询豆包账号剩余额度：套餐积分与活动赠送额度（签到领的那份），带重置倒计时。'
+      + '只读、不消耗推理额度。',
+    parameters: { type: 'object', additionalProperties: false, properties: {} },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: true,
+        properties: {
+          ok: { type: 'boolean' },
+          total: { type: 'integer', description: '剩余额度合计。' },
+          summary: { type: 'string' },
+        },
+        required: ['ok', 'summary'],
+      },
+      render(_args, value) {
+        return [{ type: 'text', text: value.summary }]
+      },
+    },
+    timeoutMs: 30_000,
+    isConcurrencySafe: () => true,
+    presentCall() {
+      return { card: 'generic', title: '豆包额度查询', kind: 'other', rawInput: {} }
+    },
+    async execute(_args, exec) {
+      try {
+        return await fetchQuotaSummary(exec?.signal)
+      } catch (error) {
+        const message = error?.message ?? String(error)
+        return {
+          ok: false,
+          summary: `额度查询失败: ${message}\n`
+            + '先跑 doubao_login（扫码登录）或 doubao_status 看凭据来源。',
+        }
+      }
+    },
+  })
+
+  // —— doubao_image：Seedream 生图 / 参考图生图（自动落盘无水印原图） ——
+  ctx.tools.register({
+    name: 'doubao_image',
+    description:
+      '使用豆包 Seedream 模型生成图片或按参考图修改图片，自动提取无水印原图并下载落盘到本地，DSH 聊天窗口内联展示。'
+      + '支持 aspectRatio（16:9 / 9:16 / 1:1 等）、referenceImagePath（图生图/参考图）与 dryRun（不扣额度预检）。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        prompt: { type: 'string', description: '画面描述词。' },
+        model: { type: 'string', description: '可选模型 id，默认 doubao。' },
+        aspectRatio: { type: 'string', description: '画面比例，例如 1:1、16:9、9:16、4:3、3:4。' },
+        style: { type: 'string', description: '可选风格说明（如水彩、写实、赛博朋克）。' },
+        referenceImagePath: { type: 'string', description: '可选本地参考图片路径或 URL（图生图）。' },
+        outputDir: { type: 'string', description: '可选输出目录（默认写入 ~/.dsh/doubao-signin/media）。' },
+        download: { type: 'boolean', description: '是否下载落盘到本地，默认 true。' },
+        dryRun: { type: 'boolean', description: 'true 时仅预检请求载荷，不提交、不扣费。' },
+        timeoutMs: { type: 'integer', description: '可选超时毫秒数。' },
+      },
+      required: ['prompt'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: true,
+        properties: {
+          ok: { type: 'boolean' },
+          localPaths: { type: 'array', items: { type: 'string' } },
+          urls: { type: 'array', items: { type: 'string' } },
+          summary: { type: 'string' },
+        },
+        required: ['ok', 'summary'],
+      },
+      render(_args, value) {
+        return [{ type: 'text', text: value.summary }]
+      },
+    },
+    timeoutMs: config.timeoutMs + 30_000,
+    isConcurrencySafe: () => false,
+    presentCall(args) {
+      return {
+        card: 'generic',
+        title: args?.dryRun ? '豆包生图预检' : '豆包生图',
+        kind: 'other',
+        rawInput: { prompt: String(args?.prompt ?? '').slice(0, 160), aspectRatio: args?.aspectRatio },
+      }
+    },
+    async execute(args, exec) {
+      return mediaStudio.generateImage({
+        prompt: args.prompt,
+        model: args.model,
+        aspectRatio: args.aspectRatio,
+        style: args.style,
+        referenceImages: args.referenceImagePath ? [args.referenceImagePath] : [],
+        outputDir: args.outputDir,
+        download: args.download !== false,
+        dryRun: args.dryRun === true,
+        timeoutMs: args.timeoutMs ?? config.timeoutMs,
+        signal: exec?.signal,
+      })
+    },
+  })
+
+  // —— doubao_video：异步文生视频 / 首帧图生视频 + 进度查询 + 取消 ——
+  ctx.tools.register({
+    name: 'doubao_video',
+    description:
+      '使用豆包生成视频（支持文生视频与 imagePath 首帧图生视频），自动跟踪异步任务、下载 MP4 到本地并在 DSH 聊天窗口内联播放。'
+      + '长耗时任务可先返回 jobId，之后通过 jobId 查询完成情况或 cancel: true 取消。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        prompt: { type: 'string', description: '视频画面/动作描述（新建任务时必填）。' },
+        model: { type: 'string', description: '可选模型 id，默认 doubao。' },
+        imagePath: { type: 'string', description: '可选首帧参考图片本地路径或 URL（图生视频）。' },
+        aspectRatio: { type: 'string', description: '画面比例，例如 16:9、9:16、1:1。' },
+        duration: { type: 'integer', description: '可选目标秒数（如 5 / 10）。' },
+        wait: { type: 'string', enum: ['grace', 'until_done', 'none'], description: '等待策略：grace（默认等待宽限时间）、until_done（等到完成）、none（立即返回 jobId）。' },
+        waitGraceMs: { type: 'integer', description: 'grace 模式最大等待毫秒数。' },
+        jobId: { type: 'string', description: '查询或取消已有视频任务时传入的任务 ID。' },
+        cancel: { type: 'boolean', description: '传 true 并配合 jobId 取消进行中的任务。' },
+        outputDir: { type: 'string', description: '可选输出目录。' },
+        download: { type: 'boolean', description: '是否下载 MP4 落盘，默认 true。' },
+        dryRun: { type: 'boolean', description: 'true 时仅预检，不实际提交生成。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: true,
+        properties: {
+          id: { type: 'string' },
+          status: { type: 'string' },
+          local_path: { type: 'string' },
+          url: { type: 'string' },
+          summary: { type: 'string' },
+        },
+        required: ['status', 'summary'],
+      },
+      render(_args, value) {
+        return [{ type: 'text', text: value.summary || value.status }]
+      },
+    },
+    timeoutMs: Math.max(240_000, config.timeoutMs + 60_000),
+    isConcurrencySafe: () => false,
+    presentCall(args) {
+      return {
+        card: 'generic',
+        title: args?.jobId ? (args?.cancel ? '取消豆包视频' : '查询豆包视频进度') : '豆包生视频',
+        kind: 'other',
+        rawInput: { prompt: String(args?.prompt ?? '').slice(0, 160), jobId: args?.jobId, dryRun: args?.dryRun },
+      }
+    },
+    async execute(args, exec) {
+      if (args.cancel && args.jobId) {
+        const res = mediaStudio.cancelJob(args.jobId)
+        if (!res.ok) return { status: 'not_found', summary: res.error }
+        return res.job
+      }
+      if (args.jobId && !args.prompt) {
+        const job = await mediaStudio.resumeJob(args.jobId)
+        if (!job) return { status: 'not_found', summary: `未找到视频任务: ${args.jobId}` }
+        return job
+      }
+      if (!args.prompt) {
+        throw new Error('请提供 prompt 发起新任务，或提供 jobId 查询/取消已有任务。')
+      }
+      return mediaStudio.startVideoJob({
+        prompt: args.prompt,
+        model: args.model,
+        imagePath: args.imagePath,
+        aspectRatio: args.aspectRatio,
+        duration: args.duration,
+        wait: args.wait ?? 'grace',
+        waitGraceMs: args.waitGraceMs,
+        outputDir: args.outputDir,
+        download: args.download !== false,
+        dryRun: args.dryRun === true,
+        signal: exec?.signal,
+      })
+    },
+  })
+
+  // —— doubao_show_media：内联展示本机已有图片/视频/音频（不扣额度） ——
+  ctx.tools.register({
+    name: 'doubao_show_media',
+    description:
+      '在 DSH 聊天窗口内联展示/播放本地硬盘上已存在的图片、视频（MP4/WebM/MOV）或音频文件。只校验路径并呈现，不消耗任何额度。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        path: { type: 'string', description: '本地媒体文件的绝对路径。' },
+        title: { type: 'string', description: '可选展示标题。' },
+      },
+      required: ['path'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: true,
+        properties: {
+          ok: { type: 'boolean' },
+          path: { type: 'string' },
+          kind: { type: 'string' },
+          bytes: { type: 'integer' },
+          summary: { type: 'string' },
+        },
+        required: ['ok', 'summary'],
+      },
+      render(_args, value) {
+        return [{ type: 'text', text: value.summary }]
+      },
+    },
+    timeoutMs: 10_000,
+    isConcurrencySafe: () => true,
+    presentCall(args) {
+      return {
+        card: 'generic',
+        title: '展示本地媒体',
+        kind: 'other',
+        rawInput: { path: args?.path, title: args?.title },
+      }
+    },
+    async execute(args) {
+      const target = String(args?.path ?? '').trim()
+      if (!target || !path.isAbsolute(target)) {
+        throw new Error('doubao_show_media 需要媒体文件的绝对路径。')
+      }
+      const kind = mediaKindForPath(target)
+      if (!kind) {
+        throw new Error(`不支持的媒体格式: ${target}（支持 png/jpg/webp/gif/mp4/mov/webm/mp3/wav 等）。`)
+      }
+      const st = fs.statSync(target)
+      if (!st.isFile()) throw new Error(`路径不是普通文件: ${target}`)
+      return {
+        ok: true,
+        path: target,
+        kind,
+        bytes: st.size,
+        ...(args.title ? { title: String(args.title) } : {}),
+        summary: `已加载本地${kind === 'video' ? '视频' : kind === 'audio' ? '音频' : '图片'}: "${target}" (${st.size} B)`,
+      }
+    },
+  })
+
+  log(`已注册 doubao_chat / doubao_image / doubao_video / doubao_show_media / doubao_login / doubao_checkin / doubao_status / doubao_quota / doubao_accounts（共 9 个工具，CDP ${config.cdpPort}，默认模型 ${config.defaultModel}）`)
+
+  // —— 卡片数据源：loopback 路由 ——
+  const registerRoutesOn = (scoped, server) => {
+    let loginTask = null
+    let loginState = { phase: 'idle' }
+
+    registerQuotaRoute(scoped, {
+      webServer: server,
+      readCheckinStatus,
+      readStatus: async () => ({
+        ephemeral: config.ephemeral !== false,
+        directFirst: config.directFirst !== false,
+        allowBridgeFallback: config.allowBridgeFallback !== false,
+        gatewayEnabled: config.openaiGatewayEnabled === true,
+        gatewayPort: config.openaiGatewayPort,
+        gatewayListening,
+        accountCount: listEnabledAccounts().length,
+        circuitOpen: engine.circuit.open,
+        circuitRemainingSec: engine.circuit.open ? Math.ceil(engine.circuit.remainingMs / 1000) : 0,
+      }),
+      resetCircuit: () => {
+        engine.circuit.reset()
+        log('用户手动解除了风控熔断冷却')
+        return { ok: true, circuitOpen: false, circuitRemainingSec: 0, message: '已解除风控冷却，可立即重试。' }
+      },
+      readMediaJobs: () => ({
+        jobs: mediaStudio.listJobs().slice(0, 30),
+        daily: mediaStudio.getDailyStats(),
+      }),
+      resumeMediaJob: id => mediaStudio.resumeJob(id),
+      cancelMediaJob: id => mediaStudio.cancelJob(id),
+      readQuota: async () => {
+        try {
+          return await fetchQuotaSummary(AbortSignal.timeout(20_000))
+        } catch (error) {
+          return { ok: false, summary: `读不了额度：${error.message}` }
+        }
+      },
+      runCheckin: async () => {
+        try {
+          await findClient(config.exePath || undefined)
+        } catch {
+          return {
+            ok: false,
+            state: 'client_required',
+            message: '签到只能在豆包电脑版客户端点真实按钮。网页代签会返回 710010702 并作废今天的额度（不可补救）。请先安装并登录客户端。',
+          }
+        }
+        return runCheckin({
+          port: config.cdpPort,
+          exePath: config.exePath || undefined,
+          dryRun: false,
+          relaunchClient: config.relaunchClient,
+          timeoutMs: 30_000,
+        })
+      },
+      startLogin: async () => {
+        if (loginTask) return loginState
+        loginState = { phase: 'starting', message: '正在拉起浏览器…' }
+        loginTask = loginWithBrowser({
+          timeoutMs: 180_000,
+          onProgress: msg => { loginState = { phase: 'waiting', message: msg } },
+        }).then(result => {
+          loginState = result.ok
+            ? { phase: 'success', message: result.message, ok: true }
+            : { phase: 'error', message: result.message, ok: false }
+          if (result.ok) {
+            engine.circuit.reset()
+            log('设置页扫码登录成功，已自动解除风控冷却')
+            invalidateDiscovery()
+            void refreshDiscovery({
+              force: true,
+              postJson: (p, b) => directPostJson({
+                path: p,
+                body: b,
+                identity: findIdentity()?.identity ?? identityFromFingerprint(),
+                getCookie: async () => (await cookieSource()).header,
+              }),
+            })
+          }
+          return result
+        }).catch(error => {
+          loginState = { phase: 'error', message: error.message, ok: false }
+          return { ok: false, message: error.message }
+        }).finally(() => { loginTask = null })
+        return loginState
+      },
+      pollLogin: () => loginState,
+      cancelLogin: () => { loginState = { phase: 'idle' } },
+      log,
+    })
+  }
+
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['webServer'], scoped => {
+      const server = scoped.webServer
+      if (!server || typeof server.register !== 'function') return
+      registerRoutesOn(scoped, server)
+      log('卡片路由已注册: /plugins/dsh-doubao-signin/{quota,status,checkin/*,login/*}')
+    })
+  } else {
+    let webServer
+    try {
+      webServer = typeof ctx.get === 'function' ? ctx.get('webServer') : undefined
+      if (!webServer || typeof webServer.register !== 'function') {
+        try { webServer = ctx.webServer } catch { webServer = undefined }
+      }
+    } catch { webServer = undefined }
+    if (webServer && typeof webServer.register === 'function' && typeof ctx.effect === 'function') {
+      registerRoutesOn(ctx, webServer)
+    }
+  }
+
+  // —— 每日自动签到（仅在客户端可用时执行） ——
+  if (config.autoCheckin !== false) {
+    const timer = setTimeout(() => {
+      runAutoCheckin({
+        delayMs: 0,
+        log: m => log('自动签到: ' + m),
+        accounts: () => {
+          const list = listEnabledAccounts()
+          if (list.length) return [list[0]]
+          return loadCredentials() ? [{ id: 'default', label: '默认账号' }] : []
+        },
+        runOne: async () => {
+          try {
+            await findClient(config.exePath || undefined)
+            const r = await runCheckin({
+              port: config.cdpPort,
+              exePath: config.exePath || undefined,
+              dryRun: false,
+              relaunchClient: config.relaunchClient,
+              timeoutMs: 25_000,
+            })
+            return { ok: r.ok === true, state: r.state ?? 'unknown', message: r.message }
+          } catch (error) {
+            return {
+              ok: false,
+              state: 'client_required',
+              message: '签到需要豆包电脑版客户端（网页端没有签到入口，且网页代签会作废当天额度）：' + error.message,
+            }
+          }
+        },
+      }).catch(error => log('自动签到失败: ' + error.message))
+    }, config.autoCheckinDelayMs ?? 30_000)
+    timer.unref?.()
+  }
+}

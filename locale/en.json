@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Doubao Gateway & Creative Studio Plugin",
+    "description": "Bridges 15 Doubao models plus Seedream image and Seedance video generation into DeepSeek Harness and a local OpenAI/Anthropic/MCP gateway with a Studio gallery, ephemeral zero-residue mode, multi-account failover, and desktop UI check-in. Strictly for personal study and interoperability research; unlawful use prohibited; users bear sole responsibility (selected implementation details withheld)."
+  }
+}

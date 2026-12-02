@@ -1,0 +1,913 @@
+/**
+ * 本机 Doubao 反代网关：暴露标准 OpenAI (`/v1/models`, `/v1/chat/completions`) 与
+ * Anthropic (`/v1/messages`) 兼容接口，直接让 Cherry Studio、Cursor、Cline、
+ * Roo Code、Claude Code 等外部软件使用豆包 15 个模型（默认无痕、真逐字流式、支持工具调用）。
+ *
+ * 底层直接复用 DoubaoEngine，不额外造第二套请求链路。
+ *
+ * @module src/openai-gateway.js
+ */
+import { createServer } from 'node:http'
+import { timingSafeEqual, randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { CREATIVE_MODELS, MODELS } from './protocol.js'
+import { parseModelMode } from './doubao-engine.js'
+import { getEffectiveModels } from './discovery.js'
+import { resolveChatUsage } from './tokens.js'
+import { isRefusal } from './hardening.js'
+import { formatMediaMarkdown } from './media.js'
+import { createMediaStudio } from './media-jobs.js'
+
+const MAX_BODY_BYTES = 4 * 1024 * 1024
+
+class RequestError extends Error {
+  constructor(status, code, message) {
+    super(message)
+    this.status = status
+    this.code = code
+  }
+}
+
+function sendJson(response, status, body) {
+  response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+  response.end(JSON.stringify(body))
+}
+
+function safeEqual(a, b) {
+  const bufA = Buffer.from(String(a ?? ''))
+  const bufB = Buffer.from(String(b ?? ''))
+  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB)
+}
+
+async function readJsonBody(request) {
+  let size = 0
+  const parts = []
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+    size += chunk.length
+    if (size > MAX_BODY_BYTES) throw new RequestError(413, 'request_too_large', '请求体超过 4 MiB。')
+    parts.push(chunk)
+  }
+  try {
+    return JSON.parse(Buffer.concat(parts).toString('utf8'))
+  } catch {
+    throw new RequestError(400, 'invalid_json', '请求体必须是有效的 JSON。')
+  }
+}
+
+/**
+ * 把 OpenAI /v1/chat/completions 入参归一化成 DoubaoEngine 选项。
+ * @param {object} body - OpenAI 请求体。
+ * @param {Set<string>} allowedModels - 允许的模型集合。
+ * @returns {object} 归一化参数。
+ */
+function parseOpenAIChatBody(body, allowedModels) {
+  if (typeof body?.model !== 'string' || !Array.isArray(body.messages) || body.messages.length === 0) {
+    throw new RequestError(400, 'invalid_request', '请提供 model 和非空 messages 数组。')
+  }
+  if (body.stream !== undefined && typeof body.stream !== 'boolean') {
+    throw new RequestError(400, 'invalid_request', 'stream 必须是布尔值。')
+  }
+  const parsedMode = parseModelMode(body.model)
+  const canonical = parsedMode.baseModel
+  if (!canonical || (!allowedModels.has(body.model) && !allowedModels.has(canonical))) {
+    throw new RequestError(404, 'model_not_found', `未知或未开放模型: ${body.model}。请先 GET /v1/models 查看可用模型。`)
+  }
+
+  const messages = body.messages.map(m => {
+    const role = m?.role
+    if (!['system', 'developer', 'user', 'assistant', 'tool'].includes(role)) {
+      throw new RequestError(400, 'unsupported_message', `不支持的消息角色: ${String(role)}`)
+    }
+    return {
+      role: role === 'developer' ? 'system' : role,
+      content: m.content ?? '',
+      ...(Array.isArray(m.tool_calls) ? { tool_calls: m.tool_calls } : {}),
+    }
+  })
+
+  return {
+    requestedModel: body.model,
+    canonicalModel: canonical,
+    executionMode: parsedMode.mode,
+    messages,
+    stream: body.stream === true,
+    includeUsage: body.stream_options?.include_usage === true,
+    tools: body.tool_choice === 'none' ? undefined : body.tools,
+    reasoningEffort: body.reasoning_effort,
+  }
+}
+
+/**
+ * 把 Anthropic /v1/messages 入参归一化成 DoubaoEngine 选项。
+ * @param {object} body - Anthropic 请求体。
+ * @param {Set<string>} allowedModels - 允许的模型集合。
+ * @returns {object} 归一化参数。
+ */
+function parseAnthropicBody(body, allowedModels) {
+  if (typeof body?.model !== 'string' || !Array.isArray(body.messages) || body.messages.length === 0) {
+    throw new RequestError(400, 'invalid_request', '请提供 model 和非空 messages 数组。')
+  }
+  const parsedMode = parseModelMode(body.model)
+  const canonical = parsedMode.baseModel
+  if (!canonical || (!allowedModels.has(body.model) && !allowedModels.has(canonical))) {
+    throw new RequestError(404, 'model_not_found', `未知或未开放模型: ${body.model}。请先 GET /v1/models 查看可用模型。`)
+  }
+
+  let systemText = ''
+  if (typeof body.system === 'string') systemText = body.system
+  else if (Array.isArray(body.system)) {
+    systemText = body.system.filter(b => b?.type === 'text').map(b => b.text ?? '').join('\n')
+  }
+
+  const messages = []
+  for (const m of body.messages) {
+    const role = m?.role
+    if (role !== 'user' && role !== 'assistant') {
+      throw new RequestError(400, 'unsupported_message', `Anthropic 接口仅支持 user/assistant，收到: ${String(role)}`)
+    }
+    if (typeof m.content === 'string') {
+      messages.push({ role, content: m.content })
+      continue
+    }
+    if (!Array.isArray(m.content)) continue
+
+    const textParts = []
+    const toolCalls = []
+    const toolResults = []
+    for (const block of m.content) {
+      if (!block || typeof block !== 'object') continue
+      if (block.type === 'text') textParts.push(block.text ?? '')
+      else if (block.type === 'tool_use') {
+        toolCalls.push({
+          id: block.id ?? `call_${randomUUID().slice(0, 12)}`,
+          type: 'function',
+          function: {
+            name: block.name ?? 'unknown',
+            arguments: JSON.stringify(block.input ?? {}),
+          },
+        })
+      } else if (block.type === 'tool_result') {
+        const resContent = typeof block.content === 'string'
+          ? block.content
+          : Array.isArray(block.content)
+            ? block.content.filter(p => p?.type === 'text').map(p => p.text ?? '').join('\n')
+            : JSON.stringify(block.content ?? '')
+        toolResults.push(`[工具 ${block.tool_use_id ?? ''} 返回]\n${resContent}`)
+      }
+    }
+    if (textParts.length || toolCalls.length) {
+      messages.push({
+        role,
+        content: textParts.join(''),
+        ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
+      })
+    }
+    for (const tr of toolResults) {
+      messages.push({ role: 'tool', content: tr })
+    }
+  }
+
+  const tools = Array.isArray(body.tools) && body.tool_choice?.type !== 'none'
+    ? body.tools.map(t => ({
+        type: 'function',
+        function: {
+          name: t.name,
+          description: t.description ?? '',
+          parameters: t.input_schema ?? { type: 'object', properties: {} },
+        },
+      }))
+    : undefined
+
+  return {
+    requestedModel: body.model,
+    canonicalModel: canonical,
+    executionMode: parsedMode.mode,
+    system: systemText || undefined,
+    messages,
+    stream: body.stream === true,
+    tools,
+    reasoningEffort: body.thinking?.type === 'enabled' ? 'high' : undefined,
+  }
+}
+
+function allowedModelMap({ modelIds = [], includeWorkModels = true, includeLocalModels = true } = {}) {
+  const filter = Array.isArray(modelIds) && modelIds.length ? new Set(modelIds) : null
+  const catalog = getEffectiveModels()
+  const out = new Map()
+  for (const [id, profile] of Object.entries(catalog)) {
+    if (!includeWorkModels && profile.agentMode === 1) continue
+    if (!filter || filter.has(id)) {
+      out.set(id, { ...profile, mode: 'cloud', name: `${profile.name}（云端）` })
+    }
+    if (includeLocalModels) {
+      const localId = `${id}:local`
+      if (!filter || filter.has(localId) || filter.has(id)) {
+        out.set(localId, { ...profile, mode: 'local', name: `${profile.name}（本地）` })
+      }
+    }
+  }
+  if (includeWorkModels) {
+    for (const [id, profile] of Object.entries(CREATIVE_MODELS)) {
+      if (!filter || filter.has(id)) {
+        out.set(id, { ...profile, mode: 'cloud' })
+      }
+    }
+  }
+  return out
+}
+
+function writeSseEvent(response, eventName, payload) {
+  if (eventName) response.write(`event: ${eventName}\n`)
+  response.write(`data: ${typeof payload === 'string' ? payload : JSON.stringify(payload)}\n\n`)
+}
+
+function gatewayPromptPreview(parsed) {
+  const list = Array.isArray(parsed?.messages) ? parsed.messages : []
+  const lastUser = [...list].reverse().find(m => m?.role === 'user')
+  if (!lastUser) return '网关创作'
+  if (typeof lastUser.content === 'string') return lastUser.content.trim().slice(0, 120) || '网关创作'
+  if (Array.isArray(lastUser.content)) {
+    const txt = lastUser.content
+      .filter(p => p && typeof p === 'object' && (p.type === 'text' || p.type === 'input_text'))
+      .map(p => p.text ?? '')
+      .join(' ')
+      .trim()
+    return txt.slice(0, 120) || '网关创作'
+  }
+  return '网关创作'
+}
+
+function recordGatewayMediaItem(studio, tracker, parsed, item) {
+  if (!item || (item.kind !== 'image' && item.kind !== 'video')) return
+  if (typeof studio?.recordStreamMedia !== 'function') return
+  if (!tracker.jobId) {
+    tracker.jobId = `${item.kind === 'video' ? 'vid' : 'img'}_${randomUUID().replaceAll('-', '').slice(0, 12)}`
+  }
+  try {
+    studio.recordStreamMedia({
+      jobId: tracker.jobId,
+      kind: item.kind,
+      model: parsed.canonicalModel || parsed.requestedModel || 'doubao',
+      prompt: tracker.prompt ?? (tracker.prompt = gatewayPromptPreview(parsed)),
+      items: [item],
+      via: 'gateway',
+      elapsedMs: Date.now() - tracker.startedAt,
+    })
+  } catch {
+    // 台账写入失败不阻断网关流输出
+  }
+}
+
+async function handleOpenAIChat(response, parsed, engine, studio, signal, keepaliveMs = 15_000) {
+  const opts = {
+    model: parsed.canonicalModel,
+    executionMode: parsed.executionMode,
+    messages: parsed.messages,
+    tools: parsed.tools,
+    reasoningEffort: parsed.reasoningEffort,
+    signal,
+  }
+  const mediaTracker = { startedAt: Date.now(), jobId: '', prompt: undefined }
+
+  if (!parsed.stream) {
+    const res = await engine.chatOnce(opts)
+    for (const m of res.media ?? []) recordGatewayMediaItem(studio, mediaTracker, parsed, m)
+    const message = {
+      role: 'assistant',
+      content: res.text || null,
+      ...(res.thinking ? { reasoning_content: res.thinking } : {}),
+      ...(res.toolCalls?.length ? { tool_calls: res.toolCalls } : {}),
+    }
+    sendJson(response, 200, {
+      id: `chatcmpl-${randomUUID().replaceAll('-', '').slice(0, 20)}`,
+      object: 'chat.completion',
+      created: Math.floor(Date.now() / 1000),
+      model: parsed.requestedModel,
+      choices: [{
+        index: 0,
+        message,
+        finish_reason: res.toolCalls?.length ? 'tool_calls' : 'stop',
+      }],
+      usage: res.usage?.openai ?? resolveChatUsage({
+        messages: parsed.messages,
+        tools: parsed.tools,
+        answerText: res.text,
+        thinkingText: res.thinking,
+        toolCalls: res.toolCalls,
+      }).openai,
+    })
+    return
+  }
+
+  const cid = `chatcmpl-${randomUUID().replaceAll('-', '').slice(0, 20)}`
+  const created = Math.floor(Date.now() / 1000)
+  const chunk = (delta, finish = null) => ({
+    id: cid,
+    object: 'chat.completion.chunk',
+    created,
+    model: parsed.requestedModel,
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  })
+
+  response.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache',
+    'x-accel-buffering': 'no',
+  })
+  writeSseEvent(response, null, chunk({ role: 'assistant', content: '' }))
+
+  let toolIndex = 0
+  let hasTextContent = false
+  let streamedUsage = null
+  let streamedText = ''
+  let streamedThinking = ''
+  const streamedCalls = []
+  const keepaliveTimer = keepaliveMs > 0
+    ? setInterval(() => {
+      if (!signal.aborted && !response.destroyed) response.write(': keepalive\n\n')
+    }, keepaliveMs)
+    : null
+  keepaliveTimer?.unref?.()
+
+  try {
+    for await (const ev of engine.streamChat(opts)) {
+      if (signal.aborted) return
+      if (ev.type === 'think') {
+        streamedThinking += ev.text ?? ''
+        writeSseEvent(response, null, chunk({ reasoning_content: ev.text }))
+      } else if (ev.type === 'text') {
+        if (ev.text) {
+          hasTextContent = true
+          streamedText += ev.text
+        }
+        writeSseEvent(response, null, chunk({ content: ev.text }))
+      } else if (ev.type === 'media' && ev.media) {
+        recordGatewayMediaItem(studio, mediaTracker, parsed, ev.media)
+        const md = formatMediaMarkdown([ev.media], { hasLeadingText: hasTextContent })
+        if (md) {
+          hasTextContent = true
+          streamedText += md
+          writeSseEvent(response, null, chunk({ content: md }))
+        }
+      } else if (ev.type === 'tool-calls') {
+        streamedCalls.push(...ev.calls)
+        for (const call of ev.calls) {
+          writeSseEvent(response, null, chunk({
+            tool_calls: [{
+              index: toolIndex++,
+              id: call.id,
+              type: 'function',
+              function: call.function,
+            }],
+          }))
+        }
+      } else if (ev.type === 'meta' && ev.usage) {
+        streamedUsage = ev.usage
+      }
+    }
+    writeSseEvent(response, null, chunk({}, toolIndex > 0 ? 'tool_calls' : 'stop'))
+    if (parsed.includeUsage) {
+      const finalOpenaiUsage = streamedUsage?.openai ?? resolveChatUsage({
+        messages: parsed.messages,
+        tools: parsed.tools,
+        answerText: streamedText,
+        thinkingText: streamedThinking,
+        toolCalls: streamedCalls,
+      }).openai
+      writeSseEvent(response, null, {
+        id: cid,
+        object: 'chat.completion.chunk',
+        created,
+        model: parsed.requestedModel,
+        choices: [],
+        usage: finalOpenaiUsage,
+      })
+    }
+    writeSseEvent(response, null, '[DONE]')
+    response.end()
+  } catch (error) {
+    if (signal.aborted || response.destroyed) return
+    writeSseEvent(response, null, { error: { code: error.code ?? 'doubao_upstream_error', message: error.message } })
+    writeSseEvent(response, null, '[DONE]')
+    response.end()
+  } finally {
+    if (keepaliveTimer) clearInterval(keepaliveTimer)
+  }
+}
+
+async function handleAnthropicMessages(response, parsed, engine, studio, signal, keepaliveMs = 15_000) {
+  const opts = {
+    model: parsed.canonicalModel,
+    executionMode: parsed.executionMode,
+    system: parsed.system,
+    messages: parsed.messages,
+    tools: parsed.tools,
+    reasoningEffort: parsed.reasoningEffort,
+    signal,
+  }
+  const msgId = `msg_${randomUUID().replaceAll('-', '').slice(0, 20)}`
+  const mediaTracker = { startedAt: Date.now(), jobId: '', prompt: undefined }
+
+  if (!parsed.stream) {
+    const res = await engine.chatOnce(opts)
+    for (const m of res.media ?? []) recordGatewayMediaItem(studio, mediaTracker, parsed, m)
+    const content = []
+    if (res.thinking) content.push({ type: 'thinking', thinking: res.thinking })
+    if (res.text) content.push({ type: 'text', text: res.text })
+    for (const call of res.toolCalls ?? []) {
+      let input = {}
+      try { input = JSON.parse(call.function?.arguments ?? '{}') } catch { input = {} }
+      content.push({
+        type: 'tool_use',
+        id: call.id,
+        name: call.function?.name ?? 'unknown',
+        input,
+      })
+    }
+    if (content.length === 0) content.push({ type: 'text', text: '' })
+    sendJson(response, 200, {
+      id: msgId,
+      type: 'message',
+      role: 'assistant',
+      model: parsed.requestedModel,
+      content,
+      stop_reason: res.toolCalls?.length ? 'tool_use' : 'end_turn',
+      stop_sequence: null,
+      usage: res.usage?.anthropic ?? resolveChatUsage({
+        messages: parsed.messages,
+        system: parsed.system,
+        tools: parsed.tools,
+        answerText: res.text,
+        thinkingText: res.thinking,
+        toolCalls: res.toolCalls,
+      }).anthropic,
+    })
+    return
+  }
+
+  const startUsage = resolveChatUsage({
+    messages: parsed.messages,
+    system: parsed.system,
+    tools: parsed.tools,
+    answerText: '',
+    thinkingText: '',
+  }).anthropic
+
+  response.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache',
+    'x-accel-buffering': 'no',
+  })
+  writeSseEvent(response, 'message_start', {
+    type: 'message_start',
+    message: {
+      id: msgId,
+      type: 'message',
+      role: 'assistant',
+      model: parsed.requestedModel,
+      content: [],
+      stop_reason: null,
+      stop_sequence: null,
+      usage: { ...startUsage, output_tokens: 0 },
+    },
+  })
+
+  let blockIndex = 0
+  let activeKind = null
+  let activeIndex = -1
+  let sawToolUse = false
+  let hasTextContent = false
+  let streamedUsage = null
+  let streamedText = ''
+  let streamedThinking = ''
+  const streamedCalls = []
+  const keepaliveTimer = keepaliveMs > 0
+    ? setInterval(() => {
+      if (!signal.aborted && !response.destroyed) writeSseEvent(response, 'ping', { type: 'ping' })
+    }, keepaliveMs)
+    : null
+  keepaliveTimer?.unref?.()
+
+  const closeActive = () => {
+    if (activeKind !== null) {
+      writeSseEvent(response, 'content_block_stop', { type: 'content_block_stop', index: activeIndex })
+      activeKind = null
+      activeIndex = -1
+    }
+  }
+
+  const emitAnthropicText = text => {
+    if (!text) return
+    hasTextContent = true
+    streamedText += text
+    if (activeKind !== 'text') {
+      closeActive()
+      activeKind = 'text'
+      activeIndex = blockIndex++
+      writeSseEvent(response, 'content_block_start', {
+        type: 'content_block_start',
+        index: activeIndex,
+        content_block: { type: 'text', text: '' },
+      })
+    }
+    writeSseEvent(response, 'content_block_delta', {
+      type: 'content_block_delta',
+      index: activeIndex,
+      delta: { type: 'text_delta', text },
+    })
+  }
+
+  try {
+    for await (const ev of engine.streamChat(opts)) {
+      if (signal.aborted) return
+      if (ev.type === 'think') {
+        streamedThinking += ev.text ?? ''
+        if (activeKind !== 'thinking') {
+          closeActive()
+          activeKind = 'thinking'
+          activeIndex = blockIndex++
+          writeSseEvent(response, 'content_block_start', {
+            type: 'content_block_start',
+            index: activeIndex,
+            content_block: { type: 'thinking', thinking: '' },
+          })
+        }
+        writeSseEvent(response, 'content_block_delta', {
+          type: 'content_block_delta',
+          index: activeIndex,
+          delta: { type: 'thinking_delta', thinking: ev.text },
+        })
+      } else if (ev.type === 'text') {
+        emitAnthropicText(ev.text)
+      } else if (ev.type === 'media' && ev.media) {
+        recordGatewayMediaItem(studio, mediaTracker, parsed, ev.media)
+        emitAnthropicText(formatMediaMarkdown([ev.media], { hasLeadingText: hasTextContent }))
+      } else if (ev.type === 'tool-calls') {
+        closeActive()
+        streamedCalls.push(...ev.calls)
+        for (const call of ev.calls) {
+          const idx = blockIndex++
+          sawToolUse = true
+          writeSseEvent(response, 'content_block_start', {
+            type: 'content_block_start',
+            index: idx,
+            content_block: { type: 'tool_use', id: call.id, name: call.function?.name ?? 'unknown', input: {} },
+          })
+          writeSseEvent(response, 'content_block_delta', {
+            type: 'content_block_delta',
+            index: idx,
+            delta: { type: 'input_json_delta', partial_json: call.function?.arguments ?? '{}' },
+          })
+          writeSseEvent(response, 'content_block_stop', { type: 'content_block_stop', index: idx })
+        }
+      } else if (ev.type === 'meta' && ev.usage) {
+        streamedUsage = ev.usage
+      }
+    }
+    closeActive()
+    const finalAnthropicUsage = streamedUsage?.anthropic ?? resolveChatUsage({
+      messages: parsed.messages,
+      system: parsed.system,
+      tools: parsed.tools,
+      answerText: streamedText,
+      thinkingText: streamedThinking,
+      toolCalls: streamedCalls,
+    }).anthropic
+    writeSseEvent(response, 'message_delta', {
+      type: 'message_delta',
+      delta: { stop_reason: sawToolUse ? 'tool_use' : 'end_turn', stop_sequence: null },
+      usage: { output_tokens: finalAnthropicUsage.output_tokens },
+    })
+    writeSseEvent(response, 'message_stop', { type: 'message_stop' })
+    response.end()
+  } catch (error) {
+    if (signal.aborted || response.destroyed) return
+    writeSseEvent(response, 'error', {
+      type: 'error',
+      error: { type: 'api_error', message: error.message },
+    })
+    response.end()
+  } finally {
+    if (keepaliveTimer) clearInterval(keepaliveTimer)
+  }
+}
+
+function aspectRatioFromSize(size) {
+  const m = /^(\d+)\s*[x*]\s*(\d+)$/i.exec(String(size ?? '').trim())
+  if (!m) return undefined
+  const w = Number(m[1])
+  const h = Number(m[2])
+  if (!w || !h) return undefined
+  if (w === h) return '1:1'
+  const ratio = w / h
+  if (Math.abs(ratio - 16 / 9) < 0.15) return '16:9'
+  if (Math.abs(ratio - 9 / 16) < 0.15) return '9:16'
+  if (Math.abs(ratio - 4 / 3) < 0.1) return '4:3'
+  if (Math.abs(ratio - 3 / 4) < 0.1) return '3:4'
+  return `${w}:${h}`
+}
+
+async function handleImageGenerations(response, body, studio, signal) {
+  const prompt = String(body?.prompt ?? '').trim()
+  if (!prompt) throw new RequestError(400, 'invalid_request', '请提供生图提示词 prompt。')
+  const parsed = typeof body?.model === 'string' && parseModelMode(body.model).baseModel
+    ? parseModelMode(body.model).baseModel
+    : undefined
+  const aspectRatio = body.aspect_ratio || aspectRatioFromSize(body.size)
+  const ref = body.image || body.image_url || body.image_path
+  const refs = Array.isArray(body.images) ? body.images : (ref ? [ref] : [])
+
+  const res = await studio.generateImage({
+    prompt,
+    ...(parsed ? { model: parsed } : {}),
+    ...(aspectRatio ? { aspectRatio } : {}),
+    ...(body.style ? { style: String(body.style) } : {}),
+    referenceImages: refs,
+    download: body.download !== false || body.response_format === 'b64_json',
+    signal,
+  })
+  if (!res.ok || !res.items?.length) {
+    throw new RequestError(502, 'image_generation_empty', res.summary || '豆包未返回生成图片。')
+  }
+  const wantB64 = body.response_format === 'b64_json'
+  const data = res.items.map(item => {
+    let b64
+    if (wantB64 && item.localPath) {
+      try { b64 = readFileSync(item.localPath).toString('base64') } catch { /* ignore */ }
+    }
+    return {
+      url: item.url,
+      ...(item.localPath ? { local_path: item.localPath } : {}),
+      ...(b64 ? { b64_json: b64 } : {}),
+      revised_prompt: prompt,
+    }
+  })
+  sendJson(response, 200, {
+    created: Math.floor(Date.now() / 1000),
+    data,
+  })
+}
+
+async function handleVideoCreate(response, body, studio, signal) {
+  const prompt = String(body?.prompt ?? '').trim()
+  if (!prompt) throw new RequestError(400, 'invalid_request', '请提供视频描述 prompt。')
+  const parsed = typeof body?.model === 'string' && parseModelMode(body.model).baseModel
+    ? parseModelMode(body.model).baseModel
+    : undefined
+  const imagePath = body.image_url || body.image_path || body.image || body.input_reference
+  const aspectRatio = body.aspect_ratio || aspectRatioFromSize(body.size)
+  const wait = body.wait ?? (body.sync === true ? 'until_done' : body.async === true ? 'none' : 'grace')
+  const job = await studio.startVideoJob({
+    prompt,
+    ...(parsed ? { model: parsed } : {}),
+    ...(imagePath ? { imagePath } : {}),
+    ...(aspectRatio ? { aspectRatio } : {}),
+    ...(body.duration !== undefined ? { duration: body.duration } : {}),
+    wait,
+    ...(body.wait_grace_ms !== undefined ? { waitGraceMs: body.wait_grace_ms } : {}),
+    download: body.download !== false,
+    signal,
+  })
+  const statusCode = job.status === 'queued' || job.status === 'in_progress' ? 202 : 200
+  sendJson(response, statusCode, job)
+}
+
+const MCP_TOOLS = [
+  {
+    name: 'doubao_image',
+    description: '调用豆包生成或参考图编辑图片，并自动下载无水印原图落盘。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: '画面描述词。' },
+        aspectRatio: { type: 'string', description: '比例，如 1:1、16:9、9:16。' },
+        style: { type: 'string', description: '可选风格说明。' },
+        referenceImagePath: { type: 'string', description: '可选参考图本地路径或 URL。' },
+        dryRun: { type: 'boolean', description: '预检不扣费。' },
+      },
+      required: ['prompt'],
+    },
+  },
+  {
+    name: 'doubao_video',
+    description: '调用豆包生成视频或按 jobId 查询/恢复异步视频任务（避免重复扣费）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: '视频画面描述词（新任务必填）。' },
+        jobId: { type: 'string', description: '查询或取消已有任务时的 jobId。' },
+        imagePath: { type: 'string', description: '可选首帧参考图路径或 URL。' },
+        aspectRatio: { type: 'string', description: '比例，如 16:9、9:16、1:1。' },
+        duration: { type: 'integer', description: '目标时长（秒）。' },
+        wait: { type: 'string', enum: ['grace', 'until_done', 'none'] },
+        cancel: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'doubao_media_jobs',
+    description: '查看创作任务队列与今日生图/生视频消耗统计。',
+    inputSchema: { type: 'object', properties: {} },
+  },
+]
+
+async function handleMcpRpc(response, body, studio, signal) {
+  const id = body?.id ?? null
+  const method = body?.method
+  const replyResult = result => sendJson(response, 200, { jsonrpc: '2.0', id, result })
+  const replyErr = (code, message) => sendJson(response, 200, { jsonrpc: '2.0', id, error: { code, message } })
+
+  if (method === 'initialize') {
+    return replyResult({
+      protocolVersion: '2024-11-05',
+      capabilities: { tools: {} },
+      serverInfo: { name: 'dsh-doubao-signin', version: '0.12.0' },
+    })
+  }
+  if (method === 'notifications/initialized') {
+    response.writeHead(204, { 'cache-control': 'no-store' })
+    response.end()
+    return
+  }
+  if (method === 'tools/list') {
+    return replyResult({ tools: MCP_TOOLS })
+  }
+  if (method === 'tools/call') {
+    const name = body?.params?.name
+    const args = body?.params?.arguments ?? {}
+    let data
+    if (name === 'doubao_image') {
+      data = await studio.generateImage({
+        prompt: args.prompt,
+        aspectRatio: args.aspectRatio,
+        style: args.style,
+        referenceImages: args.referenceImagePath ? [args.referenceImagePath] : [],
+        dryRun: args.dryRun === true,
+        signal,
+      })
+    } else if (name === 'doubao_video') {
+      if (args.cancel && args.jobId) data = studio.cancelJob(args.jobId)
+      else if (args.jobId && !args.prompt) data = (await studio.resumeJob?.(args.jobId)) ?? studio.getJob(args.jobId) ?? { status: 'not_found' }
+      else data = await studio.startVideoJob({
+        prompt: args.prompt,
+        imagePath: args.imagePath,
+        aspectRatio: args.aspectRatio,
+        duration: args.duration,
+        wait: args.wait ?? 'grace',
+        signal,
+      })
+    } else if (name === 'doubao_media_jobs') {
+      data = { jobs: studio.listJobs().slice(0, 20), daily: studio.getDailyStats?.() }
+    } else {
+      return replyErr(-32601, `未知 MCP 工具: ${String(name)}`)
+    }
+    return replyResult({
+      content: [{ type: 'text', text: data?.summary ?? JSON.stringify(data) }],
+      structuredContent: data,
+    })
+  }
+  return replyErr(-32601, `不支持的 MCP 方法: ${String(method)}`)
+}
+
+/**
+ * 创建本机 Doubao OpenAI + Anthropic + MCP 兼容网关服务器。
+ * @param {object} opts - { engine, mediaStudio, key, modelIds, includeWorkModels, includeLocalModels, timeoutMs, keepaliveMs }。
+ * @returns {import('node:http').Server} HTTP 服务器。
+ */
+export function createOpenAIGateway({
+  engine,
+  mediaStudio,
+  key = '',
+  modelIds = [],
+  includeWorkModels = true,
+  includeLocalModels = true,
+  timeoutMs = 180_000,
+  keepaliveMs = 15_000,
+} = {}) {
+  if (!engine || typeof engine.streamChat !== 'function' || typeof engine.chatOnce !== 'function') {
+    throw new Error('createOpenAIGateway 需要有效的 DoubaoEngine 实例')
+  }
+  const studio = mediaStudio ?? createMediaStudio({ engine })
+  if (!Array.isArray(modelIds) || modelIds.some(id => typeof id !== 'string' || !id.trim())) {
+    throw new Error('openaiGatewayModelIds 必须是模型 ID 数组')
+  }
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 4_294_967_295) {
+    throw new Error('timeoutMs 必须是有效的毫秒数')
+  }
+
+  const trimmedKey = String(key ?? '').trim()
+  const getGatewayModels = () => allowedModelMap({
+    modelIds: modelIds.map(s => s.trim()),
+    includeWorkModels,
+    includeLocalModels,
+  })
+
+  const server = createServer(async (request, response) => {
+    const cancel = new AbortController()
+    response.once('close', () => { if (!response.writableFinished) cancel.abort() })
+    const timeout = AbortSignal.timeout(timeoutMs)
+    const signal = AbortSignal.any([cancel.signal, timeout])
+
+    try {
+      const models = getGatewayModels()
+      const allowedIds = new Set(models.keys())
+      const port = request.socket.localPort
+      const validHosts = new Set([
+        '127.0.0.1:' + port, 'localhost:' + port, '[::1]:' + port,
+        '127.0.0.1', 'localhost', '[::1]',
+      ])
+      if (!validHosts.has(request.headers.host) || request.headers.origin) {
+        throw new RequestError(403, 'invalid_origin', '此接口只允许本机 API 客户端访问。')
+      }
+
+      const pathname = request.url?.split('?', 1)[0]
+      if (pathname === '/health' && request.method === 'GET') {
+        sendJson(response, 200, {
+          ok: true,
+          service: 'dsh-doubao-signin',
+          models: models.size,
+          authRequired: Boolean(trimmedKey),
+        })
+        return
+      }
+
+      if (trimmedKey) {
+        const bearer = request.headers.authorization ?? ''
+        const anthropicKey = request.headers['x-api-key'] ?? ''
+        const okBearer = safeEqual(bearer, 'Bearer ' + trimmedKey)
+        const okAnthropic = safeEqual(anthropicKey, trimmedKey)
+        if (!okBearer && !okAnthropic) {
+          throw new RequestError(401, 'invalid_api_key', '请提供正确的网关 API Key（Bearer 或 x-api-key）。')
+        }
+      }
+
+      if (pathname === '/v1/models' && request.method === 'GET') {
+        sendJson(response, 200, {
+          object: 'list',
+          data: [...models.entries()].map(([id, profile]) => ({
+            id,
+            object: 'model',
+            created: 0,
+            owned_by: 'doubao',
+            name: profile.name,
+            mode: profile.mode ?? 'cloud',
+            context_window: profile.contextWindow,
+          })),
+        })
+      } else if (pathname === '/v1/chat/completions' && request.method === 'POST') {
+        const body = await readJsonBody(request)
+        const parsed = parseOpenAIChatBody(body, allowedIds)
+        await handleOpenAIChat(response, parsed, engine, studio, signal, keepaliveMs)
+      } else if (pathname === '/v1/messages' && request.method === 'POST') {
+        const body = await readJsonBody(request)
+        const parsed = parseAnthropicBody(body, allowedIds)
+        await handleAnthropicMessages(response, parsed, engine, studio, signal, keepaliveMs)
+      } else if ((pathname === '/v1/images/generations' || pathname === '/v1/images/edits') && request.method === 'POST') {
+        const body = await readJsonBody(request)
+        await handleImageGenerations(response, body, studio, signal)
+      } else if ((pathname === '/v1/videos' || pathname === '/v1/videos/generations') && request.method === 'POST') {
+        const body = await readJsonBody(request)
+        await handleVideoCreate(response, body, studio, signal)
+      } else if (pathname === '/v1/videos' && request.method === 'GET') {
+        sendJson(response, 200, { object: 'list', data: studio.listJobs() })
+      } else if (/^\/v1\/videos\/([^/]+)$/.test(pathname ?? '') && request.method === 'GET') {
+        const jobId = decodeURIComponent(/^\/v1\/videos\/([^/]+)$/.exec(pathname)[1])
+        const job = (await studio.resumeJob?.(jobId)) ?? studio.getJob(jobId)
+        if (!job) throw new RequestError(404, 'video_job_not_found', `未找到视频任务: ${jobId}`)
+        sendJson(response, 200, job)
+      } else if (/^\/v1\/videos\/([^/]+)\/cancel$/.test(pathname ?? '') && request.method === 'POST') {
+        const jobId = decodeURIComponent(/^\/v1\/videos\/([^/]+)\/cancel$/.exec(pathname)[1])
+        const res = studio.cancelJob(jobId)
+        if (!res.ok) throw new RequestError(404, 'video_job_not_found', res.error)
+        sendJson(response, 200, res.job)
+      } else if (pathname === '/mcp' && request.method === 'POST') {
+        const body = await readJsonBody(request)
+        await handleMcpRpc(response, body, studio, signal)
+      } else {
+        throw new RequestError(404, 'not_found', '没有这个接口。可用接口：GET /health、GET /v1/models、POST /v1/chat/completions、POST /v1/messages、POST /v1/images/generations、POST /v1/videos、POST /mcp。')
+      }
+    } catch (error) {
+      if (response.destroyed || cancel.signal.aborted) return
+      const failure = error instanceof RequestError
+        ? error
+        : timeout.aborted
+          ? new RequestError(504, 'upstream_timeout', '豆包请求超时。')
+          : isRefusal(error?.message)
+            ? new RequestError(400, 'CONTENT_BLOCKED', error.message)
+            : new RequestError(502, error.code ?? 'doubao_upstream_error', error.message || '豆包请求失败。')
+      if (!response.headersSent) {
+        sendJson(response, failure.status, {
+          error: {
+            code: failure.code,
+            message: failure.message,
+            type: failure.status >= 500 ? 'server_error' : 'invalid_request_error',
+          },
+        })
+      } else {
+        response.destroy()
+      }
+    }
+  })
+  server.requestTimeout = Math.max(300_000, timeoutMs + 30_000)
+  return server
+}

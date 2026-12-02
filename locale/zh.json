@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "豆包兼容网关与创作研究插件",
+    "description": "接入 DeepSeek Harness 与本机 OpenAI/Anthropic/MCP 兼容网关：支持 15 个模型、Seedream 生图与 Seedance 生视频、创作统计画廊、无痕低留痕对话、多账号池与桌面端安全签到。仅限个人学习与兼容性研究使用，严禁违法违规用途，后果由使用者自负（部分核心技术细节不予公开）。"
+  }
+}

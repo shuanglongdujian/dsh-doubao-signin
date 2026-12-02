@@ -1,0 +1,19 @@
+# dsh-doubao-signin 组合包补丁。
+#
+# 一行 insert 即挂载 Host 半身：整个插件就是一个包，既是组合包也是插件本身。
+- insert:
+    - id: dsh-doubao-signin
+      name: 'dsh-doubao-signin'
+      config:
+        cdpPort: 9222
+        # 默认不自动拉起/重启豆包桌面客户端；选模型聊天仅走直连与独立浏览器中转。
+        relaunchClient: false
+        allowBridgeFallback: false
+        autoDiscoverClient: true
+        # 暂不在选择器展示「本地（:local）」模型，仅保留生图/生视频与豆包云端模型。
+        includeLocalModels: false
+        # 默认开启无痕模式：对话面走官方 memory_type=2，工作模型完结自动删会话，账号不留对话记录。
+        ephemeral: true
+        # 开启本机 OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) 反代网关，供外部软件直接调用。
+        openaiGatewayEnabled: true
+        openaiGatewayPort: 8793

@@ -1,0 +1,91 @@
+{
+  "name": "dsh-doubao-signin",
+  "version": "1.0.0",
+  "description": "豆包（Doubao）本地 OpenAI/Anthropic/MCP 兼容网关与 DSH 插件：15 模型、Seedream 生图、Seedance 生视频、创作画廊与安全签到（仅限个人学习研究，禁止违法用途，后果自负，部分技术保留）",
+  "type": "module",
+  "main": "./index.js",
+  "bin": {
+    "doubao-gateway": "./scripts/gateway.mjs"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./client": "./client/doubao-card.js"
+  },
+  "files": [
+    "index.js",
+    "src",
+    "client",
+    "locale",
+    "scripts/gateway.mjs",
+    "icon.svg",
+    "cordis.patch.yml",
+    "LICENSE",
+    "README.md",
+    "awesome-dsh-plugin-submission.yml"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "doubao",
+    "豆包",
+    "checkin",
+    "签到",
+    "2api"
+  ],
+  "author": "shuanglongdujian",
+  "engines": {
+    "dsh": ">=0.2.2-rc.0",
+    "node": ">=22.19.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml",
+      "platforms": [
+        "win32",
+        "darwin",
+        "linux"
+      ]
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-settings-plugins",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh-tools": "^0.2.2-rc.0",
+    "@deepseek-ai/schemastery": "~3.19.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shuanglongdujian/dsh-doubao-signin.git"
+  },
+  "homepage": "https://github.com/shuanglongdujian/dsh-doubao-signin",
+  "scripts": {
+    "test": "node --test",
+    "mount": "node test/live-mount.mjs",
+    "gateway": "node scripts/gateway.mjs",
+    "index": "node scripts/build-index.mjs",
+    "prepack": "node --test test/manifest.test.js"
+  }
+}
