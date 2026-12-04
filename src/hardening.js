@@ -14,6 +14,9 @@
  *
  * @module src/hardening.js
  */
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
 
 /** 压平后 prompt 的硬上限（字符）。与同类插件的实测值对齐。 */
 export const MAX_PROMPT_CHARS = 32_000
@@ -183,16 +186,70 @@ export class Pacer {
   }
 }
 
+const RISK_STATE_SCHEMA = 'doubao-signin/risk-cooldown/v1'
+export const DEFAULT_ACCOUNT_RISK_TTL_MS = 30 * 60_000
+
 /**
- * 风控熔断器：上游风控拒绝后进入冷却，冷却期内直接给结构化错误、不发请求。
- * 绝不自动重试——重试只会加深风控。
- * @param {object} [opts] - 配置。
- * @param {number} [opts.cooldownMs] - 冷却时长，默认 10 分钟。
+ * 默认风控记忆落盘路径（`<DSH_HOME>/doubao-signin/risk-cooldown.json`）。
+ * @returns {string} 绝对路径。
+ */
+export function defaultRiskStatePath() {
+  return join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'doubao-signin', 'risk-cooldown.json')
+}
+
+/**
+ * 风控熔断器 + 账号级短时效风控记忆：
+ * - 上游风控拒绝后进入冷却，冷却期内直接给结构化错误、不盲目重试；
+ * - 记录单账号的直连 710022004 标记（默认 30 分钟 TTL，可持久化），重启 DSH 后优先走独立网页中转。
+ * @param {object} [opts] - 配置 `{ cooldownMs, accountRiskTtlMs, stateFile }`。
  */
 export class Circuit {
   constructor(opts = {}) {
     this.cooldownMs = Math.max(0, opts.cooldownMs ?? 10 * 60_000)
+    this.accountRiskTtlMs = Math.max(0, opts.accountRiskTtlMs ?? DEFAULT_ACCOUNT_RISK_TTL_MS)
+    this.stateFile = typeof opts.stateFile === 'string' ? opts.stateFile : ''
     this.openUntil = 0
+    this.accountFlags = {}
+    this._load()
+  }
+
+  _load() {
+    if (!this.stateFile || !existsSync(this.stateFile)) return
+    try {
+      const parsed = JSON.parse(readFileSync(this.stateFile, 'utf8'))
+      const now = Date.now()
+      if (typeof parsed?.openUntil === 'number' && parsed.openUntil > now) {
+        this.openUntil = parsed.openUntil
+      }
+      if (parsed?.accounts && typeof parsed.accounts === 'object') {
+        for (const [k, until] of Object.entries(parsed.accounts)) {
+          if (typeof until === 'number' && until > now) this.accountFlags[k] = until
+        }
+      }
+    } catch {
+      // 状态文件损坏时安全退回干净初始态
+    }
+  }
+
+  _save() {
+    if (!this.stateFile) return
+    try {
+      const now = Date.now()
+      const cleanAccounts = {}
+      for (const [k, until] of Object.entries(this.accountFlags)) {
+        if (typeof until === 'number' && until > now) cleanAccounts[k] = until
+      }
+      this.accountFlags = cleanAccounts
+      mkdirSync(dirname(this.stateFile), { recursive: true })
+      writeFileSync(this.stateFile, JSON.stringify({
+        schema: RISK_STATE_SCHEMA,
+        updatedAt: new Date(now).toISOString(),
+        openUntil: this.openUntil > now ? this.openUntil : 0,
+        accounts: cleanAccounts,
+      }, null, 2), 'utf8')
+    } catch {
+      // 落盘失败不阻断内存熔断语义
+    }
   }
 
   /** @returns {boolean} 熔断中。 */
@@ -205,14 +262,41 @@ export class Circuit {
     return Math.max(0, this.openUntil - Date.now())
   }
 
-  /** 打开熔断。 @returns {void} */
+  /** 打开熔断并持久化。 @returns {void} */
   trip() {
     this.openUntil = Date.now() + this.cooldownMs
+    this._save()
   }
 
-  /** 手动解除（比如用户在客户端过了滑块）。 @returns {void} */
-  reset() {
-    this.openUntil = 0
+  /** 记录某账号直连近期触发风控（TTL 内直接改走网页中转）。 */
+  flagAccount(accountKey = 'default', ttlMs = this.accountRiskTtlMs) {
+    const key = String(accountKey || 'default')
+    this.accountFlags[key] = Date.now() + Math.max(0, ttlMs)
+    this._save()
+  }
+
+  /** 查询账号是否仍在直连风控记忆期内（过期自动清理）。 */
+  isAccountFlagged(accountKey = 'default') {
+    const key = String(accountKey || 'default')
+    const until = this.accountFlags[key]
+    if (typeof until !== 'number') return false
+    if (until <= Date.now()) {
+      delete this.accountFlags[key]
+      this._save()
+      return false
+    }
+    return true
+  }
+
+  /** 解除全部或指定账号的风控标记与熔断。 @returns {void} */
+  reset(accountKey) {
+    if (accountKey) {
+      delete this.accountFlags[String(accountKey)]
+    } else {
+      this.openUntil = 0
+      this.accountFlags = {}
+    }
+    this._save()
   }
 }
 

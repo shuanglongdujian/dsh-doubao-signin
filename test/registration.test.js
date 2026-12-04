@@ -240,14 +240,15 @@ describe('execute 的降级行为', () => {
     assert.equal(result.state, 'unlogged')
   })
 
-  test('checkin 真签到且无客户端时明确拒绝（网页代签会作废额度）', async () => {
+  test('checkin 真签到：无凭据时明确提示先登录（新实现不需要客户端）', async () => {
     const tools = await load()
     const ck = tools.find(t => t.definition.name === 'doubao_checkin').definition
     const result = await ck.execute({ dryRun: false }, { signal: undefined })
-    // 这台机器没装客户端 → 必须返回 client_required 并说明为什么不能网页代签
-    if (result.state === 'client_required') {
-      assert.equal(result.ok, false)
-      assert.match(result.message, /客户端|710010702|额度/)
+    // 新实现用 cookie + scene 参数直接签到，不需要桌面端；
+    // 没凭据时返回 client_required/nocookie 并提示先扫码登录。
+    if (result.ok === false) {
+      assert.ok(['client_required', 'no_cookie', 'error'].includes(result.state), `state=${result.state}`)
+      assert.match(result.message, /登录|凭据|扫码|签到/)
     }
   })
 

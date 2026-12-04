@@ -8,6 +8,7 @@
  * @module src/doubao-engine.js
  */
 import os from 'node:os'
+import { cleanMuseText } from './muse-engine.js'
 import {
   CHAT_PATH,
   CREATIVE_MODELS,
@@ -49,6 +50,7 @@ import {
   classifyFailure,
   cleanForWire,
   createRefusalTracker,
+  defaultRiskStatePath,
   isDoubaoFallbackReply,
   isRefusal,
 } from './hardening.js'
@@ -274,7 +276,11 @@ export function createDoubaoEngine(deps) {
     workspaceRoot,
     fetchImpl = fetch,
     pacer = new Pacer({ minIntervalMs: config.minIntervalMs }),
-    circuit = new Circuit({ cooldownMs: config.riskCooldownMs }),
+    circuit = new Circuit({
+      cooldownMs: config.riskCooldownMs,
+      accountRiskTtlMs: config.accountRiskTtlMs,
+      stateFile: deps.riskStateFile ?? (!process.env.NODE_TEST_CONTEXT && config.persistRiskState !== false ? defaultRiskStatePath() : ''),
+    }),
     log = () => {},
   } = deps
 
@@ -324,27 +330,54 @@ export function createDoubaoEngine(deps) {
    * @param {object} options - 调用参数。
    * @returns {{path: string, body: object, isNativeEphemeral: boolean, useEphemeral: boolean, budget: object, conversationId?: string}} 请求描述。
    */
+  function isolateCreativeMessages(rawMessages) {
+    const out = []
+    let seenUser = false
+    for (let i = (rawMessages?.length ?? 0) - 1; i >= 0; i -= 1) {
+      const m = rawMessages[i]
+      if (!m || typeof m !== 'object') continue
+      if (m.role !== 'user') {
+        if (seenUser) break
+        continue
+      }
+      const blocks = typeof m.content === 'string'
+        ? [m.content]
+        : Array.isArray(m.content)
+          ? m.content.filter(p => p && typeof p === 'object' && (p.type === 'text' || p.type === 'input_text')).map(p => p.text ?? '')
+          : []
+      const cleaned = blocks.map(cleanMuseText).filter(Boolean).join('\n').trim()
+      if (!cleaned) continue
+      if (out[0]?.content !== cleaned) out.unshift({ role: 'user', content: cleaned })
+      seenUser = true
+    }
+    return out
+  }
+
   function preparePayload(model, options) {
     const catalog = getEffectiveModels()
     const profile = catalog[model] ?? MODELS[model] ?? CREATIVE_MODELS[model]
     const effectiveSkill = options.skill ?? profile?.skill
     const executionMode = options.executionMode ?? parseModelMode(options.model).mode
     const isLocal = !effectiveSkill && executionMode === 'local'
+    const isCreativeSkill = effectiveSkill === 'imageGen' || effectiveSkill === 'videoGen'
+    const sourceMessages = isCreativeSkill
+      ? isolateCreativeMessages(options.messages)
+      : options.messages
     const msgs = applyCreativePromptPrefix(
-      normalizeWireMessages(options.messages, effectiveSkill ? undefined : options.system),
+      normalizeWireMessages(sourceMessages, isCreativeSkill || effectiveSkill ? undefined : options.system),
       effectiveSkill,
     )
     const toolPrompt = !effectiveSkill && options.tools?.length ? renderToolPrompt(options.tools) : ''
     const combinedToolPrompt = [isLocal ? buildLocalAgentPrompt(options, workspaceRoot) : '', toolPrompt].filter(Boolean).join('\n\n')
     const useEphemeral = config.ephemeral !== false && options.ephemeral !== false
-    const hasSkillOrAttachments = Boolean(
-      effectiveSkill
-      || options.imageAttachments?.length
+    const hasMediaAttachments = Boolean(
+      options.imageAttachments?.length
       || options.fileAttachments?.length
       || options.referenceImages?.length
       || options.referenceFiles?.length
       || collectMessageImageSources(options.messages).length,
     )
+    const hasSkillOrAttachments = Boolean(effectiveSkill || hasMediaAttachments)
     const wantsVideo = !isLocal && (effectiveSkill === 'videoGen' || isVideoCreationPrompt(msgs))
     // 视频生成 / 技能 / 附件需要 /chat/completion（完结仍自动删会话）
     const nativeEphemeral = useEphemeral && supportsNativeEphemeral(model) && !wantsVideo && !hasSkillOrAttachments
@@ -413,6 +446,7 @@ export function createDoubaoEngine(deps) {
       profile,
       effectiveSkill,
       wantsVideo,
+      hasMediaAttachments,
       isNativeEphemeral: false,
       useEphemeral,
       executionMode,
@@ -434,9 +468,50 @@ export function createDoubaoEngine(deps) {
     const identity = pickIdentity()
     let activeCookie = ''
     let lastDirectErr = null
+    const pooled = config.directFirst !== false ? listAccounts() : []
+    const cookiePre = pooled.length <= 1 ? await cookieSource().catch(() => ({ header: '' })) : null
+    const primaryAccountKey = pooled.length > 1
+      ? 'pool'
+      : String(cookiePre?.account?.id ?? 'default')
+
+    const relaySwitchAllowed = () => (
+      config.allowBrowserRelay !== false
+      && process.env.DSH_DOUBAO_BROWSER_RELAY !== '0'
+      && canBrowserRelay()
+      && Boolean(prepared.promptText)
+      && !prepared.hasMediaAttachments
+    )
+
+    if (config.directFirst !== false && circuit.isAccountFlagged(primaryAccountKey) && relaySwitchAllowed()) {
+      log(`账号(${primaryAccountKey})处于直连风控记忆期内，跳过直连直接走独立浏览器网页中转`)
+      try {
+        const relayRes = await browserRelay(prepared.promptText, {
+          signal: options.signal,
+          timeoutMs: options.timeoutMs ?? config.timeoutMs ?? 120_000,
+        })
+        return {
+          stream: relayRes.stream,
+          via: 'browser-relay',
+          getRequestId: () => undefined,
+          activeCookie: cookiePre?.header ?? '',
+          identity,
+        }
+      } catch (relayErr) {
+        log(`独立浏览器网页中转失败: ${relayErr.message}`)
+        const isRiskPrompt = /710022004|人机验证|滑块/.test(relayErr.message)
+        if (isRiskPrompt) {
+          circuit.trip()
+          log('独立浏览器触发人机验证，已进入风控熔断冷却')
+        }
+        throw upstreamError(
+          relayErr.message,
+          undefined,
+          isRiskPrompt ? 'DOUBAO_RISK_VERIFY' : 'DOUBAO_RELAY_ERROR',
+        )
+      }
+    }
 
     if (config.directFirst !== false) {
-      const pooled = listAccounts()
       const attemptDirect = async cookieHeader => {
         activeCookie = cookieHeader
         return directChatStream({
@@ -463,7 +538,7 @@ export function createDoubaoEngine(deps) {
           ? failover.result
           : { ok: false, kind: failover.result?.kind ?? 'http', code: failover.result?.code, message: failover.message ?? '所有账号都失败了' }
       } else {
-        const cookie = await cookieSource().catch(() => ({ header: '' }))
+        const cookie = cookiePre ?? await cookieSource().catch(() => ({ header: '' }))
         directRes = await attemptDirect(cookie.header)
       }
 
@@ -501,12 +576,13 @@ export function createDoubaoEngine(deps) {
         }
       }
 
+      if (directRes.kind === 'risk') {
+        circuit.flagAccount(primaryAccountKey)
+        log(`账号(${primaryAccountKey})直连触发 710022004，已记入短时效直连避让标记`)
+      }
+
       lastDirectErr = directRes
-      const canTryBrowserRelay = directRes.kind === 'risk'
-        && config.allowBrowserRelay !== false
-        && process.env.DSH_DOUBAO_BROWSER_RELAY !== '0'
-        && canBrowserRelay()
-        && Boolean(prepared.promptText)
+      const canTryBrowserRelay = directRes.kind === 'risk' && relaySwitchAllowed()
 
       if (config.allowBridgeFallback === false || typeof ensureSigner !== 'function') {
         if (canTryBrowserRelay) {
@@ -1045,7 +1121,7 @@ export function createDoubaoEngine(deps) {
           const confirmBody = buildChatBody({
             model: resolvedModel,
             modelProfile: prepared.profile,
-            messages: [{ role: 'user', content: '确认，请立即按以上参数开始生成' }],
+            messages: [{ role: 'user', content: '确认，请严格按以上参数（如有上传参考图请作为首帧）立即开始生成' }],
             reasoningEffort: options.reasoningEffort,
             conversationId: capturedCid,
             skill: prepared.effectiveSkill,

@@ -15,24 +15,29 @@
  *
  * @module dsh-doubao-signin
  */
+import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { findClient, listTargets, runCheckin } from './src/checkin.js'
-import { loadCredentials, loginWithBrowser, credentialsPath, resolveCookieHeader, readAccountCookies } from './src/login.js'
+import { loadCredentials, loginWithBrowser, openVerifyBrowser, credentialsPath, resolveCookieHeader, readAccountCookies } from './src/login.js'
 import { CREATIVE_MODELS, MODELS } from './src/protocol.js'
 import { createDoubaoEngine, parseModelMode, resolveDoubaoModel } from './src/doubao-engine.js'
 import { ClientSigner } from './src/signer.js'
 import { parseQuotaSummary, renderQuota, QUOTA_PATH } from './src/quota.js'
 import { buildDirectQuery, directPostJson, installSystemCaCertificates } from './src/direct.js'
-import { invalidateDiscovery, refreshDiscovery } from './src/discovery.js'
+import { describeEffectiveCatalog, invalidateDiscovery, refreshDiscovery } from './src/discovery.js'
 import { identityFromFingerprint } from './src/browser-fingerprint.js'
 import { findClientIdentity, toIdentity } from './src/identity.js'
 import { registerQuotaRoute } from './src/routes.js'
 import { createDoubaoAdapter, PROVIDER } from './src/doubao-adapter.js'
 import { createOpenAIGateway } from './src/openai-gateway.js'
 import { createMediaStudio, defaultJobsPath } from './src/media-jobs.js'
-import { downloadMediaToLocal, extractMediaFromMessageList, LATEST_MESSAGELIST_PATH, mediaKindForPath } from './src/media.js'
+import { createMuseStore, parseMuseCookieInput } from './src/muse-store.js'
+import { createMuseEngine, loginMuseWithBrowser } from './src/muse-engine.js'
+import { downloadMediaToLocal, extractMediaFromMessageList, LATEST_MESSAGELIST_PATH, mediaKindForPath, defaultMediaDir } from './src/media.js'
+import { createRecipeStore, enhanceMediaPrompt, fillRecipePrompt } from './src/recipes.js'
+import { probeFfmpeg, runMontage } from './src/montage.js'
 import { notifyMediaEvent } from './src/notify.js'
 import {
   accountCookieHeader,
@@ -45,6 +50,7 @@ import {
   savePool,
 } from './src/account-pool.js'
 import { runAutoCheckin, loadAutoCheckinState } from './src/auto-checkin.js'
+import { querySigninState, performCheckin } from './src/doubao-checkin.js'
 
 /** Cordis 插件名。 */
 export const name = 'doubao-signin'
@@ -63,6 +69,8 @@ export const DEFAULTS = {
   minIntervalMs: 1500,
   /** 风控熔断冷却（毫秒）。 */
   riskCooldownMs: 10 * 60_000,
+  /** 是否将账号直连风控避让标记与全局冷却落盘持久化（默认 true）。 */
+  persistRiskState: true,
   /** 直连优先：健康账号先直连；710022004 风控优先走独立浏览器中转（不依赖也不打开豆包桌面软件）。 */
   directFirst: true,
   /** 是否允许在直连失败后拉起/借助豆包桌面客户端 CDP 页面中继（默认 false，避免选豆包模型自动弹出桌面软件）。 */
@@ -354,9 +362,22 @@ export async function apply(ctx, rawConfig = {}) {
     log,
   })
 
+  // —— Muse 账号池与无头 CDP 引擎（muse.ai 生图/生视频/对话反代） ——
+  const museStore = createMuseStore({ persist: !process.env.NODE_TEST_CONTEXT })
+  const museEngine = createMuseEngine({
+    store: museStore,
+    mediaOutputDir: config.mediaOutputDir || undefined,
+    browserPath: config.museBrowserPath || undefined,
+    cdpPort: config.museCdpPort,
+  })
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => void museEngine.close(), 'doubao: muse engine')
+  }
+
   // —— 专业生图 / 生视频媒体工作室（工具、MCP、画廊与反代网关共享） ——
   const mediaStudio = createMediaStudio({
     engine,
+    museEngine,
     checkQuota: () => fetchQuotaSummary(AbortSignal.timeout(15_000)),
     resolveCookie: () => cookieSource(),
     checkConversationMedia: async cid => {
@@ -380,11 +401,13 @@ export async function apply(ctx, rawConfig = {}) {
     jobsFile: config.persistJobs !== false ? defaultJobsPath() : false,
     config,
   })
+  const recipeStore = createRecipeStore()
 
-  // —— LLM provider：让豆包模型进入 DSH 选择器 ——
+  // —— LLM provider：让豆包与 Muse 模型进入 DSH 选择器 ——
   const adapter = createDoubaoAdapter({
     config,
     engine,
+    museEngine,
     mediaStudio,
     downloadMedia: async (url, dlOpts) => {
       const cookie = await cookieSource().catch(() => ({ header: '' }))
@@ -419,7 +442,9 @@ export async function apply(ctx, rawConfig = {}) {
       try {
         server = createOpenAIGateway({
           engine,
+          museEngine,
           mediaStudio,
+          mediaOutputDir: config.mediaOutputDir || undefined,
           key,
           modelIds: config.openaiGatewayModelIds,
           includeWorkModels: config.includeWorkModels !== false,
@@ -701,19 +726,19 @@ export async function apply(ctx, rawConfig = {}) {
     name: 'doubao_checkin',
     description:
       '领取豆包「天天领额度」的每日签到（平日 200 额度，周一翻倍）。'
-      + '**只能在豆包电脑版客户端点真实按钮**——网页会话代签会返回 710010702 并作废当天额度，本工具绝不盲试接口。'
-      + 'dryRun: true 时用 Cookie 只读查询今天的签到状态。',
+      + '用逆向实证的正确参数（只传 scene）从登录态 Cookie 直接签到，**不需要豆包电脑版**。'
+      + '签到前先只读查状态，已签就跳过；签到后复核。dryRun: true 只查状态。',
     parameters: CHECKIN_PARAMETERS,
     output: {
       schema: CHECKIN_OUTPUT,
       render(_args, value) {
         const icon = value.ok ? '✓' : '✗'
         const out = [`${icon} [${value.state}] ${value.message}`]
-        if (value.before) {
-          out.push(`  签到前: canSign=${value.before.canSign} 按钮=${JSON.stringify(value.before.buttonLabels ?? [])}`)
+        if (value.before && typeof value.before === 'object') {
+          out.push(`  签到前: 已签=${value.before.checked} 连续=${value.before.days}天 状态=${value.before.status}`)
         }
         if (value.after && typeof value.after === 'object') {
-          out.push(`  签到后: canSign=${value.after.canSign} rewarded=${value.after.rewarded}`)
+          out.push(`  签到后: 已签=${value.after.checked} 连续=${value.after.days}天 +${value.after.reward}额度`)
         }
         if (value.client) out.push(`  客户端: ${value.client}`)
         return [{ type: 'text', text: out.join('\n') }]
@@ -730,28 +755,34 @@ export async function apply(ctx, rawConfig = {}) {
       }
     },
     async execute(args) {
-      if (args.dryRun === true) return readCheckinStatus()
-
+      // 拿登录 Cookie（复用项目现有的凭据来源）
+      let cookieHeader = ''
       try {
-        await findClient(args.exePath || config.exePath || undefined)
-      } catch {
-        return {
-          ok: false,
-          state: 'client_required',
-          message:
-            '签到只能在豆包电脑版客户端点真实按钮：网页会话代签会返回 710010702，'
-            + '并且会把你今天的签到机会作废（实测，不可补救）。'
-            + '请安装并登录豆包电脑版，然后我可以通过 CDP 帮你点按钮；'
-            + '或你自己去客户端点一下「免费领额度」。想先看今天签没签，用 dryRun: true。',
+        const c = await resolveCookieHeader({ fromClient: async () => '' })
+        cookieHeader = c?.header ?? ''
+      } catch { /* 下面会报 no_cookie */ }
+
+      if (args.dryRun === true) {
+        if (!cookieHeader) return readCheckinStatus() // 兜底走旧的只读路径
+        try {
+          return await querySigninState({ cookieHeader })
+        } catch (error) {
+          return { ok: false, state: 'error', message: `查询签到状态失败: ${error.message}` }
         }
       }
-      return runCheckin({
-        port: config.cdpPort,
-        exePath: args.exePath || config.exePath || undefined,
-        dryRun: false,
-        relaunchClient: args.relaunchClient ?? config.relaunchClient,
-        timeoutMs: args.timeoutMs ?? 25_000,
-      })
+
+      // 真签到：纯 HTTP scene 参数，不需要客户端
+      if (!cookieHeader) {
+        return {
+          ok: false, state: 'client_required',
+          message: '没有豆包登录凭据。先跑一次 doubao_login 扫码登录，再签到。',
+        }
+      }
+      try {
+        return await performCheckin({ cookieHeader })
+      } catch (error) {
+        return { ok: false, state: 'error', message: `签到失败: ${error.message}` }
+      }
     },
   })
 
@@ -895,14 +926,14 @@ export async function apply(ctx, rawConfig = {}) {
   ctx.tools.register({
     name: 'doubao_image',
     description:
-      '使用豆包 Seedream 模型生成图片或按参考图修改图片，自动提取无水印原图并下载落盘到本地，DSH 聊天窗口内联展示。'
+      '使用豆包 Seedream 或 Muse（model: "muse-image"）模型生成图片或按参考图修改图片，自动提取无水印原图并下载落盘到本地，DSH 聊天窗口内联展示。'
       + '支持 aspectRatio（16:9 / 9:16 / 1:1 等）、referenceImagePath（图生图/参考图）与 dryRun（不扣额度预检）。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         prompt: { type: 'string', description: '画面描述词。' },
-        model: { type: 'string', description: '可选模型 id，默认 doubao。' },
+        model: { type: 'string', description: '可选模型 id（默认 doubao；传 muse-image 走 Muse 生图）。' },
         aspectRatio: { type: 'string', description: '画面比例，例如 1:1、16:9、9:16、4:3、3:4。' },
         style: { type: 'string', description: '可选风格说明（如水彩、写实、赛博朋克）。' },
         referenceImagePath: { type: 'string', description: '可选本地参考图片路径或 URL（图生图）。' },
@@ -959,14 +990,14 @@ export async function apply(ctx, rawConfig = {}) {
   ctx.tools.register({
     name: 'doubao_video',
     description:
-      '使用豆包生成视频（支持文生视频与 imagePath 首帧图生视频），自动跟踪异步任务、下载 MP4 到本地并在 DSH 聊天窗口内联播放。'
+      '使用豆包（Seedance）或 Muse（传 model: "muse-video"）生成视频（支持文生视频与 imagePath 首帧图生视频），自动跟踪异步任务、下载 MP4 到本地并在 DSH 聊天窗口内联播放。'
       + '长耗时任务可先返回 jobId，之后通过 jobId 查询完成情况或 cancel: true 取消。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         prompt: { type: 'string', description: '视频画面/动作描述（新建任务时必填）。' },
-        model: { type: 'string', description: '可选模型 id，默认 doubao。' },
+        model: { type: 'string', description: '可选模型 id（默认 doubao；传 muse-video 走 Muse 生视频）。' },
         imagePath: { type: 'string', description: '可选首帧参考图片本地路径或 URL（图生视频）。' },
         aspectRatio: { type: 'string', description: '画面比例，例如 16:9、9:16、1:1。' },
         duration: { type: 'integer', description: '可选目标秒数（如 5 / 10）。' },
@@ -1105,6 +1136,23 @@ export async function apply(ctx, rawConfig = {}) {
   const registerRoutesOn = (scoped, server) => {
     let loginTask = null
     let loginState = { phase: 'idle' }
+    let verifyTask = null
+    let verifyState = { phase: 'idle' }
+    let museLoginTask = null
+    let museLoginState = { phase: 'idle' }
+
+    const runOnlineDiscovery = async (force = true) => {
+      const id = getIdentity()?.identity ?? identityFromFingerprint()
+      return refreshDiscovery({
+        force,
+        postJson: (p, b) => directPostJson({
+          path: p,
+          body: b,
+          identity: id,
+          getCookie: async () => (await cookieSource()).header,
+        }),
+      })
+    }
 
     registerQuotaRoute(scoped, {
       webServer: server,
@@ -1125,12 +1173,253 @@ export async function apply(ctx, rawConfig = {}) {
         log('用户手动解除了风控熔断冷却')
         return { ok: true, circuitOpen: false, circuitRemainingSec: 0, message: '已解除风控冷却，可立即重试。' }
       },
-      readMediaJobs: () => ({
-        jobs: mediaStudio.listJobs().slice(0, 30),
-        daily: mediaStudio.getDailyStats(),
-      }),
+      readModels: () => describeEffectiveCatalog(),
+      refreshModels: async () => {
+        const res = await runOnlineDiscovery(true)
+        const catalog = describeEffectiveCatalog()
+        return { ok: res.ok, ...catalog, ...(res.error ? { error: res.error } : {}) }
+      },
+      readMediaJobs: query => mediaStudio.queryGallery(query),
       resumeMediaJob: id => mediaStudio.resumeJob(id),
       cancelMediaJob: id => mediaStudio.cancelJob(id),
+      generateGalleryMedia: async body => {
+        const prompt = String(body?.prompt ?? '').trim()
+        const refs = Array.isArray(body?.referenceImages)
+          ? body.referenceImages.filter(Boolean)
+          : (body?.referenceImage ? [body.referenceImage] : [])
+        if (!prompt && !refs.length) return { ok: false, error: '请先输入画面描述或选择参考图' }
+        const kind = body?.kind === 'video' || String(body?.model || '').includes('video') ? 'video' : 'image'
+        const model = String(body?.model || (kind === 'video' ? 'muse-video' : 'muse-image')).trim()
+        const outputDir = config.mediaOutputDir || defaultMediaDir()
+        if (kind === 'video') {
+          const job = await mediaStudio.startVideoJob({
+            prompt,
+            model,
+            imagePath: refs[0],
+            ...(refs.length ? { referenceImages: refs } : {}),
+            aspectRatio: body?.aspectRatio || undefined,
+            duration: body?.duration ? Number(body.duration) : undefined,
+            style: body?.style || undefined,
+            negativePrompt: body?.negativePrompt || undefined,
+            wait: 'none',
+            outputDir,
+          })
+          return { ok: true, job }
+        }
+        const res = await mediaStudio.generateImage({
+          prompt,
+          model,
+          aspectRatio: body?.aspectRatio || undefined,
+          style: body?.style || undefined,
+          negativePrompt: body?.negativePrompt || undefined,
+          count: Math.max(1, Math.min(4, Number(body?.count ?? 1) || 1)),
+          referenceImage: refs[0],
+          referenceImages: refs,
+          outputDir,
+        })
+        const job = mediaStudio.getJob(res?.jobId)
+        if (!res?.ok) {
+          return { ok: false, error: res?.summary || job?.summary || '未能生成图片', result: res, job }
+        }
+        return { ok: true, result: res, job }
+      },
+      mutateGalleryMedia: body => {
+        if (!body?.id) return { ok: false, error: '缺少作品 id' }
+        return mediaStudio.mutateJob(body.id, {
+          favorite: body.favorite,
+          tags: body.tags,
+          note: body.note,
+          delete: body.delete === true,
+          deleteFile: body.deleteFile === true,
+        })
+      },
+      revealGalleryMedia: body => {
+        const rawPath = String(body?.path ?? '').trim()
+        if (!rawPath || !path.isAbsolute(rawPath)) return { ok: false, error: '需要有效本机绝对路径' }
+        const resolved = path.resolve(rawPath)
+        const dirs = mediaStudio.getScanDirs()
+        const allowed = dirs.some(d => {
+          const lowD = path.resolve(d).toLowerCase()
+          const lowF = resolved.toLowerCase()
+          return lowF === lowD || lowF.startsWith(`${lowD}${process.platform === 'win32' ? '\\' : '/'}`)
+        }) || mediaStudio.listJobs().some(j => j.local_path && path.resolve(j.local_path).toLowerCase() === resolved.toLowerCase())
+        if (!allowed || !fs.existsSync(resolved)) return { ok: false, error: '目标文件不在允许目录内或不存在' }
+        if (process.platform === 'win32') {
+          spawn('explorer.exe', [`/select,${resolved}`], { detached: true, stdio: 'ignore' }).unref()
+        } else if (process.platform === 'darwin') {
+          spawn('open', ['-R', resolved], { detached: true, stdio: 'ignore' }).unref()
+        } else {
+          spawn('xdg-open', [path.dirname(resolved)], { detached: true, stdio: 'ignore' }).unref()
+        }
+        return { ok: true, path: resolved }
+      },
+      readMediaRecipes: query => recipeStore.listRecipes(query),
+      mutateMediaRecipes: body => {
+        const action = String(body?.action ?? '').trim()
+        if (action === 'enhance') {
+          return {
+            ok: true,
+            prompt: enhanceMediaPrompt({
+              prompt: body.prompt,
+              kind: body.kind,
+              camera: body.camera,
+              lighting: body.lighting,
+              aspectRatio: body.aspectRatio,
+              qualityTag: body.qualityTag !== false,
+            }),
+          }
+        }
+        if (action === 'fill') {
+          const rec = recipeStore.listRecipes().recipes.find(r => r.id === body.id)
+          if (!rec) return { ok: false, error: '未找到指定配方' }
+          return { ok: true, prompt: fillRecipePrompt(rec, body.values), recipe: rec }
+        }
+        if (action === 'save') {
+          return { ok: true, recipe: recipeStore.saveCustomRecipe(body.recipe ?? body) }
+        }
+        if (action === 'delete') {
+          return { ok: recipeStore.deleteCustomRecipe(body.id) }
+        }
+        return { ok: false, error: `未知配方操作: ${action}` }
+      },
+      readMediaAssets: () => ({
+        assets: mediaStudio.listAssets(),
+        scanDirs: mediaStudio.getScanDirs(),
+      }),
+      mutateMediaAssets: body => {
+        const action = String(body?.action ?? '').trim()
+        if (action === 'saveAsset') {
+          return { ok: true, asset: mediaStudio.saveAsset(body.asset ?? body), assets: mediaStudio.listAssets() }
+        }
+        if (action === 'deleteAsset') {
+          return { ok: mediaStudio.deleteAsset(body.id), assets: mediaStudio.listAssets() }
+        }
+        if (action === 'setDirs') {
+          const dirs = mediaStudio.setExtraScanDirs(body.dirs)
+          return { ok: true, scanDirs: dirs }
+        }
+        return { ok: false, error: `未知资产操作: ${action}` }
+      },
+      runMediaMontage: async body => {
+        if (body?.action === 'probe') {
+          return probeFfmpeg()
+        }
+        const outDir = config.mediaOutputDir || defaultMediaDir()
+        const res = await runMontage({
+          segments: body?.segments,
+          aspectRatio: body?.aspectRatio || '16:9',
+          outputDir: outDir,
+        })
+        if (res.ok && res.path) {
+          const job = mediaStudio.recordStreamMedia({
+            kind: 'video',
+            model: 'ffmpeg-montage',
+            prompt: String(body?.title || `混剪成片 (${(body?.segments || []).length} 段)`),
+            items: [{ kind: 'video', url: `file://${res.path.replace(/\\/g, '/')}`, localPath: res.path, bytes: res.bytes, ext: 'mp4' }],
+            via: 'montage',
+          })
+          return { ok: true, path: res.path, bytes: res.bytes, job }
+        }
+        return res
+      },
+      readMuseStatus: () => ({
+        accounts: museStore.listAccounts(),
+        usableCount: museStore.listAccounts().filter(a => a.enabled && a.essentialOk).length,
+        loginState: museLoginState,
+      }),
+      importMuseAccount: async body => {
+        const parsed = parseMuseCookieInput(body?.cookies ?? body?.cookie ?? body?.raw ?? '')
+        if (!Object.keys(parsed.cookies).length) {
+          return { ok: false, error: '未解析到任何 Muse Cookie，请粘贴完整的 Cookie 头或导出的 JSON' }
+        }
+        if (parsed.missingEssential.length) {
+          return { ok: false, error: `缺少 Muse 核心 Cookie：${parsed.missingEssential.join(', ')}。请在浏览器登录后重试。` }
+        }
+        const account = museStore.addOrUpdateAccount({
+          cookies: parsed.cookies,
+          cookiesExp: parsed.cookiesExp,
+          label: body?.label || '',
+        })
+        const ka = await museStore.keepaliveAccount(account.id, { wakeVm: true }).catch(() => null)
+        return {
+          ok: true,
+          account: ka?.account ?? account,
+          vmState: ka?.vmState ?? null,
+          accounts: museStore.listAccounts(),
+        }
+      },
+      actionMuseAccount: async body => {
+        const action = String(body?.action ?? '').trim()
+        const id = String(body?.id ?? '').trim()
+        if (action === 'keepaliveAll') {
+          const results = []
+          for (const acc of museStore.listAccounts()) {
+            results.push(await museStore.keepaliveAccount(acc.id, { wakeVm: true }))
+          }
+          return { ok: true, results, accounts: museStore.listAccounts() }
+        }
+        if (!id) return { ok: false, error: '缺少账号 id' }
+        if (action === 'keepalive') {
+          const res = await museStore.keepaliveAccount(id, { wakeVm: true })
+          return { ...res, accounts: museStore.listAccounts() }
+        }
+        if (action === 'toggle') {
+          const acc = museStore.setEnabled(id, body?.enabled !== false)
+          return { ok: Boolean(acc), account: acc, accounts: museStore.listAccounts() }
+        }
+        if (action === 'delete') {
+          const ok = museStore.deleteAccount(id)
+          return { ok, accounts: museStore.listAccounts() }
+        }
+        return { ok: false, error: `不支持的 Muse 账号操作: ${action}` }
+      },
+      startMuseLogin: async body => {
+        if (museLoginTask) return museLoginState
+        museLoginState = { phase: 'starting', message: '正在打开独立浏览器访问 muse.ai，请完成登录…' }
+        museLoginTask = loginMuseWithBrowser({
+          store: museStore,
+          label: String(body?.label ?? '').trim(),
+          browserPath: config.museBrowserPath || undefined,
+          timeoutMs: 180_000,
+        }).then(result => {
+          museLoginState = result.ok
+            ? { phase: 'success', ok: true, message: `Muse 登录成功（${result.account?.label || '已入库'}，已保存 ${result.cookieCount} 条 Cookie）`, account: result.account }
+            : { phase: 'error', ok: false, message: result.error || 'Muse 登录失败' }
+          return result
+        }).catch(err => {
+          museLoginState = { phase: 'error', ok: false, message: err.message }
+          return { ok: false, error: err.message }
+        }).finally(() => { museLoginTask = null })
+        return museLoginState
+      },
+      pollMuseLogin: () => museLoginState,
+      cancelMuseLogin: () => { museLoginState = { phase: 'idle' } },
+      startVerify: async () => {
+        if (verifyTask) return verifyState
+        verifyState = { phase: 'starting', message: '正在打开独立验证窗口…' }
+        verifyTask = openVerifyBrowser({
+          timeoutMs: 180_000,
+          onProgress: msg => { verifyState = { phase: 'waiting', message: msg } },
+        }).then(result => {
+          verifyState = result.ok
+            ? { phase: 'success', message: result.message, ok: true }
+            : { phase: 'error', message: result.message, ok: false }
+          if (result.ok) {
+            engine.circuit.reset()
+            identityCache = undefined
+            log('人工滑块验证完成，已自动解除风控冷却并刷新指纹')
+            invalidateDiscovery()
+            void runOnlineDiscovery(true)
+          }
+          return result
+        }).catch(error => {
+          verifyState = { phase: 'error', message: error.message, ok: false }
+          return { ok: false, message: error.message }
+        }).finally(() => { verifyTask = null })
+        return verifyState
+      },
+      pollVerify: () => verifyState,
+      cancelVerify: () => { verifyState = { phase: 'idle' } },
       readQuota: async () => {
         try {
           return await fetchQuotaSummary(AbortSignal.timeout(20_000))

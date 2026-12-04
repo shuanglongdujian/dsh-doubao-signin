@@ -114,7 +114,7 @@ export const MODELS = {
   },
 }
 
-/** 专用生图 / 生视频技能模型（直接显示在模型选择器与 /v1/models 中，不生成 :local 版本）。 */
+/** 专用生图 / 生视频与 Muse 多模态模型（直接显示在模型选择器与 /v1/models 中，不生成 :local 版本）。 */
 export const CREATIVE_MODELS = {
   'doubao-image': {
     kind: 'chat', itemKey: '0', name: '豆包 生图 Seedream',
@@ -132,6 +132,41 @@ export const CREATIVE_MODELS = {
     skill: 'videoGen',
     badge: { text: { en: 'Video', zh: '生视频' }, tone: 'warning' },
   },
+  'muse-image': {
+    kind: 'chat', itemKey: 'muse-image', name: 'Muse 生图（Muse2API）',
+    desc: 'Muse（muse.ai）文生图 / 参考图编辑通道：独立无头浏览器隔离多账号，自动保活与落盘无水印原图',
+    modeId: '1', agentMode: 2, convMode: 1, effort: 3, deepThink: 0,
+    levels: [], extraParams: undefined, contextWindow: 131_072,
+    providerBackend: 'muse',
+    skill: 'imageGen',
+    badge: { text: { en: 'Muse Image', zh: 'Muse 生图' }, tone: 'info' },
+  },
+  'muse-video': {
+    kind: 'chat', itemKey: 'muse-video', name: 'Muse 生视频（Muse2API）',
+    desc: 'Muse（muse.ai）文生视频 / 首帧图生视频通道：支持 9:16 竖屏与 16:9 横屏及 5~10s 时长，自动下载 MP4 落盘',
+    modeId: '1', agentMode: 2, convMode: 1, effort: 3, deepThink: 0,
+    levels: [], extraParams: undefined, contextWindow: 131_072,
+    providerBackend: 'muse',
+    skill: 'videoGen',
+    badge: { text: { en: 'Muse Video', zh: 'Muse 视频' }, tone: 'info' },
+  },
+  'muse-spark': {
+    kind: 'chat', itemKey: 'muse-spark', name: 'Muse Spark（对话）',
+    desc: 'Muse（muse.ai）原生对话通道：独立隔离热标签页直连 Muse Spark 文本生成',
+    modeId: '1', agentMode: 2, convMode: 1, effort: 3, deepThink: 0,
+    levels: [], extraParams: undefined, contextWindow: 131_072,
+    providerBackend: 'muse',
+    badge: { text: { en: 'Muse', zh: 'Muse' }, tone: 'info' },
+  },
+}
+
+/**
+ * 判断模型 ID 是否属于 Muse（muse.ai）通道。
+ * @param {string} model - 模型 ID。
+ * @returns {boolean} 是否走 Muse 后端。
+ */
+export function isMuseModel(model) {
+  return /^muse(?:-|$)/i.test(String(model ?? '').trim())
 }
 
 const REASONING_LEVELS = {

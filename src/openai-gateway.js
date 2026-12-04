@@ -9,13 +9,14 @@
  */
 import { createServer } from 'node:http'
 import { timingSafeEqual, randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import { CREATIVE_MODELS, MODELS } from './protocol.js'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { basename, extname, resolve, sep } from 'node:path'
+import { CREATIVE_MODELS, MODELS, isMuseModel } from './protocol.js'
 import { parseModelMode } from './doubao-engine.js'
 import { getEffectiveModels } from './discovery.js'
 import { resolveChatUsage } from './tokens.js'
 import { isRefusal } from './hardening.js'
-import { formatMediaMarkdown } from './media.js'
+import { defaultMediaDir, formatMediaMarkdown } from './media.js'
 import { createMediaStudio } from './media-jobs.js'
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024
@@ -221,20 +222,24 @@ function writeSseEvent(response, eventName, payload) {
   response.write(`data: ${typeof payload === 'string' ? payload : JSON.stringify(payload)}\n\n`)
 }
 
-function gatewayPromptPreview(parsed) {
+function gatewayFullUserPrompt(parsed) {
   const list = Array.isArray(parsed?.messages) ? parsed.messages : []
   const lastUser = [...list].reverse().find(m => m?.role === 'user')
   if (!lastUser) return '网关创作'
-  if (typeof lastUser.content === 'string') return lastUser.content.trim().slice(0, 120) || '网关创作'
+  if (typeof lastUser.content === 'string') return lastUser.content.trim() || '网关创作'
   if (Array.isArray(lastUser.content)) {
     const txt = lastUser.content
       .filter(p => p && typeof p === 'object' && (p.type === 'text' || p.type === 'input_text'))
       .map(p => p.text ?? '')
       .join(' ')
       .trim()
-    return txt.slice(0, 120) || '网关创作'
+    return txt || '网关创作'
   }
   return '网关创作'
+}
+
+function gatewayPromptPreview(parsed) {
+  return gatewayFullUserPrompt(parsed).slice(0, 120)
 }
 
 function recordGatewayMediaItem(studio, tracker, parsed, item) {
@@ -258,6 +263,73 @@ function recordGatewayMediaItem(studio, tracker, parsed, item) {
   }
 }
 
+function recordGatewayChatUsage(studio, startedAt, parsed, dshOrOpenaiUsage) {
+  if (typeof studio?.recordChatUsage !== 'function' || !dshOrOpenaiUsage) return
+  try {
+    studio.recordChatUsage({
+      model: parsed.canonicalModel || parsed.requestedModel || 'doubao',
+      inputTokens: dshOrOpenaiUsage.inputTokens ?? dshOrOpenaiUsage.prompt_tokens ?? dshOrOpenaiUsage.input_tokens ?? 0,
+      outputTokens: dshOrOpenaiUsage.outputTokens ?? dshOrOpenaiUsage.completion_tokens ?? dshOrOpenaiUsage.output_tokens ?? 0,
+      thinkingTokens: dshOrOpenaiUsage.reasoningTokens ?? dshOrOpenaiUsage.completion_tokens_details?.reasoning_tokens ?? 0,
+      latencyMs: Date.now() - startedAt,
+    })
+  } catch {
+    // 统计失败不影响网关响应
+  }
+}
+
+const MIME_BY_EXT = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+}
+
+function resolveHttpMediaUrl(hostHeader, item) {
+  if (!item) return undefined
+  if (item.url && /^https?:\/\//i.test(item.url)) return item.url
+  if (item.localPath && hostHeader) {
+    return `http://${hostHeader}/v1/media/${encodeURIComponent(basename(item.localPath))}`
+  }
+  return item.url
+}
+
+function buildMuseChatAdapter(parsed, museEngine, studio, originHost) {
+  if (!museEngine) {
+    throw new RequestError(503, 'muse_not_ready', 'Muse 引擎尚未就绪，请先在设置页「Muse 引擎」登录或导入 Cookie。')
+  }
+  const canonical = parsed.canonicalModel
+  if (canonical === 'muse-image' || canonical === 'muse-video') {
+    const prompt = gatewayFullUserPrompt(parsed)
+    const runMedia = async opts => {
+      if (canonical === 'muse-image') {
+        const res = await studio.generateImage({ model: 'muse-image', prompt, signal: opts.signal })
+        const items = (res.items ?? []).map(it => ({ ...it, url: resolveHttpMediaUrl(originHost, it) || it.url }))
+        return { text: formatMediaMarkdown(items, { hasLeadingText: false }), media: items, notes: [] }
+      }
+      const job = await studio.startVideoJob({ model: 'muse-video', prompt, wait: 'until_done', signal: opts.signal })
+      if (job.status !== 'completed') throw new Error(job.error || 'Muse 视频生成未完成')
+      const items = (job.items ?? []).map(it => ({ ...it, url: resolveHttpMediaUrl(originHost, it) || it.url }))
+      return { text: formatMediaMarkdown(items, { hasLeadingText: false }), media: items, notes: [] }
+    }
+    return {
+      async chatOnce(opts) {
+        return runMedia(opts)
+      },
+      async *streamChat(opts) {
+        const out = await runMedia(opts)
+        if (out.text) yield { type: 'text', text: out.text }
+        yield { type: 'finish', reason: 'stop', text: out.text }
+      },
+    }
+  }
+  return museEngine
+}
+
 async function handleOpenAIChat(response, parsed, engine, studio, signal, keepaliveMs = 15_000) {
   const opts = {
     model: parsed.canonicalModel,
@@ -272,6 +344,14 @@ async function handleOpenAIChat(response, parsed, engine, studio, signal, keepal
   if (!parsed.stream) {
     const res = await engine.chatOnce(opts)
     for (const m of res.media ?? []) recordGatewayMediaItem(studio, mediaTracker, parsed, m)
+    const openaiUsage = res.usage?.openai ?? resolveChatUsage({
+      messages: parsed.messages,
+      tools: parsed.tools,
+      answerText: res.text,
+      thinkingText: res.thinking,
+      toolCalls: res.toolCalls,
+    }).openai
+    recordGatewayChatUsage(studio, mediaTracker.startedAt, parsed, openaiUsage)
     const message = {
       role: 'assistant',
       content: res.text || null,
@@ -288,13 +368,7 @@ async function handleOpenAIChat(response, parsed, engine, studio, signal, keepal
         message,
         finish_reason: res.toolCalls?.length ? 'tool_calls' : 'stop',
       }],
-      usage: res.usage?.openai ?? resolveChatUsage({
-        messages: parsed.messages,
-        tools: parsed.tools,
-        answerText: res.text,
-        thinkingText: res.thinking,
-        toolCalls: res.toolCalls,
-      }).openai,
+      usage: openaiUsage,
     })
     return
   }
@@ -366,14 +440,15 @@ async function handleOpenAIChat(response, parsed, engine, studio, signal, keepal
       }
     }
     writeSseEvent(response, null, chunk({}, toolIndex > 0 ? 'tool_calls' : 'stop'))
+    const finalOpenaiUsage = streamedUsage?.openai ?? resolveChatUsage({
+      messages: parsed.messages,
+      tools: parsed.tools,
+      answerText: streamedText,
+      thinkingText: streamedThinking,
+      toolCalls: streamedCalls,
+    }).openai
+    recordGatewayChatUsage(studio, mediaTracker.startedAt, parsed, finalOpenaiUsage)
     if (parsed.includeUsage) {
-      const finalOpenaiUsage = streamedUsage?.openai ?? resolveChatUsage({
-        messages: parsed.messages,
-        tools: parsed.tools,
-        answerText: streamedText,
-        thinkingText: streamedThinking,
-        toolCalls: streamedCalls,
-      }).openai
       writeSseEvent(response, null, {
         id: cid,
         object: 'chat.completion.chunk',
@@ -425,6 +500,15 @@ async function handleAnthropicMessages(response, parsed, engine, studio, signal,
       })
     }
     if (content.length === 0) content.push({ type: 'text', text: '' })
+    const anthropicUsage = res.usage?.anthropic ?? resolveChatUsage({
+      messages: parsed.messages,
+      system: parsed.system,
+      tools: parsed.tools,
+      answerText: res.text,
+      thinkingText: res.thinking,
+      toolCalls: res.toolCalls,
+    }).anthropic
+    recordGatewayChatUsage(studio, mediaTracker.startedAt, parsed, anthropicUsage)
     sendJson(response, 200, {
       id: msgId,
       type: 'message',
@@ -433,14 +517,7 @@ async function handleAnthropicMessages(response, parsed, engine, studio, signal,
       content,
       stop_reason: res.toolCalls?.length ? 'tool_use' : 'end_turn',
       stop_sequence: null,
-      usage: res.usage?.anthropic ?? resolveChatUsage({
-        messages: parsed.messages,
-        system: parsed.system,
-        tools: parsed.tools,
-        answerText: res.text,
-        thinkingText: res.thinking,
-        toolCalls: res.toolCalls,
-      }).anthropic,
+      usage: anthropicUsage,
     })
     return
   }
@@ -573,6 +650,7 @@ async function handleAnthropicMessages(response, parsed, engine, studio, signal,
       thinkingText: streamedThinking,
       toolCalls: streamedCalls,
     }).anthropic
+    recordGatewayChatUsage(studio, mediaTracker.startedAt, parsed, finalAnthropicUsage)
     writeSseEvent(response, 'message_delta', {
       type: 'message_delta',
       delta: { stop_reason: sawToolUse ? 'tool_use' : 'end_turn', stop_sequence: null },
@@ -607,7 +685,7 @@ function aspectRatioFromSize(size) {
   return `${w}:${h}`
 }
 
-async function handleImageGenerations(response, body, studio, signal) {
+async function handleImageGenerations(response, body, studio, signal, hostHeader) {
   const prompt = String(body?.prompt ?? '').trim()
   if (!prompt) throw new RequestError(400, 'invalid_request', '请提供生图提示词 prompt。')
   const parsed = typeof body?.model === 'string' && parseModelMode(body.model).baseModel
@@ -627,7 +705,7 @@ async function handleImageGenerations(response, body, studio, signal) {
     signal,
   })
   if (!res.ok || !res.items?.length) {
-    throw new RequestError(502, 'image_generation_empty', res.summary || '豆包未返回生成图片。')
+    throw new RequestError(502, 'image_generation_empty', res.summary || '上游未返回生成图片。')
   }
   const wantB64 = body.response_format === 'b64_json'
   const data = res.items.map(item => {
@@ -636,7 +714,7 @@ async function handleImageGenerations(response, body, studio, signal) {
       try { b64 = readFileSync(item.localPath).toString('base64') } catch { /* ignore */ }
     }
     return {
-      url: item.url,
+      url: resolveHttpMediaUrl(hostHeader, item),
       ...(item.localPath ? { local_path: item.localPath } : {}),
       ...(b64 ? { b64_json: b64 } : {}),
       revised_prompt: prompt,
@@ -648,7 +726,7 @@ async function handleImageGenerations(response, body, studio, signal) {
   })
 }
 
-async function handleVideoCreate(response, body, studio, signal) {
+async function handleVideoCreate(response, body, studio, signal, hostHeader) {
   const prompt = String(body?.prompt ?? '').trim()
   if (!prompt) throw new RequestError(400, 'invalid_request', '请提供视频描述 prompt。')
   const parsed = typeof body?.model === 'string' && parseModelMode(body.model).baseModel
@@ -668,6 +746,9 @@ async function handleVideoCreate(response, body, studio, signal) {
     download: body.download !== false,
     signal,
   })
+  if (job?.local_path && (!job.url || job.url.startsWith('file://')) && hostHeader) {
+    job.url = `http://${hostHeader}/v1/media/${encodeURIComponent(basename(job.local_path))}`
+  }
   const statusCode = job.status === 'queued' || job.status === 'in_progress' ? 202 : 200
   sendJson(response, statusCode, job)
 }
@@ -675,11 +756,12 @@ async function handleVideoCreate(response, body, studio, signal) {
 const MCP_TOOLS = [
   {
     name: 'doubao_image',
-    description: '调用豆包生成或参考图编辑图片，并自动下载无水印原图落盘。',
+    description: '调用豆包（Seedream）或 Muse（model="muse-image"）生成或参考图编辑图片，并自动下载无水印原图落盘。',
     inputSchema: {
       type: 'object',
       properties: {
         prompt: { type: 'string', description: '画面描述词。' },
+        model: { type: 'string', description: '可选模型 ID（默认豆包，可填 muse-image 走 Muse 生图）。' },
         aspectRatio: { type: 'string', description: '比例，如 1:1、16:9、9:16。' },
         style: { type: 'string', description: '可选风格说明。' },
         referenceImagePath: { type: 'string', description: '可选参考图本地路径或 URL。' },
@@ -690,11 +772,12 @@ const MCP_TOOLS = [
   },
   {
     name: 'doubao_video',
-    description: '调用豆包生成视频或按 jobId 查询/恢复异步视频任务（避免重复扣费）。',
+    description: '调用豆包（Seedance）或 Muse（model="muse-video"）生成视频或按 jobId 查询/恢复异步视频任务（避免重复扣费）。',
     inputSchema: {
       type: 'object',
       properties: {
         prompt: { type: 'string', description: '视频画面描述词（新任务必填）。' },
+        model: { type: 'string', description: '可选模型 ID（默认豆包，可填 muse-video 走 Muse 生视频）。' },
         jobId: { type: 'string', description: '查询或取消已有任务时的 jobId。' },
         imagePath: { type: 'string', description: '可选首帧参考图路径或 URL。' },
         aspectRatio: { type: 'string', description: '比例，如 16:9、9:16、1:1。' },
@@ -739,6 +822,7 @@ async function handleMcpRpc(response, body, studio, signal) {
     if (name === 'doubao_image') {
       data = await studio.generateImage({
         prompt: args.prompt,
+        ...(args.model ? { model: args.model } : {}),
         aspectRatio: args.aspectRatio,
         style: args.style,
         referenceImages: args.referenceImagePath ? [args.referenceImagePath] : [],
@@ -750,6 +834,7 @@ async function handleMcpRpc(response, body, studio, signal) {
       else if (args.jobId && !args.prompt) data = (await studio.resumeJob?.(args.jobId)) ?? studio.getJob(args.jobId) ?? { status: 'not_found' }
       else data = await studio.startVideoJob({
         prompt: args.prompt,
+        ...(args.model ? { model: args.model } : {}),
         imagePath: args.imagePath,
         aspectRatio: args.aspectRatio,
         duration: args.duration,
@@ -776,7 +861,9 @@ async function handleMcpRpc(response, body, studio, signal) {
  */
 export function createOpenAIGateway({
   engine,
+  museEngine,
   mediaStudio,
+  mediaOutputDir,
   key = '',
   modelIds = [],
   includeWorkModels = true,
@@ -787,7 +874,8 @@ export function createOpenAIGateway({
   if (!engine || typeof engine.streamChat !== 'function' || typeof engine.chatOnce !== 'function') {
     throw new Error('createOpenAIGateway 需要有效的 DoubaoEngine 实例')
   }
-  const studio = mediaStudio ?? createMediaStudio({ engine })
+  const studio = mediaStudio ?? createMediaStudio({ engine, museEngine })
+  const mediaRoot = resolve(mediaOutputDir || defaultMediaDir())
   if (!Array.isArray(modelIds) || modelIds.some(id => typeof id !== 'string' || !id.trim())) {
     throw new Error('openaiGatewayModelIds 必须是模型 ID 数组')
   }
@@ -857,34 +945,60 @@ export function createOpenAIGateway({
       } else if (pathname === '/v1/chat/completions' && request.method === 'POST') {
         const body = await readJsonBody(request)
         const parsed = parseOpenAIChatBody(body, allowedIds)
-        await handleOpenAIChat(response, parsed, engine, studio, signal, keepaliveMs)
+        const targetEngine = isMuseModel(parsed.canonicalModel)
+          ? buildMuseChatAdapter(parsed, museEngine, studio, request.headers.host)
+          : engine
+        await handleOpenAIChat(response, parsed, targetEngine, studio, signal, keepaliveMs)
       } else if (pathname === '/v1/messages' && request.method === 'POST') {
         const body = await readJsonBody(request)
         const parsed = parseAnthropicBody(body, allowedIds)
-        await handleAnthropicMessages(response, parsed, engine, studio, signal, keepaliveMs)
+        const targetEngine = isMuseModel(parsed.canonicalModel)
+          ? buildMuseChatAdapter(parsed, museEngine, studio, request.headers.host)
+          : engine
+        await handleAnthropicMessages(response, parsed, targetEngine, studio, signal, keepaliveMs)
       } else if ((pathname === '/v1/images/generations' || pathname === '/v1/images/edits') && request.method === 'POST') {
         const body = await readJsonBody(request)
-        await handleImageGenerations(response, body, studio, signal)
+        await handleImageGenerations(response, body, studio, signal, request.headers.host)
       } else if ((pathname === '/v1/videos' || pathname === '/v1/videos/generations') && request.method === 'POST') {
         const body = await readJsonBody(request)
-        await handleVideoCreate(response, body, studio, signal)
+        await handleVideoCreate(response, body, studio, signal, request.headers.host)
       } else if (pathname === '/v1/videos' && request.method === 'GET') {
         sendJson(response, 200, { object: 'list', data: studio.listJobs() })
       } else if (/^\/v1\/videos\/([^/]+)$/.test(pathname ?? '') && request.method === 'GET') {
         const jobId = decodeURIComponent(/^\/v1\/videos\/([^/]+)$/.exec(pathname)[1])
         const job = (await studio.resumeJob?.(jobId)) ?? studio.getJob(jobId)
         if (!job) throw new RequestError(404, 'video_job_not_found', `未找到视频任务: ${jobId}`)
+        if (job.local_path && (!job.url || job.url.startsWith('file://')) && request.headers.host) {
+          job.url = `http://${request.headers.host}/v1/media/${encodeURIComponent(basename(job.local_path))}`
+        }
         sendJson(response, 200, job)
       } else if (/^\/v1\/videos\/([^/]+)\/cancel$/.test(pathname ?? '') && request.method === 'POST') {
         const jobId = decodeURIComponent(/^\/v1\/videos\/([^/]+)\/cancel$/.exec(pathname)[1])
         const res = studio.cancelJob(jobId)
         if (!res.ok) throw new RequestError(404, 'video_job_not_found', res.error)
         sendJson(response, 200, res.job)
+      } else if (/^\/v1\/media\/([^/]+)$/.test(pathname ?? '') && request.method === 'GET') {
+        const rawName = decodeURIComponent(/^\/v1\/media\/([^/]+)$/.exec(pathname)[1])
+        if (!rawName || /[\\/]/.test(rawName) || rawName.includes('..')) {
+          throw new RequestError(400, 'invalid_media_name', '非法文件名')
+        }
+        const full = resolve(mediaRoot, rawName)
+        if (!full.startsWith(mediaRoot + sep) || !existsSync(full) || !statSync(full).isFile()) {
+          throw new RequestError(404, 'media_not_found', `未找到媒体文件: ${rawName}`)
+        }
+        const ext = extname(rawName).toLowerCase()
+        const buf = readFileSync(full)
+        response.writeHead(200, {
+          'content-type': MIME_BY_EXT[ext] ?? 'application/octet-stream',
+          'content-length': String(buf.length),
+          'cache-control': 'public, max-age=3600',
+        })
+        response.end(buf)
       } else if (pathname === '/mcp' && request.method === 'POST') {
         const body = await readJsonBody(request)
         await handleMcpRpc(response, body, studio, signal)
       } else {
-        throw new RequestError(404, 'not_found', '没有这个接口。可用接口：GET /health、GET /v1/models、POST /v1/chat/completions、POST /v1/messages、POST /v1/images/generations、POST /v1/videos、POST /mcp。')
+        throw new RequestError(404, 'not_found', '没有这个接口。可用接口：GET /health、GET /v1/models、POST /v1/chat/completions、POST /v1/messages、POST /v1/images/generations、POST /v1/videos、GET /v1/media/:name、POST /mcp。')
       }
     } catch (error) {
       if (response.destroyed || cancel.signal.aborted) return

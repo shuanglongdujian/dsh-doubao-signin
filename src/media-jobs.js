@@ -13,12 +13,14 @@
  * @module src/media-jobs.js
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path'
+import { isMuseModel } from './protocol.js'
 import { defaultMediaDir, detectMediaExtension, downloadMediaToLocal, mediaKindForPath } from './media.js'
 
-const MAX_JOBS = 100
+const MAX_JOBS = 2000
+const MAX_ASSETS = 100
 const MAX_DAILY_DAYS = 14
 const JOBS_SCHEMA = 'doubao-signin/media-jobs/v1'
 
@@ -43,11 +45,12 @@ function beijingDayKey(now = Date.now()) {
  * @param {object} opts - `{ prompt, aspectRatio, style }`。
  * @returns {string} 规范化生图文本。
  */
-export function buildImagePromptText({ prompt, aspectRatio, style } = {}) {
+export function buildImagePromptText({ prompt, aspectRatio, style, negativePrompt } = {}) {
   const base = String(prompt ?? '').trim()
   const extras = []
   if (aspectRatio) extras.push(`比例 ${aspectRatio}`)
   if (style) extras.push(`风格：${style}`)
+  if (negativePrompt) extras.push(`避开：${String(negativePrompt).trim()}`)
   const body = extras.length ? `${base}（${extras.join('，')}）` : base
   if (/^\s*生成图片[:：]/.test(body)) return body
   return `生成图片：${body}`
@@ -55,15 +58,17 @@ export function buildImagePromptText({ prompt, aspectRatio, style } = {}) {
 
 /**
  * 构造豆包视频生成提示词（兼容文生视频与首帧图生视频）。
- * @param {object} opts - `{ prompt, aspectRatio, duration, hasReferenceImage }`。
+ * @param {object} opts - `{ prompt, aspectRatio, duration, hasReferenceImage, style, negativePrompt }`。
  * @returns {string} 规范化视频生成文本。
  */
-export function buildVideoPromptText({ prompt, aspectRatio, duration, hasReferenceImage } = {}) {
+export function buildVideoPromptText({ prompt, aspectRatio, duration, hasReferenceImage, style, negativePrompt } = {}) {
   const base = String(prompt ?? '').trim()
   const extras = []
-  if (hasReferenceImage) extras.push('以上传参考图片作为首帧画面')
+  if (hasReferenceImage) extras.push('以上传参考图片作为首帧画面并保持主体外观与场景一致')
   if (aspectRatio) extras.push(`画面比例 ${aspectRatio}`)
   if (Number.isFinite(Number(duration)) && Number(duration) > 0) extras.push(`时长约 ${Number(duration)} 秒`)
+  if (style) extras.push(`风格：${style}`)
+  if (negativePrompt) extras.push(`避开：${String(negativePrompt).trim()}`)
   const body = extras.length ? `${base}（${extras.join('，')}）` : base
   if (/^\s*生成视频[:：]/.test(body)) return body
   return `生成视频：${body}`
@@ -90,6 +95,7 @@ function summarizeMedia(kind, items, text) {
 export function createMediaStudio(deps = {}) {
   const {
     engine,
+    museEngine,
     downloadMedia = downloadMediaToLocal,
     checkQuota,
     checkConversationMedia,
@@ -109,6 +115,24 @@ export function createMediaStudio(deps = {}) {
   const jobs = new Map()
   const controllers = new Map()
   const daily = {}
+  const assets = []
+  let extraScanDirs = []
+  const hiddenPaths = new Set()
+  let lastDiskScanAt = 0
+
+  const primaryMediaDir = () => resolve(config.mediaOutputDir || defaultMediaDir())
+
+  const isPathInsideDir = (filePath, dirPath) => {
+    const f = resolve(filePath).toLowerCase()
+    const d = resolve(dirPath).toLowerCase()
+    return f === d || f.startsWith(`${d}${process.platform === 'win32' ? '\\' : '/'}`)
+  }
+
+  const isOwnedMediaPath = filePath => {
+    if (!filePath || !isAbsolute(filePath)) return false
+    const roots = [primaryMediaDir(), ...extraScanDirs]
+    return roots.some(r => isPathInsideDir(filePath, r))
+  }
 
   const pruneDaily = () => {
     const keys = Object.keys(daily).sort()
@@ -119,6 +143,13 @@ export function createMediaStudio(deps = {}) {
   }
 
   const pruneJobs = () => {
+    if (jobs.size <= MAX_JOBS) return
+    for (const [k, row] of jobs.entries()) {
+      if (jobs.size <= MAX_JOBS) break
+      if (row.favorite) continue
+      jobs.delete(k)
+      controllers.delete(k)
+    }
     while (jobs.size > MAX_JOBS) {
       const oldestKey = jobs.keys().next().value
       if (!oldestKey) break
@@ -135,6 +166,9 @@ export function createMediaStudio(deps = {}) {
         schema: JOBS_SCHEMA,
         updatedAt: new Date().toISOString(),
         daily,
+        extraScanDirs,
+        hiddenPaths: [...hiddenPaths].slice(-500),
+        assets: assets.slice(0, MAX_ASSETS),
         jobs: [...jobs.values()],
       }
       writeFileSync(jobsFilePath, JSON.stringify(payload, null, 2), 'utf8')
@@ -152,6 +186,19 @@ export function createMediaStudio(deps = {}) {
           if (v && typeof v === 'object') daily[k] = { ...v }
         }
         pruneDaily()
+      }
+      if (Array.isArray(parsed?.extraScanDirs)) {
+        extraScanDirs = parsed.extraScanDirs.filter(d => typeof d === 'string' && isAbsolute(d)).map(d => resolve(d))
+      }
+      if (Array.isArray(parsed?.hiddenPaths)) {
+        for (const hp of parsed.hiddenPaths) {
+          if (typeof hp === 'string' && hp) hiddenPaths.add(resolve(hp).toLowerCase())
+        }
+      }
+      if (Array.isArray(parsed?.assets)) {
+        for (const a of parsed.assets) {
+          if (a?.id && a?.path) assets.push(a)
+        }
       }
       if (Array.isArray(parsed?.jobs)) {
         for (const row of parsed.jobs) {
@@ -172,17 +219,32 @@ export function createMediaStudio(deps = {}) {
   }
   loadPersistedState()
 
-  const recordDaily = ({ kind, ok, via, latencyMs = 0 }) => {
-    const day = beijingDayKey()
-    if (!daily[day]) daily[day] = { images: 0, videos: 0, fallbacks: 0, failures: 0, totalLatencyMs: 0 }
-    if (ok) {
-      if (kind === 'video') daily[day].videos += 1
-      else daily[day].images += 1
-      if (via === 'fallback') daily[day].fallbacks += 1
+  const ensureDayRow = (day = beijingDayKey()) => {
+    if (!daily[day]) {
+      daily[day] = {
+        images: 0, videos: 0, fallbacks: 0, failures: 0, totalLatencyMs: 0,
+        chatTurns: 0, inputTokens: 0, outputTokens: 0, thinkingTokens: 0, models: {},
+      }
     } else {
-      daily[day].failures += 1
+      daily[day].chatTurns ??= 0
+      daily[day].inputTokens ??= 0
+      daily[day].outputTokens ??= 0
+      daily[day].thinkingTokens ??= 0
+      daily[day].models ??= {}
     }
-    if (Number.isFinite(latencyMs) && latencyMs > 0) daily[day].totalLatencyMs += Math.round(latencyMs)
+    return daily[day]
+  }
+
+  const recordDaily = ({ kind, ok, via, latencyMs = 0 }) => {
+    const row = ensureDayRow()
+    if (ok) {
+      if (kind === 'video') row.videos += 1
+      else row.images += 1
+      if (via === 'fallback') row.fallbacks += 1
+    } else {
+      row.failures += 1
+    }
+    if (Number.isFinite(latencyMs) && latencyMs > 0) row.totalLatencyMs += Math.round(latencyMs)
     pruneDaily()
   }
 
@@ -213,6 +275,12 @@ export function createMediaStudio(deps = {}) {
     progress: job.progress,
     model: job.model,
     prompt: job.prompt,
+    favorite: job.favorite === true,
+    ...(Array.isArray(job.tags) && job.tags.length ? { tags: job.tags } : {}),
+    ...(job.note ? { note: job.note } : {}),
+    ...(job.aspectRatio ? { aspect_ratio: job.aspectRatio } : {}),
+    ...(job.duration ? { duration: job.duration } : {}),
+    ...(job.hasReferenceImage ? { has_reference_image: true, reference_count: job.referenceCount ?? 1 } : {}),
     ...(job.via ? { via: job.via } : {}),
     ...(job.conversationId ? { conversation_id: job.conversationId } : {}),
     created_at: Math.floor(job.createdAt / 1000),
@@ -268,20 +336,26 @@ export function createMediaStudio(deps = {}) {
     return out
   }
 
+  function formatErr(err) {
+    if (!err) return '未知错误'
+    if (typeof err === 'string') return err
+    if (typeof err.message === 'string' && err.message) return err.message
+    if (typeof err.error === 'string' && err.error) return err.error
+    try { return JSON.stringify(err) } catch { return String(err) }
+  }
+
   /**
    * 同步执行一次生图（或干跑预检），并默认下载无水印原图落盘。
    * @param {object} params - 生图请求参数。
    * @returns {Promise<object>} 生成与落盘结果。
    */
   async function generateImage(params = {}) {
-    if (!engine || typeof engine.chatOnce !== 'function') {
-      throw new Error('媒体引擎尚未就绪')
-    }
     const {
       prompt,
       model = config.defaultImageModel || config.defaultModel || 'doubao',
       aspectRatio,
       style,
+      negativePrompt,
       referenceImages = [],
       outputDir,
       download = true,
@@ -289,13 +363,21 @@ export function createMediaStudio(deps = {}) {
       signal,
       timeoutMs,
     } = params
+    const useMuse = isMuseModel(model)
+    if (useMuse && (!museEngine || typeof museEngine.generateMedia !== 'function')) {
+      throw new Error('Muse 引擎尚未就绪，请检查配置或先在设置页登录 Muse 账号')
+    }
+    if (!useMuse && (!engine || typeof engine.chatOnce !== 'function')) {
+      throw new Error('媒体引擎尚未就绪')
+    }
 
-    const cleanPrompt = String(prompt ?? '').trim()
+    const refs = Array.isArray(referenceImages) ? referenceImages.filter(Boolean) : []
+    const cleanPrompt = String(prompt ?? '').trim() || (refs.length ? '参考上传图片，保持主体外观与风格一致并优化画面质感' : '')
+    const cleanNeg = String(negativePrompt ?? '').trim()
     if (!cleanPrompt) throw new Error('生图提示词 prompt 不能为空')
     await enforceSpendGate({ isVideo: false, dryRun })
 
-    const wirePrompt = buildImagePromptText({ prompt: cleanPrompt, aspectRatio, style })
-    const refs = Array.isArray(referenceImages) ? referenceImages.filter(Boolean) : []
+    const wirePrompt = buildImagePromptText({ prompt: cleanPrompt, aspectRatio, style, negativePrompt: cleanNeg })
 
     if (dryRun) {
       return {
@@ -307,7 +389,7 @@ export function createMediaStudio(deps = {}) {
         items: [],
         localPaths: [],
         urls: [],
-        summary: `[dryRun 预检] 将以模型 "${model}" 调用豆包生图技能：${wirePrompt}${refs.length ? `（附带 ${refs.length} 张参考图）` : ''}`,
+        summary: `[dryRun 预检] 将以模型 "${model}" 调用${useMuse ? ' Muse 生图引擎' : '豆包生图技能'}：${wirePrompt}${refs.length ? `（附带 ${refs.length} 张参考图）` : ''}`,
       }
     }
 
@@ -352,31 +434,86 @@ export function createMediaStudio(deps = {}) {
     }
 
     const startedAt = Date.now()
+    const wantedCount = Math.max(1, Math.min(4, Number(params.count ?? params.n ?? 1) || 1))
+    const id = `img_${randomUUID().replaceAll('-', '').slice(0, 12)}`
+    const ctrl = new AbortController()
+    const onExternalAbort = () => ctrl.abort(signal?.reason)
+    if (signal) signal.addEventListener('abort', onExternalAbort, { once: true })
+
     let res = null
     let items = []
-    let via = 'doubao'
+    let via = useMuse ? 'muse' : 'doubao'
     let doubaoErr = null
+    const imgJob = {
+      id,
+      kind: 'image',
+      status: 'in_progress',
+      stage: useMuse ? '正在连接 Muse 云端实例' : '正在发送生图指令',
+      progress: 5,
+      model,
+      prompt: cleanPrompt,
+      ...(aspectRatio ? { aspectRatio } : {}),
+      ...(refs.length ? { hasReferenceImage: true, referenceCount: refs.length } : {}),
+      via,
+      createdAt: startedAt,
+      updatedAt: startedAt,
+      items: [],
+      summary: '生图任务进行中…',
+    }
+    pruneJobs()
+    jobs.set(id, imgJob)
+    controllers.set(id, ctrl)
+    persistState()
+
     try {
-      res = await engine.chatOnce({
-        model,
-        executionMode: 'cloud',
-        skill: 'imageGen',
-        messages: [{ role: 'user', content: wirePrompt }],
-        ...(refs.length ? { referenceImages: refs } : {}),
-        signal,
-        timeoutMs,
-      })
-      const mediaList = (res.media ?? []).filter(m => m?.url && (m.kind === 'image' || !m.kind))
-      items = download
-        ? await downloadItems(mediaList, { expectedKind: 'image', outputDir, prefix: 'doubao-img', signal })
-        : mediaList
+      for (let round = 0; round < (useMuse ? wantedCount : 1); round += 1) {
+        if (ctrl.signal.aborted) throw ctrl.signal.reason || new Error('生图任务已取消')
+        if (useMuse) {
+          res = await museEngine.generateMedia({
+            kind: 'image',
+            prompt: cleanPrompt,
+            aspectRatio,
+            style,
+            ...(cleanNeg ? { negativePrompt: cleanNeg } : {}),
+            referenceImage: refs[0],
+            ...(refs.length ? { referenceImages: refs } : {}),
+            outputDir: outputDir || config.mediaOutputDir || defaultMediaDir(),
+            download,
+            onProgress: (p, stageText) => {
+              const base = Math.round((round / wantedCount) * 100)
+              const slice = Math.round((Number(p) || 0) / wantedCount)
+              imgJob.progress = Math.max(imgJob.progress, Math.min(98, base + slice))
+              if (stageText) imgJob.stage = wantedCount > 1 ? `第 ${round + 1}/${wantedCount} 张 · ${stageText}` : stageText
+              imgJob.updatedAt = Date.now()
+            },
+            signal: ctrl.signal,
+            timeoutMs,
+          })
+          if (Array.isArray(res?.items)) items.push(...res.items)
+        } else {
+          res = await engine.chatOnce({
+            model,
+            executionMode: 'cloud',
+            skill: 'imageGen',
+            messages: [{ role: 'user', content: wirePrompt }],
+            ...(refs.length ? { referenceImages: refs } : {}),
+            signal: ctrl.signal,
+            timeoutMs,
+          })
+          const mediaList = (res.media ?? []).filter(m => m?.url && (m.kind === 'image' || !m.kind))
+          const downloaded = download
+            ? await downloadItems(mediaList, { expectedKind: 'image', outputDir, prefix: 'doubao-img', signal: ctrl.signal })
+            : mediaList
+          items.push(...downloaded)
+        }
+      }
     } catch (err) {
-      doubaoErr = err
+      if (!items.length) doubaoErr = err
     }
 
-    if (!items.length && config.fallbackImageBaseUrl && config.fallbackImageModel) {
+    if (!items.length && !ctrl.signal.aborted && config.fallbackImageBaseUrl && config.fallbackImageModel) {
       try {
-        const fbItems = await tryFallbackImage({ prompt: cleanPrompt, aspectRatio, outputDir, download, signal })
+        const fbItems = await tryFallbackImage({ prompt: cleanPrompt, aspectRatio, outputDir, download, signal: ctrl.signal })
         if (fbItems?.length) {
           items = fbItems
           via = 'fallback'
@@ -387,56 +524,56 @@ export function createMediaStudio(deps = {}) {
       }
     }
 
+    if (signal) signal.removeEventListener('abort', onExternalAbort)
+    controllers.delete(id)
+
     const elapsedMs = Date.now() - startedAt
     if (doubaoErr && !items.length) {
+      const errMsg = formatErr(doubaoErr)
       recordDaily({ kind: 'image', ok: false, via, latencyMs: elapsedMs })
-      const errJob = {
-        id: `img_${randomUUID().replaceAll('-', '').slice(0, 12)}`,
-        kind: 'image',
-        status: 'failed',
-        stage: 'failed',
-        progress: 0,
-        model,
-        prompt: cleanPrompt,
-        via,
-        createdAt: startedAt,
-        updatedAt: Date.now(),
-        items: [],
-        error: doubaoErr?.message ?? String(doubaoErr),
-        summary: `生图失败: ${doubaoErr?.message ?? doubaoErr}`,
+      if (ctrl.signal.aborted) {
+        imgJob.status = 'cancelled'
+        imgJob.stage = 'cancelled'
+        imgJob.error = '生图任务已取消'
+        imgJob.summary = imgJob.error
+        imgJob.progress = 0
+        imgJob.updatedAt = Date.now()
+        jobs.set(id, imgJob)
+        persistState()
+        throw new Error('生图任务已取消')
       }
-      pruneJobs()
-      jobs.set(errJob.id, errJob)
+      imgJob.status = 'failed'
+      imgJob.stage = 'failed'
+      imgJob.error = errMsg
+      imgJob.summary = `生图失败: ${errMsg}`
+      imgJob.progress = 0
+      imgJob.updatedAt = Date.now()
+      jobs.set(id, imgJob)
       persistState()
-      throw doubaoErr
+      throw doubaoErr instanceof Error ? doubaoErr : new Error(errMsg)
     }
 
+    const actualKind = items.some(i => i.kind === 'video') && !items.some(i => i.kind === 'image') ? 'video' : 'image'
     const localPaths = items.map(i => i.localPath).filter(Boolean)
     const urls = items.map(i => i.url).filter(Boolean)
     const leadText = via === 'fallback'
       ? `豆包主通道未出图，已自动降级到备用通道（${config.fallbackImageModel}）生成：`
       : (res?.text || '')
-    const summary = summarizeMedia('image', items, leadText)
+    const summary = summarizeMedia(actualKind, items, leadText)
 
-    const imgJob = {
-      id: `img_${randomUUID().replaceAll('-', '').slice(0, 12)}`,
-      kind: 'image',
-      status: items.length > 0 ? 'completed' : 'failed',
-      stage: items.length > 0 ? 'completed' : 'failed',
-      progress: items.length > 0 ? 100 : 0,
-      model: via === 'fallback' ? config.fallbackImageModel : (res?.model || model),
-      prompt: cleanPrompt,
-      via,
-      createdAt: startedAt,
-      updatedAt: Date.now(),
-      items,
-      url: urls[0],
-      localPath: localPaths[0],
-      summary,
-    }
-    pruneJobs()
-    jobs.set(imgJob.id, imgJob)
-    recordDaily({ kind: 'image', ok: items.length > 0, via, latencyMs: elapsedMs })
+    imgJob.kind = actualKind
+    imgJob.status = items.length > 0 ? 'completed' : 'failed'
+    imgJob.stage = items.length > 0 ? 'completed' : 'failed'
+    imgJob.progress = items.length > 0 ? 100 : 0
+    imgJob.model = via === 'fallback' ? config.fallbackImageModel : (res?.model || model)
+    imgJob.via = via
+    imgJob.items = items
+    imgJob.url = urls[0]
+    imgJob.localPath = localPaths[0]
+    imgJob.summary = summary
+    imgJob.updatedAt = Date.now()
+    jobs.set(id, imgJob)
+    recordDaily({ kind: actualKind, ok: items.length > 0, via, latencyMs: elapsedMs })
     persistState()
     if (items.length > 0) void emitNotify(imgJob, elapsedMs)
 
@@ -461,15 +598,14 @@ export function createMediaStudio(deps = {}) {
    * @returns {Promise<object>} 视频任务快照。
    */
   async function startVideoJob(params = {}) {
-    if (!engine || typeof engine.streamChat !== 'function') {
-      throw new Error('媒体引擎尚未就绪')
-    }
     const {
       prompt,
       model = config.defaultVideoModel || 'doubao',
       imagePath,
       aspectRatio,
       duration,
+      style,
+      negativePrompt,
       wait = 'grace',
       waitGraceMs = config.videoWaitGraceMs ?? 120_000,
       outputDir,
@@ -477,16 +613,28 @@ export function createMediaStudio(deps = {}) {
       dryRun = false,
       signal,
     } = params
+    const useMuse = isMuseModel(model)
+    if (useMuse && (!museEngine || typeof museEngine.generateMedia !== 'function')) {
+      throw new Error('Muse 引擎尚未就绪，请检查配置或先在设置页登录 Muse 账号')
+    }
+    if (!useMuse && (!engine || typeof engine.streamChat !== 'function')) {
+      throw new Error('媒体引擎尚未就绪')
+    }
 
-    const cleanPrompt = String(prompt ?? '').trim()
+    const refs = Array.isArray(params.referenceImages) && params.referenceImages.length
+      ? params.referenceImages.filter(Boolean)
+      : (imagePath ? [imagePath] : [])
+    const cleanPrompt = String(prompt ?? '').trim() || (refs.length ? '基于上传参考图片作为首帧，生成自然流畅的动态视频' : '')
+    const cleanNeg = String(negativePrompt ?? '').trim()
     if (!cleanPrompt) throw new Error('生视频提示词 prompt 不能为空')
     await enforceSpendGate({ isVideo: true, dryRun })
 
-    const refs = imagePath ? [imagePath] : []
     const wirePrompt = buildVideoPromptText({
       prompt: cleanPrompt,
       aspectRatio,
       duration,
+      style,
+      negativePrompt: cleanNeg,
       hasReferenceImage: refs.length > 0,
     })
 
@@ -502,7 +650,7 @@ export function createMediaStudio(deps = {}) {
         wirePrompt,
         referenceCount: refs.length,
         items: [],
-        summary: `[dryRun 预检] 将以模型 "${model}" 调用豆包视频技能：${wirePrompt}${refs.length ? `（首帧参考图: ${refs[0]}）` : ''}`,
+        summary: `[dryRun 预检] 将以模型 "${model}" 调用${useMuse ? ' Muse 视频引擎' : '豆包视频技能'}：${wirePrompt}${refs.length ? `（首帧参考图: ${refs[0]}）` : ''}`,
       }
     }
 
@@ -517,7 +665,10 @@ export function createMediaStudio(deps = {}) {
       progress: 5,
       model,
       prompt: cleanPrompt,
-      via: 'doubao',
+      ...(aspectRatio ? { aspectRatio } : {}),
+      ...(duration ? { duration } : {}),
+      ...(refs.length ? { hasReferenceImage: true, referenceCount: refs.length } : {}),
+      via: useMuse ? 'muse' : 'doubao',
       conversationId: undefined,
       createdAt: now,
       updatedAt: now,
@@ -546,38 +697,67 @@ export function createMediaStudio(deps = {}) {
         job.updatedAt = Date.now()
         persistState()
 
-        for await (const ev of engine.streamChat({
-          model,
-          executionMode: 'cloud',
-          skill: 'videoGen',
-          ephemeral: false,
-          messages: [{ role: 'user', content: wirePrompt }],
-          ...(refs.length ? { referenceImages: refs } : {}),
-          signal: ctrl.signal,
-          mediaPollTimeoutMs: config.mediaPollTimeoutMs ?? 600_000,
-        })) {
-          if (ev.type === 'text' && ev.text) {
-            replyText += ev.text
-            job.stage = 'rendering'
-            job.progress = Math.max(job.progress, 40)
-            job.updatedAt = Date.now()
-          } else if (ev.type === 'media' && ev.media) {
-            collectedMedia.push(ev.media)
-            job.stage = ev.media.kind === 'video' ? 'downloading' : 'rendering'
-            job.progress = Math.max(job.progress, ev.media.kind === 'video' ? 85 : 55)
-            job.updatedAt = Date.now()
-          } else if (ev.type === 'meta' && ev.conversationId && !job.conversationId) {
-            job.conversationId = ev.conversationId
-            job.updatedAt = Date.now()
-            persistState()
+        let items = []
+        if (useMuse) {
+          const museRes = await museEngine.generateMedia({
+            kind: 'video',
+            prompt: cleanPrompt,
+            aspectRatio,
+            duration,
+            ...(style ? { style } : {}),
+            ...(cleanNeg ? { negativePrompt: cleanNeg } : {}),
+            referenceImage: refs[0],
+            ...(refs.length ? { referenceImages: refs } : {}),
+            outputDir: outputDir || config.mediaOutputDir || defaultMediaDir(),
+            download,
+            onProgress: (p, stageText) => {
+              job.stage = stageText || 'rendering'
+              job.progress = Math.max(job.progress, Number(p) || 20)
+              job.updatedAt = Date.now()
+            },
+            signal: ctrl.signal,
+          })
+          items = Array.isArray(museRes?.items) ? museRes.items : []
+          if (museRes?.summary) replyText = museRes.summary
+        } else {
+          for await (const ev of engine.streamChat({
+            model,
+            executionMode: 'cloud',
+            skill: 'videoGen',
+            ephemeral: false,
+            messages: [{ role: 'user', content: wirePrompt }],
+            ...(refs.length ? { referenceImages: refs } : {}),
+            signal: ctrl.signal,
+            mediaPollTimeoutMs: config.mediaPollTimeoutMs ?? 600_000,
+          })) {
+            if (ev.type === 'think' && ev.text) {
+              const stageHint = ev.text.trim().replace(/\s+/g, ' ').slice(0, 64)
+              if (stageHint) job.stage = stageHint
+              job.progress = Math.min(80, Math.max(job.progress, 45) + 5)
+              job.updatedAt = Date.now()
+            } else if (ev.type === 'text' && ev.text) {
+              replyText += ev.text
+              job.stage = '豆包云端渲染视频中'
+              job.progress = Math.max(job.progress, 40)
+              job.updatedAt = Date.now()
+            } else if (ev.type === 'media' && ev.media) {
+              collectedMedia.push(ev.media)
+              job.stage = ev.media.kind === 'video' ? '正在下载成片' : 'rendering'
+              job.progress = Math.max(job.progress, ev.media.kind === 'video' ? 85 : 55)
+              job.updatedAt = Date.now()
+            } else if (ev.type === 'meta' && ev.conversationId && !job.conversationId) {
+              job.conversationId = ev.conversationId
+              job.updatedAt = Date.now()
+              persistState()
+            }
           }
-        }
 
-        const preferred = collectedMedia.filter(m => m.kind === 'video')
-        const finalMedia = preferred.length > 0 ? preferred : collectedMedia
-        const items = download
-          ? await downloadItems(finalMedia, { expectedKind: 'video', outputDir, prefix: 'doubao-vid', signal: ctrl.signal })
-          : finalMedia
+          const preferred = collectedMedia.filter(m => m.kind === 'video')
+          const finalMedia = preferred.length > 0 ? preferred : collectedMedia
+          items = download
+            ? await downloadItems(finalMedia, { expectedKind: 'video', outputDir, prefix: 'doubao-vid', signal: ctrl.signal })
+            : finalMedia
+        }
         const primaryVideo = items.find(m => m.kind === 'video') ?? items[0]
 
         job.items = items
@@ -611,7 +791,7 @@ export function createMediaStudio(deps = {}) {
         } else {
           job.status = 'failed'
           job.stage = 'failed'
-          job.error = err?.message ?? String(err)
+          job.error = formatErr(err)
           job.summary = `视频生成失败: ${job.error}`
           recordDaily({ kind: 'video', ok: false, via: job.via, latencyMs: elapsedMs })
           void emitNotify(job, elapsedMs)
@@ -701,14 +881,15 @@ export function createMediaStudio(deps = {}) {
   function cancelJob(jobId) {
     const id = String(jobId ?? '').trim()
     const job = jobs.get(id)
-    if (!job) return { ok: false, error: `未找到视频任务: ${id}` }
+    if (!job) return { ok: false, error: `未找到任务: ${id}` }
+    const cancelReason = job.kind === 'image' ? '生图任务已取消' : '视频生成任务已取消'
     const ctrl = controllers.get(id)
-    if (ctrl) ctrl.abort(new Error('cancelled_by_user'))
+    if (ctrl) ctrl.abort(new Error(cancelReason))
     if (job.status === 'queued' || job.status === 'in_progress') {
       job.status = 'cancelled'
       job.stage = 'cancelled'
-      job.error = '视频生成任务已取消'
-      job.summary = job.error
+      job.error = cancelReason
+      job.summary = cancelReason
       job.updatedAt = Date.now()
       persistState()
     }
@@ -717,15 +898,54 @@ export function createMediaStudio(deps = {}) {
 
   function getDailyStats() {
     const today = beijingDayKey()
-    const current = daily[today] ?? { images: 0, videos: 0, fallbacks: 0, failures: 0, totalLatencyMs: 0 }
+    const current = daily[today] ?? {
+      images: 0, videos: 0, fallbacks: 0, failures: 0, totalLatencyMs: 0,
+      chatTurns: 0, inputTokens: 0, outputTokens: 0, thinkingTokens: 0, models: {},
+    }
     return {
       today,
-      stats: { ...current },
+      stats: {
+        chatTurns: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        models: {},
+        ...current,
+      },
       recentDays: Object.entries(daily)
         .sort(([a], [b]) => b.localeCompare(a))
         .slice(0, 7)
         .map(([date, row]) => ({ date, ...row })),
     }
+  }
+
+  /**
+   * 登记单轮对话 Token 与模型使用统计（不存聊天内容正文，只记数值计数）。
+   * @param {object} params - `{ model, inputTokens, outputTokens, thinkingTokens, latencyMs }`。
+   * @returns {object} 今日汇总快照。
+   */
+  function recordChatUsage(params = {}) {
+    const row = ensureDayRow()
+    const model = String(params.model || 'doubao').trim() || 'doubao'
+    const inTok = Math.max(0, Math.round(Number(params.inputTokens) || 0))
+    const outTok = Math.max(0, Math.round(Number(params.outputTokens) || 0))
+    const thinkTok = Math.max(0, Math.round(Number(params.thinkingTokens) || 0))
+    const lat = Math.max(0, Math.round(Number(params.latencyMs) || 0))
+
+    row.chatTurns += 1
+    row.inputTokens += inTok
+    row.outputTokens += outTok
+    row.thinkingTokens += thinkTok
+    if (lat > 0) row.totalLatencyMs += lat
+
+    if (!row.models[model]) row.models[model] = { turns: 0, inputTokens: 0, outputTokens: 0 }
+    row.models[model].turns += 1
+    row.models[model].inputTokens += inTok
+    row.models[model].outputTokens += outTok
+
+    pruneDaily()
+    persistState()
+    return getDailyStats()
   }
 
   /**
@@ -788,13 +1008,239 @@ export function createMediaStudio(deps = {}) {
     return snapshotJob(job)
   }
 
+  function syncDiskMedia(force = false) {
+    if (!jobsFilePath && !config.mediaOutputDir) return 0
+    const now = Date.now()
+    if (!force && now - lastDiskScanAt < 8_000) return 0
+    lastDiskScanAt = now
+
+    const indexedPaths = new Set()
+    for (const j of jobs.values()) {
+      if (j.localPath) indexedPaths.add(resolve(j.localPath).toLowerCase())
+      for (const it of j.items ?? []) {
+        const p = it?.localPath || it?.local_path
+        if (p) indexedPaths.add(resolve(p).toLowerCase())
+      }
+    }
+
+    const dirs = [primaryMediaDir(), ...extraScanDirs]
+    let added = 0
+    for (const dir of dirs) {
+      if (!dir || !existsSync(dir)) continue
+      let names
+      try {
+        names = readdirSync(dir)
+      } catch {
+        continue
+      }
+      for (const name of names) {
+        const full = resolve(join(dir, name))
+        const key = full.toLowerCase()
+        if (indexedPaths.has(key) || hiddenPaths.has(key)) continue
+        const kind = mediaKindForPath(full)
+        if (kind !== 'image' && kind !== 'video') continue
+        let st
+        try {
+          st = statSync(full)
+        } catch {
+          continue
+        }
+        if (!st.isFile() || st.size <= 0) continue
+        const id = `disk_${createHash('sha256').update(key).digest('hex').slice(0, 12)}`
+        const ext = extname(full).slice(1).toLowerCase()
+        const fileUrl = `file://${full.replace(/\\/g, '/')}`
+        const inferredModel = /^muse-/i.test(name)
+          ? (kind === 'video' ? 'muse-video' : 'muse-image')
+          : /^montage-/i.test(name)
+            ? 'ffmpeg-montage'
+            : 'local-file'
+        const mtime = Math.trunc(st.mtimeMs || now)
+        const entry = {
+          id,
+          kind,
+          status: 'completed',
+          stage: 'completed',
+          progress: 100,
+          model: inferredModel,
+          prompt: name.replace(/\.[^.]+$/, ''),
+          via: 'disk',
+          createdAt: mtime,
+          updatedAt: mtime,
+          items: [{ kind, url: fileUrl, localPath: full, bytes: st.size, ext }],
+          url: fileUrl,
+          localPath: full,
+          summary: `本地媒体文件: "${full}"`,
+        }
+        pruneJobs()
+        jobs.set(id, entry)
+        indexedPaths.add(key)
+        added += 1
+      }
+    }
+    if (added > 0) persistState()
+    return added
+  }
+
+  function queryGallery(filter = {}) {
+    syncDiskMedia(filter.refresh === true || filter.refresh === '1')
+    let list = [...jobs.values()].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+    const kind = String(filter.kind ?? '').trim().toLowerCase()
+    if (kind === 'image' || kind === 'video') {
+      list = list.filter(j => j.kind === kind)
+    }
+    const source = String(filter.source ?? '').trim().toLowerCase()
+    if (source === 'muse') {
+      list = list.filter(j => String(j.model || '').startsWith('muse-') || String(j.via || '').startsWith('muse'))
+    } else if (source === 'doubao') {
+      list = list.filter(j => String(j.model || '').startsWith('doubao') || j.via === 'doubao')
+    } else if (source === 'disk') {
+      list = list.filter(j => j.via === 'disk')
+    }
+    if (filter.favorite === true || filter.favorite === '1' || filter.favorite === 'true') {
+      list = list.filter(j => j.favorite === true)
+    }
+    const q = String(filter.q ?? '').trim().toLowerCase()
+    if (q) {
+      list = list.filter(j => {
+        const hay = `${j.prompt || ''} ${j.model || ''} ${j.note || ''} ${(j.tags || []).join(' ')} ${j.localPath ? basename(j.localPath) : ''}`.toLowerCase()
+        return hay.includes(q)
+      })
+    }
+    const total = list.length
+    const offset = Math.max(0, Number(filter.offset) || 0)
+    const limit = Math.max(1, Math.min(200, Number(filter.limit) || 80))
+    return {
+      total,
+      items: list.slice(offset, offset + limit).map(snapshotJob),
+      scanDirs: [primaryMediaDir(), ...extraScanDirs],
+      assets: [...assets],
+      daily: getDailyStats(),
+    }
+  }
+
+  function mutateJob(jobId, patch = {}) {
+    const id = String(jobId ?? '').trim()
+    const job = jobs.get(id)
+    if (!job) return { ok: false, error: `未找到媒体记录: ${id}` }
+
+    if (patch.delete === true) {
+      const paths = new Set()
+      if (job.localPath) paths.add(job.localPath)
+      for (const it of job.items ?? []) {
+        const p = it?.localPath || it?.local_path
+        if (p) paths.add(p)
+      }
+      let unlinked = 0
+      for (const p of paths) {
+        hiddenPaths.add(resolve(p).toLowerCase())
+        if (patch.deleteFile === true && isOwnedMediaPath(p) && existsSync(p)) {
+          try {
+            unlinkSync(p)
+            unlinked += 1
+          } catch {
+            // 忽略文件被占用等删除异常
+          }
+        }
+      }
+      jobs.delete(id)
+      controllers.delete(id)
+      persistState()
+      return { ok: true, deleted: id, unlinked }
+    }
+
+    if (typeof patch.favorite === 'boolean') job.favorite = patch.favorite
+    if (Array.isArray(patch.tags)) {
+      job.tags = patch.tags.map(s => String(s).trim()).filter(Boolean).slice(0, 10)
+    }
+    if (typeof patch.note === 'string') job.note = patch.note.trim().slice(0, 400)
+    job.updatedAt = Date.now()
+    persistState()
+    return { ok: true, job: snapshotJob(job) }
+  }
+
+  function listAssets() {
+    return [...assets]
+  }
+
+  function saveAsset(input = {}) {
+    const name = String(input.name ?? '').trim().slice(0, 60)
+    const rawPath = String(input.path ?? '').trim()
+    if (!name || !rawPath) throw new Error('保存参考资产需要名称和本地媒体路径')
+    const resolved = resolve(rawPath)
+    const kind = mediaKindForPath(resolved) || (input.kind === 'video' ? 'video' : 'image')
+    const existing = assets.find(a => resolve(a.path).toLowerCase() === resolved.toLowerCase())
+    if (existing) {
+      existing.name = name
+      existing.kind = kind
+      existing.updatedAt = Date.now()
+      persistState()
+      return existing
+    }
+    const entry = {
+      id: `ast_${randomUUID().replaceAll('-', '').slice(0, 10)}`,
+      name,
+      kind,
+      path: resolved,
+      ...(input.jobId ? { jobId: String(input.jobId) } : {}),
+      createdAt: Date.now(),
+    }
+    assets.unshift(entry)
+    if (assets.length > MAX_ASSETS) assets.length = MAX_ASSETS
+    persistState()
+    return entry
+  }
+
+  function deleteAsset(assetId) {
+    const idx = assets.findIndex(a => a.id === String(assetId ?? '').trim())
+    if (idx === -1) return false
+    assets.splice(idx, 1)
+    persistState()
+    return true
+  }
+
+  function setExtraScanDirs(nextDirs = []) {
+    const primary = primaryMediaDir().toLowerCase()
+    const cleaned = []
+    const seen = new Set([primary])
+    for (const raw of Array.isArray(nextDirs) ? nextDirs : []) {
+      const s = String(raw ?? '').trim()
+      if (!s || !isAbsolute(s)) continue
+      const r = resolve(s)
+      // 禁止把磁盘根目录或 `/` 加为扫描根目录，避免卡顿与权限风险
+      if (r === dirname(r)) continue
+      const low = r.toLowerCase()
+      if (seen.has(low)) continue
+      try {
+        if (statSync(r).isDirectory()) {
+          seen.add(low)
+          cleaned.push(r)
+        }
+      } catch {
+        // 忽略不存在目录
+      }
+    }
+    extraScanDirs = cleaned.slice(0, 12)
+    lastDiskScanAt = 0
+    persistState()
+    return [primaryMediaDir(), ...extraScanDirs]
+  }
+
   return {
     generateImage,
     startVideoJob,
     resumeJob,
     recordStreamMedia,
+    recordChatUsage,
     getJob,
     listJobs,
+    queryGallery,
+    syncDiskMedia,
+    mutateJob,
+    listAssets,
+    saveAsset,
+    deleteAsset,
+    getScanDirs: () => [primaryMediaDir(), ...extraScanDirs],
+    setExtraScanDirs,
     cancelJob,
     getDailyStats,
     isMediaPathSupported: p => Boolean(mediaKindForPath(p)),

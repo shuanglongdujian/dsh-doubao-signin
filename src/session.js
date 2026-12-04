@@ -16,6 +16,7 @@
 import fs from 'node:fs'
 import { spawn } from 'node:child_process'
 import { CdpClient, listTargets } from './checkin.js'
+import { installSystemCaCertificates } from './direct.js'
 import { browserProfileDir, findBrowser, loadCredentials, saveCredentials, sessionReadiness, cookieHeaderOf } from './login.js'
 
 /** 登录失效的错误码。 */
@@ -33,6 +34,7 @@ const PROBE_PATH = '/alice/commerce/sale/subscription/quota/summary/'
  * @returns {Promise<{valid: boolean, code?: number, reason: string}>} 判定结果。
  */
 export async function checkSession(cookieHeader, opts = {}) {
+  installSystemCaCertificates()
   const fetchImpl = opts.fetchImpl ?? fetch
   if (!cookieHeader) return { valid: false, reason: '没有凭据' }
   try {

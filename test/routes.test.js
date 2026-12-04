@@ -364,3 +364,48 @@ test('registerQuotaRoute：/media/jobs 与 /media/resume /media/cancel 路由受
   await cancelHandler({ method: 'GET', url: '/plugins/dsh-doubao-signin/media/cancel?id=vid_1', headers: { host: '127.0.0.1:8793' }, socket: { localAddress: '127.0.0.1' } }, cBad)
   assert.equal(cBad.statusCode, 405)
 })
+
+test('registerQuotaRoute：/models 与 /verify/* 路由受 loopback 保护与方法约束', async () => {
+  const h = makeHarness()
+  let vPhase = 'idle'
+  registerQuotaRoute(h.ctx, {
+    readQuota: async () => ({ ok: true }),
+    readModels: () => ({ models: [{ id: 'doubao-2.1-pro', rate: '0.65x' }], discovery: { discoveredCount: 15 } }),
+    refreshModels: async () => ({ ok: true, models: [{ id: 'doubao-2.1-pro', rate: '0.50x' }], discovery: { discoveredCount: 16 } }),
+    startVerify: async () => { vPhase = 'waiting'; return { phase: vPhase, message: '请过滑块' } },
+    pollVerify: () => ({ phase: vPhase }),
+    cancelVerify: () => { vPhase = 'idle' },
+  })
+  h.boot()
+  const modelsH = h.registered.find(r => r.path.endsWith('/models')).handler
+  const vStart = h.registered.find(r => r.path.endsWith('/verify/start')).handler
+  const vPoll = h.registered.find(r => r.path.endsWith('/verify/poll')).handler
+  const vCancel = h.registered.find(r => r.path.endsWith('/verify/cancel')).handler
+
+  const mGet = h.makeRes()
+  await modelsH(h.makeReq('GET', { host: '127.0.0.1:8793' }), mGet)
+  assert.equal(mGet.statusCode, 200)
+  assert.equal(mGet.body.models[0].rate, '0.65x')
+
+  const mPost = h.makeRes()
+  await modelsH(h.makeReq('POST', { host: '127.0.0.1:8793' }), mPost)
+  assert.equal(mPost.statusCode, 200)
+  assert.equal(mPost.body.models[0].rate, '0.50x')
+
+  const vs = h.makeRes()
+  await vStart(h.makeReq('POST', { host: 'localhost:1' }), vs)
+  assert.equal(vs.statusCode, 200)
+  assert.equal(vs.body.phase, 'waiting')
+
+  const vp = h.makeRes()
+  await vPoll(h.makeReq('GET', { host: 'localhost:1' }), vp)
+  assert.equal(vp.body.phase, 'waiting')
+
+  const vc = h.makeRes()
+  await vCancel(h.makeReq('POST', { host: 'localhost:1' }), vc)
+  assert.equal(vc.body.phase, 'idle')
+
+  const badOrigin = h.makeRes()
+  await vStart(h.makeReq('POST', { host: '127.0.0.1:8793', origin: 'https://evil.example' }), badOrigin)
+  assert.equal(badOrigin.statusCode, 403)
+})

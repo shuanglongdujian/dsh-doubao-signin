@@ -14,6 +14,46 @@ export const BRIEF_LIST_PATH = '/alice/slot/action_bar_v3/brief_list'
 export const DISCOVERY_TTL_MS = 10 * 60 * 1000
 const UNAVAILABLE_ITEM_KEYS = new Set(['4'])
 
+/** 离线静态倍率快照（在线 `brief_list` 成功拉取后会自动用最新倍率覆盖，绝不回滚）。 */
+export const FALLBACK_MODEL_RATES = Object.freeze({
+  '9': '小额免费',
+  'seed-lite-7b': '限时优惠 0.01x',
+  '5': '0.65x',
+  'person-deepseek-v4-1-flash-261017': '限时优惠 0.01x',
+  'person-kimi-k3-1-pro-261111': '0.95x',
+  'person-kimi-k3-1-pro-highspeed-261111': '1.44x',
+  'person-kimi-k3-261111': '1.48x',
+  'person-glm-5-3-261111': '0.80x',
+  'person-glm-5-3-flash-261111': '0.08x',
+  'person-deepseek-v4-pro-ga-260813': '0.46x',
+})
+
+/**
+ * 提取模型的展示倍率文案（优先在线最新值，离线回退静态快照）。
+ * @param {object} [profile] - 模型档案。
+ * @returns {string} 倍率文本（无则空串）。
+ */
+export function modelRateText(profile) {
+  const live = typeof profile?.rate?.text === 'string' ? profile.rate.text.trim() : ''
+  if (live) return live
+  const key = profile?.itemKey
+  return (key && FALLBACK_MODEL_RATES[key]) || ''
+}
+
+/**
+ * 为选择器构造带运行模式与积分倍率的展示名（只改显示文案，不改变路由 id）。
+ * @param {string} baseName - 模型中文/英文名称。
+ * @param {string} [modeLabel] - 运行模式标签，如 `'云端'` / `'本地'` / `''`。
+ * @param {object} [profile] - 模型档案。
+ * @returns {string} 完整展示名称。
+ */
+export function formatModelDisplayName(baseName, modeLabel = '', profile = undefined) {
+  const rate = modelRateText(profile)
+  const parts = [modeLabel, rate].filter(Boolean)
+  if (!parts.length) return baseName
+  return modeLabel ? `${baseName}（${parts.join(' · ')}）` : `${baseName} · ${rate}`
+}
+
 function looksLikeModelKey(value) {
   return typeof value === 'string' && /^[\w.-]{1,64}$/.test(value)
 }
@@ -179,6 +219,25 @@ export function getDiscoveryState() {
     totalCount: Object.keys(getEffectiveModels()).length,
     lastRefreshedAt,
   }
+}
+
+/**
+ * 导出适合设置页「模型」标签页直接展示的模型清单（含在线新模型与实时倍率）。
+ * @returns {{discovery: object, models: Array<object>}} 模型目录快照。
+ */
+export function describeEffectiveCatalog() {
+  const effective = getEffectiveModels()
+  const models = Object.entries(effective).map(([id, m]) => ({
+    id,
+    name: m.name ?? id,
+    key: m.itemKey ?? '',
+    work: m.agentMode === 1,
+    ctx: Number(m.contextWindow ?? 131_072),
+    levels: Array.isArray(m.levels) && m.levels.length ? m.levels.join('/') : '—',
+    rate: modelRateText(m),
+    discovered: m.discovered === true,
+  }))
+  return { discovery: getDiscoveryState(), models }
 }
 
 /** 清空内存缓存（测试或重新登录后使用）。 */

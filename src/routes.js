@@ -77,6 +77,30 @@ export const MEDIA_RESUME_ROUTE_PATH = '/plugins/dsh-doubao-signin/media/resume'
 /** 取消进行中视频任务路由。 */
 export const MEDIA_CANCEL_ROUTE_PATH = '/plugins/dsh-doubao-signin/media/cancel'
 
+/** 画廊直出生图/生视频、作品变更（收藏/标签/删除）、定位文件、配方灵感、参考资产与短片拼接路由。 */
+export const MEDIA_GENERATE_ROUTE_PATH = '/plugins/dsh-doubao-signin/media/generate'
+export const MEDIA_MUTATE_ROUTE_PATH = '/plugins/dsh-doubao-signin/media/mutate'
+export const MEDIA_REVEAL_ROUTE_PATH = '/plugins/dsh-doubao-signin/media/reveal'
+export const MEDIA_RECIPES_ROUTE_PATH = '/plugins/dsh-doubao-signin/media/recipes'
+export const MEDIA_ASSETS_ROUTE_PATH = '/plugins/dsh-doubao-signin/media/assets'
+export const MEDIA_MONTAGE_ROUTE_PATH = '/plugins/dsh-doubao-signin/media/montage'
+
+/** 线上模型菜单与积分倍率查询/刷新路由。 */
+export const MODELS_ROUTE_PATH = '/plugins/dsh-doubao-signin/models'
+
+/** 一键打开独立验证浏览器（人工过滑块 + 同步 Cookie/指纹）路由。 */
+export const VERIFY_START_ROUTE_PATH = '/plugins/dsh-doubao-signin/verify/start'
+export const VERIFY_POLL_ROUTE_PATH = '/plugins/dsh-doubao-signin/verify/poll'
+export const VERIFY_CANCEL_ROUTE_PATH = '/plugins/dsh-doubao-signin/verify/cancel'
+
+/** Muse 账号池与一键登录控制路由。 */
+export const MUSE_STATUS_ROUTE_PATH = '/plugins/dsh-doubao-signin/muse/status'
+export const MUSE_IMPORT_ROUTE_PATH = '/plugins/dsh-doubao-signin/muse/accounts/import'
+export const MUSE_ACTION_ROUTE_PATH = '/plugins/dsh-doubao-signin/muse/accounts/action'
+export const MUSE_LOGIN_START_ROUTE_PATH = '/plugins/dsh-doubao-signin/muse/login/start'
+export const MUSE_LOGIN_POLL_ROUTE_PATH = '/plugins/dsh-doubao-signin/muse/login/poll'
+export const MUSE_LOGIN_CANCEL_ROUTE_PATH = '/plugins/dsh-doubao-signin/muse/login/cancel'
+
 /**
  * 解析 HTTP `Range: bytes=start-end` 头。
  * @param {string|undefined} header - Range 请求头。
@@ -179,11 +203,30 @@ export function registerQuotaRoute(ctx, {
   startLogin,
   pollLogin,
   cancelLogin,
+  startVerify,
+  pollVerify,
+  cancelVerify,
   readStatus,
   resetCircuit,
+  readModels,
+  refreshModels,
   readMediaJobs,
   resumeMediaJob,
   cancelMediaJob,
+  generateGalleryMedia,
+  mutateGalleryMedia,
+  revealGalleryMedia,
+  readMediaRecipes,
+  mutateMediaRecipes,
+  readMediaAssets,
+  mutateMediaAssets,
+  runMediaMontage,
+  readMuseStatus,
+  importMuseAccount,
+  actionMuseAccount,
+  startMuseLogin,
+  pollMuseLogin,
+  cancelMuseLogin,
   webServer,
   log = {},
 }) {
@@ -203,6 +246,18 @@ export function registerQuotaRoute(ctx, {
     const json = (res, code, body) => {
       res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' })
       res.end(JSON.stringify(body))
+    }
+
+    const readJsonReqBody = async (req, limitBytes = 2 * 1024 * 1024) => {
+      let size = 0
+      const parts = []
+      for await (const chunk of req) {
+        size += chunk.length
+        if (size > limitBytes) throw new Error(`请求体超过 ${Math.round(limitBytes / 1024 / 1024)} MiB`)
+        parts.push(chunk)
+      }
+      const raw = Buffer.concat(parts).toString('utf8').trim()
+      return raw ? JSON.parse(raw) : {}
     }
 
     // —— 额度（GET，只读）——
@@ -317,6 +372,92 @@ export function registerQuotaRoute(ctx, {
         },
       })
     }
+
+    // —— 一键打开验证浏览器过滑块：start / poll / cancel ——
+    if (typeof startVerify === 'function') {
+      route({
+        kind: 'exact',
+        path: VERIFY_START_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            json(res, 200, await startVerify())
+          } catch (error) {
+            log.error?.(`verify start 失败: ${error.message}`)
+            json(res, 500, { ok: false, phase: 'error', message: 'verify start failed' })
+          }
+        },
+      })
+    }
+    if (typeof pollVerify === 'function') {
+      route({
+        kind: 'exact',
+        path: VERIFY_POLL_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'GET') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            json(res, 200, pollVerify())
+          } catch {
+            json(res, 500, { phase: 'error', message: 'verify poll failed' })
+          }
+        },
+      })
+    }
+    if (typeof cancelVerify === 'function') {
+      route({
+        kind: 'exact',
+        path: VERIFY_CANCEL_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            cancelVerify()
+            json(res, 200, { ok: true, phase: 'idle' })
+          } catch {
+            json(res, 500, { ok: false, phase: 'error', message: 'verify cancel failed' })
+          }
+        },
+      })
+    }
+
+    // —— 模型与积分倍率菜单（GET 读取，POST 在线强制刷新）——
+    if (typeof readModels === 'function' || typeof refreshModels === 'function') {
+      route({
+        kind: 'exact',
+        path: MODELS_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method === 'GET' && typeof readModels === 'function') {
+            try {
+              const catalog = await readModels()
+              json(res, 200, { ok: true, models: catalog?.models ?? [], discovery: catalog?.discovery ?? {} })
+            } catch (error) {
+              log.error?.(`models read 失败: ${error.message}`)
+              json(res, 500, { ok: false, error: 'models-read-failed' })
+            }
+            return
+          }
+          if (req.method === 'POST' && typeof refreshModels === 'function') {
+            try {
+              const out = await refreshModels()
+              json(res, 200, {
+                ok: out?.ok !== false,
+                models: out?.models ?? [],
+                discovery: out?.discovery ?? {},
+                ...(out?.error ? { error: out.error } : {}),
+              })
+            } catch (error) {
+              log.error?.(`models refresh 失败: ${error.message}`)
+              json(res, 500, { ok: false, error: 'models-refresh-failed' })
+            }
+            return
+          }
+          json(res, 405, { error: 'method not allowed' })
+        },
+      })
+    }
     if (typeof readStatus === 'function') {
       route({
         kind: 'exact',
@@ -374,15 +515,162 @@ export function registerQuotaRoute(ctx, {
           if (!passLoopback(req, res)) return
           if (req.method !== 'GET') { json(res, 405, { error: 'method not allowed' }); return }
           try {
-            const info = await readMediaJobs()
+            let query = {}
+            try {
+              const sp = new URL(req.url ?? '', 'http://127.0.0.1').searchParams
+              query = {
+                kind: sp.get('kind') ?? '',
+                source: sp.get('source') ?? '',
+                favorite: sp.get('favorite') ?? '',
+                q: sp.get('q') ?? '',
+                refresh: sp.get('refresh') ?? '',
+                offset: sp.get('offset') ?? '',
+                limit: sp.get('limit') ?? '',
+              }
+            } catch { /* ignore */ }
+            const info = await readMediaJobs(query)
             json(res, 200, {
               ok: true,
-              jobs: Array.isArray(info?.jobs) ? info.jobs : [],
+              jobs: Array.isArray(info?.jobs) ? info.jobs : (Array.isArray(info?.items) ? info.items : []),
+              ...(Number.isFinite(info?.total) ? { total: info.total } : {}),
+              ...(Array.isArray(info?.scanDirs) ? { scanDirs: info.scanDirs } : {}),
+              ...(Array.isArray(info?.assets) ? { assets: info.assets } : {}),
               daily: info?.daily ?? { stats: { images: 0, videos: 0, fallbacks: 0, failures: 0 }, recentDays: [] },
             })
           } catch (error) {
             log.error?.(`media jobs 失败: ${error.message}`)
             json(res, 500, { ok: false, error: 'media-jobs-failed' })
+          }
+        },
+      })
+    }
+    if (typeof generateGalleryMedia === 'function') {
+      route({
+        kind: 'exact',
+        path: MEDIA_GENERATE_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            const body = await readJsonReqBody(req, 16 * 1024 * 1024)
+            const out = await generateGalleryMedia(body ?? {})
+            json(res, out?.ok === false ? 400 : 200, out ?? { ok: false })
+          } catch (error) {
+            json(res, 400, { ok: false, error: error?.message ?? 'media-generate-failed' })
+          }
+        },
+      })
+    }
+    if (typeof mutateGalleryMedia === 'function') {
+      route({
+        kind: 'exact',
+        path: MEDIA_MUTATE_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            const body = await readJsonReqBody(req)
+            const out = await mutateGalleryMedia(body ?? {})
+            json(res, out?.ok === false ? 400 : 200, out ?? { ok: false })
+          } catch (error) {
+            json(res, 400, { ok: false, error: error?.message ?? 'media-mutate-failed' })
+          }
+        },
+      })
+    }
+    if (typeof revealGalleryMedia === 'function') {
+      route({
+        kind: 'exact',
+        path: MEDIA_REVEAL_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            const body = await readJsonReqBody(req)
+            const out = await revealGalleryMedia(body ?? {})
+            json(res, out?.ok === false ? 400 : 200, out ?? { ok: false })
+          } catch (error) {
+            json(res, 400, { ok: false, error: error?.message ?? 'media-reveal-failed' })
+          }
+        },
+      })
+    }
+    if (typeof readMediaRecipes === 'function' || typeof mutateMediaRecipes === 'function') {
+      route({
+        kind: 'exact',
+        path: MEDIA_RECIPES_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method === 'GET' && typeof readMediaRecipes === 'function') {
+            try {
+              const sp = new URL(req.url ?? '', 'http://127.0.0.1').searchParams
+              const out = await readMediaRecipes({
+                kind: sp.get('kind') ?? '',
+                category: sp.get('category') ?? '',
+                q: sp.get('q') ?? '',
+              })
+              json(res, 200, { ok: true, ...out })
+            } catch (error) {
+              json(res, 500, { ok: false, error: error?.message ?? 'media-recipes-failed' })
+            }
+            return
+          }
+          if (req.method === 'POST' && typeof mutateMediaRecipes === 'function') {
+            try {
+              const body = await readJsonReqBody(req)
+              const out = await mutateMediaRecipes(body ?? {})
+              json(res, out?.ok === false ? 400 : 200, out ?? { ok: false })
+            } catch (error) {
+              json(res, 400, { ok: false, error: error?.message ?? 'media-recipes-failed' })
+            }
+            return
+          }
+          json(res, 405, { error: 'method not allowed' })
+        },
+      })
+    }
+    if (typeof readMediaAssets === 'function' || typeof mutateMediaAssets === 'function') {
+      route({
+        kind: 'exact',
+        path: MEDIA_ASSETS_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method === 'GET' && typeof readMediaAssets === 'function') {
+            try {
+              const out = await readMediaAssets()
+              json(res, 200, { ok: true, ...out })
+            } catch (error) {
+              json(res, 500, { ok: false, error: error?.message ?? 'media-assets-failed' })
+            }
+            return
+          }
+          if (req.method === 'POST' && typeof mutateMediaAssets === 'function') {
+            try {
+              const body = await readJsonReqBody(req)
+              const out = await mutateMediaAssets(body ?? {})
+              json(res, out?.ok === false ? 400 : 200, out ?? { ok: false })
+            } catch (error) {
+              json(res, 400, { ok: false, error: error?.message ?? 'media-assets-failed' })
+            }
+            return
+          }
+          json(res, 405, { error: 'method not allowed' })
+        },
+      })
+    }
+    if (typeof runMediaMontage === 'function') {
+      route({
+        kind: 'exact',
+        path: MEDIA_MONTAGE_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            const body = await readJsonReqBody(req)
+            const out = await runMediaMontage(body ?? {})
+            json(res, out?.ok === false ? 400 : 200, out ?? { ok: false })
+          } catch (error) {
+            json(res, 500, { ok: false, error: error?.message ?? 'media-montage-failed' })
           }
         },
       })
@@ -508,6 +796,102 @@ export function registerQuotaRoute(ctx, {
         createReadStream(resolved).pipe(res)
       },
     })
+
+    if (typeof readMuseStatus === 'function') {
+      route({
+        kind: 'exact',
+        path: MUSE_STATUS_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'GET') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            const info = await readMuseStatus()
+            json(res, 200, { ok: true, ...(info && typeof info === 'object' ? info : {}) })
+          } catch (error) {
+            log.error?.(`muse status 失败: ${error.message}`)
+            json(res, 500, { ok: false, error: 'muse-status-failed' })
+          }
+        },
+      })
+    }
+    if (typeof importMuseAccount === 'function') {
+      route({
+        kind: 'exact',
+        path: MUSE_IMPORT_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            const body = await readJsonReqBody(req)
+            const out = await importMuseAccount(body)
+            json(res, out?.ok === false ? 400 : 200, out ?? { ok: true })
+          } catch (error) {
+            json(res, 400, { ok: false, error: error.message || 'muse-import-failed' })
+          }
+        },
+      })
+    }
+    if (typeof actionMuseAccount === 'function') {
+      route({
+        kind: 'exact',
+        path: MUSE_ACTION_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            const body = await readJsonReqBody(req)
+            const out = await actionMuseAccount(body)
+            json(res, out?.ok === false ? 400 : 200, out ?? { ok: true })
+          } catch (error) {
+            json(res, 400, { ok: false, error: error.message || 'muse-action-failed' })
+          }
+        },
+      })
+    }
+    if (typeof startMuseLogin === 'function') {
+      route({
+        kind: 'exact',
+        path: MUSE_LOGIN_START_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            const body = await readJsonReqBody(req).catch(() => ({}))
+            const state = await startMuseLogin(body)
+            json(res, 200, { ok: true, ...(state ?? {}) })
+          } catch (error) {
+            json(res, 500, { ok: false, phase: 'error', message: error.message })
+          }
+        },
+      })
+      route({
+        kind: 'exact',
+        path: MUSE_LOGIN_POLL_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'GET') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            json(res, 200, { ok: true, ...(await pollMuseLogin?.() ?? { phase: 'idle' }) })
+          } catch (error) {
+            json(res, 500, { ok: false, phase: 'error', message: error.message })
+          }
+        },
+      })
+      route({
+        kind: 'exact',
+        path: MUSE_LOGIN_CANCEL_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            await cancelMuseLogin?.()
+            json(res, 200, { ok: true, phase: 'idle' })
+          } catch (error) {
+            json(res, 500, { ok: false, phase: 'error', message: error.message })
+          }
+        },
+      })
+    }
 
     return () => {
       for (const dispose of disposers) {

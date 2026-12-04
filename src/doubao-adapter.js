@@ -9,9 +9,11 @@
  * @module src/doubao-adapter.js
  */
 import { randomUUID } from 'node:crypto'
-import { CREATIVE_MODELS, MODELS, modelReasoningInfo } from './protocol.js'
+import { CREATIVE_MODELS, MODELS, isMuseModel, modelReasoningInfo } from './protocol.js'
 import { createDoubaoEngine, parseModelMode } from './doubao-engine.js'
-import { getEffectiveModels } from './discovery.js'
+import { formatModelDisplayName, getEffectiveModels } from './discovery.js'
+import { cleanMuseText } from './muse-engine.js'
+import { localSessionTitle } from './session-title.js'
 import { resolveChatUsage } from './tokens.js'
 import { downloadMediaToLocal, formatMediaMarkdown } from './media.js'
 
@@ -34,20 +36,47 @@ function buildDownloadSignal(parentSignal, timeoutMs) {
   }
 }
 
-function extractPromptPreview(messages) {
+function extractUserPrompt(messages) {
   if (!Array.isArray(messages)) return ''
-  const lastUser = [...messages].reverse().find(m => m?.role === 'user')
-  if (!lastUser) return ''
-  if (typeof lastUser.content === 'string') return lastUser.content.trim().slice(0, 120)
-  if (Array.isArray(lastUser.content)) {
-    return lastUser.content
-      .filter(p => p && typeof p === 'object' && (p.type === 'text' || p.type === 'input_text'))
-      .map(p => p.text ?? '')
-      .join(' ')
-      .trim()
-      .slice(0, 120)
+  const parts = []
+  let seenRealUser = false
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (!m || typeof m !== 'object') continue
+    if (m.role !== 'user') {
+      if (seenRealUser) break
+      continue
+    }
+    const rawBlocks = typeof m.content === 'string'
+      ? [m.content]
+      : Array.isArray(m.content)
+        ? m.content
+            .filter(p => p && typeof p === 'object' && (p.type === 'text' || p.type === 'input_text'))
+            .map(p => p.text ?? '')
+        : []
+    const cleaned = rawBlocks.map(cleanMuseText).filter(Boolean).join('\n').trim()
+    if (!cleaned) continue
+    if (parts[0] !== cleaned) parts.unshift(cleaned)
+    seenRealUser = true
   }
-  return ''
+  return parts.join('\n').trim()
+}
+
+function extractRefImagesFromMessages(messages) {
+  if (!Array.isArray(messages)) return []
+  const lastUser = [...messages].reverse().find(m => m?.role === 'user')
+  if (!lastUser || !Array.isArray(lastUser.content)) return []
+  const out = []
+  for (const p of lastUser.content) {
+    if (!p || typeof p !== 'object') continue
+    if (p.type === 'image_url') {
+      const url = typeof p.image_url === 'string' ? p.image_url : p.image_url?.url
+      if (url) out.push(url)
+    } else if (p.type === 'image' && p.source?.data) {
+      out.push(`data:${p.source.media_type || 'image/png'};base64,${p.source.data}`)
+    }
+  }
+  return out
 }
 
 /** 注册到选择器的 provider id。 */
@@ -61,6 +90,7 @@ export const PROVIDER = 'doubao'
 export function createDoubaoAdapter(deps) {
   const config = deps.config ?? {}
   const engine = deps.engine ?? createDoubaoEngine(deps)
+  const museEngine = deps.museEngine
   const downloadMedia = deps.downloadMedia
   const mediaStudio = deps.mediaStudio
   const log = deps.log
@@ -104,7 +134,7 @@ export function createDoubaoAdapter(deps) {
         return baseEntries.map(([id, m]) => ({
           provider,
           id,
-          name: m.name ?? id,
+          name: formatModelDisplayName(m.name ?? id, '', m),
           ...(m.desc ? { description: m.desc } : {}),
           inputModalities: ['text'],
         }))
@@ -122,7 +152,7 @@ export function createDoubaoAdapter(deps) {
       const cloudModels = baseEntries.map(([id, m]) => ({
         provider,
         id,
-        name: `${m.name ?? id}（云端）`,
+        name: formatModelDisplayName(m.name ?? id, '云端', m),
         description: `豆包云端能力：支持生图、生视频与云端表格/文档/PPT生成（${m.desc ?? '云端运行'}）`,
         badge: { text: { en: 'Cloud', zh: '云端' }, tone: 'info' },
         inputModalities: ['text'],
@@ -133,7 +163,7 @@ export function createDoubaoAdapter(deps) {
       const localModels = baseEntries.map(([id, m]) => ({
         provider,
         id: `${id}:local`,
-        name: `${m.name ?? id}（本地）`,
+        name: formatModelDisplayName(m.name ?? id, '本地', m),
         description: m.agentMode === 2
           ? `本地电脑操控【推荐·纯净工具通道】：无豆包云端沙箱干扰，稳定调用本机 pwsh/文件工具（${m.desc ?? '本地执行'}）`
           : `本地电脑操控【办公模型兼容】：支持本机工具调用，但上游偶发抢跑云端沙箱或截断工具格式；稳定操控推荐优先用「豆包 专家（本地）」（${m.desc ?? '本地执行'}）`,
@@ -151,11 +181,14 @@ export function createDoubaoAdapter(deps) {
       const creative = CREATIVE_MODELS[canonical]
       const known = creative ?? catalog[canonical] ?? MODELS[canonical]
       const reasoning = modelReasoningInfo(canonical, catalog)
-      const suffix = creative ? '' : (parsed.mode === 'local' ? '（本地）' : '（云端）')
+      const modeLabel = creative ? '' : (parsed.mode === 'local' ? '本地' : '云端')
+      const displayName = known?.name
+        ? (creative ? known.name : formatModelDisplayName(known.name, modeLabel, known))
+        : model
       return {
         provider,
         id: model,
-        name: known?.name ? `${known.name}${suffix}` : model,
+        name: displayName,
         ...(known?.desc ? { description: known.desc } : {}),
         inputModalities: creative ? ['text', 'image'] : ['text'],
         ...(reasoning ? { reasoning } : {}),
@@ -224,12 +257,111 @@ export function createDoubaoAdapter(deps) {
         executionMode: options?.executionMode ?? parsedModel.mode,
       }
       const turnStartedAt = Date.now()
-      const turnPrompt = extractPromptPreview(options?.messages)
+      const turnFullPrompt = extractUserPrompt(options?.messages)
+      const turnPrompt = turnFullPrompt.slice(0, 120)
       let turnJobId = ''
       let capturedCid
 
+      const runUpstreamEvents = async function* () {
+        const baseId = parsedModel.baseModel
+        if (isMuseModel(baseId)) {
+          const localTitle = localSessionTitle(options)
+          if (localTitle !== undefined) {
+            yield { type: 'text', text: localTitle }
+            yield { type: 'finish', reason: 'stop' }
+            return
+          }
+          const refs = extractRefImagesFromMessages(options?.messages)
+          if (baseId === 'muse-image') {
+            if (!turnFullPrompt && !refs.length) {
+              throw new Error('请填写要生成的图片描述内容')
+            }
+            let items = []
+            if (mediaStudio?.generateImage) {
+              const res = await mediaStudio.generateImage({
+                model: 'muse-image',
+                prompt: turnFullPrompt || '基于附带参考图重新绘制并优化细节',
+                referenceImages: refs,
+                signal: options?.signal,
+              })
+              items = res?.items ?? []
+            } else if (museEngine?.generateMedia) {
+              const res = await museEngine.generateMedia({
+                kind: 'image',
+                prompt: turnFullPrompt || '基于附带参考图重新绘制并优化细节',
+                referenceImage: refs[0],
+                signal: options?.signal,
+              })
+              items = res?.items ?? []
+            } else {
+              throw new Error('Muse 生图引擎尚未就绪，请先在设置页「Muse 引擎」登录或导入 Cookie')
+            }
+            for (const item of items) yield { type: 'media', media: item, alreadyRecorded: Boolean(mediaStudio?.generateImage) }
+            yield { type: 'finish', reason: 'stop' }
+            return
+          }
+          if (baseId === 'muse-video') {
+            if (!turnFullPrompt && !refs.length) {
+              throw new Error('请填写要生成的视频画面描述内容')
+            }
+            let items = []
+            if (mediaStudio?.startVideoJob) {
+              const job = await mediaStudio.startVideoJob({
+                model: 'muse-video',
+                prompt: turnFullPrompt || '根据附带首帧图生成流畅自然的动态视频',
+                imagePath: refs[0],
+                wait: 'until_done',
+                signal: options?.signal,
+              })
+              if (job.status !== 'completed') throw new Error(job.error || 'Muse 视频生成未完成')
+              items = job?.items ?? []
+            } else if (museEngine?.generateMedia) {
+              const res = await museEngine.generateMedia({
+                kind: 'video',
+                prompt: turnFullPrompt || '根据附带首帧图生成流畅自然的动态视频',
+                referenceImage: refs[0],
+                signal: options?.signal,
+              })
+              items = res?.items ?? []
+            } else {
+              throw new Error('Muse 视频引擎尚未就绪，请先在设置页「Muse 引擎」登录或导入 Cookie')
+            }
+            for (const item of items) yield { type: 'media', media: item, alreadyRecorded: Boolean(mediaStudio?.startVideoJob) }
+            yield { type: 'finish', reason: 'stop' }
+            return
+          }
+          if (!museEngine?.streamChat) {
+            throw new Error('Muse 对话引擎尚未就绪，请先在设置页「Muse 引擎」登录或导入 Cookie')
+          }
+          yield* museEngine.streamChat({
+            messages: options?.messages,
+            signal: options?.signal,
+          })
+          return
+        }
+        if (baseId === 'doubao-image' || baseId === 'doubao-video') {
+          const localTitle = localSessionTitle(options)
+          if (localTitle !== undefined) {
+            yield { type: 'text', text: localTitle }
+            yield { type: 'finish', reason: 'stop' }
+            return
+          }
+          const refs = extractRefImagesFromMessages(options?.messages)
+          const cleanPrompt = turnFullPrompt || (baseId === 'doubao-video' ? '根据附带图片生成流畅动态视频' : '根据附带参考图重新绘制并优化细节')
+          yield* engine.streamChat({
+            ...engineOptions,
+            system: undefined,
+            tools: undefined,
+            messages: [{ role: 'user', content: cleanPrompt }],
+            ...(refs.length && !engineOptions.referenceImages?.length ? { referenceImages: refs } : {}),
+          })
+          return
+        }
+        yield* engine.streamChat(engineOptions)
+      }
+
       try {
-        for await (const ev of engine.streamChat(engineOptions)) {
+        for await (const ev of runUpstreamEvents()) {
           if (ev.type === 'think') {
             yield* closeText()
             if (reasonIdx === null) {
@@ -261,7 +393,7 @@ export function createDoubaoAdapter(deps) {
                 log?.(`媒体本地下载失败（保留直链）: ${dlErr?.message ?? dlErr}`)
               }
             }
-            if ((item.kind === 'image' || item.kind === 'video') && typeof mediaStudio?.recordStreamMedia === 'function') {
+            if (!ev.alreadyRecorded && (item.kind === 'image' || item.kind === 'video') && typeof mediaStudio?.recordStreamMedia === 'function') {
               if (!turnJobId) {
                 turnJobId = `${item.kind === 'video' ? 'vid' : 'img'}_${randomUUID().replaceAll('-', '').slice(0, 12)}`
               }
@@ -319,6 +451,17 @@ export function createDoubaoAdapter(deps) {
         answerText: textAcc,
         thinkingText: reasonAcc,
       }).dsh
+      try {
+        mediaStudio?.recordChatUsage?.({
+          model: parsedModel.baseModel ?? options?.model ?? 'doubao',
+          inputTokens: usage?.inputTokens ?? 0,
+          outputTokens: usage?.outputTokens ?? 0,
+          thinkingTokens: usage?.reasoningTokens ?? 0,
+          latencyMs: Date.now() - turnStartedAt,
+        })
+      } catch {
+        // 用量记账失败不影响主回答结束
+      }
       yield { type: 'usage', usage }
       yield { type: 'finish', reason: { kind: hasToolCalls ? 'tool-calls' : 'stop' } }
     },

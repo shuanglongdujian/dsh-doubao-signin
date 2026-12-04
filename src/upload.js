@@ -39,6 +39,76 @@ function csrfFromCookie(cookieHeader) {
 }
 
 /**
+ * 从 PNG / JPEG / GIF / WEBP 原始字节流头部读取实际像素宽高，避免图片附件全部退化为 64x64。
+ * @param {Buffer|Uint8Array} bytes - 图片二进制内容。
+ * @returns {{width: number, height: number}|null} 宽高像素，无法识别返回 null。
+ */
+export function readImageDimensions(bytes) {
+  try {
+    const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes ?? [])
+    if (buf.length < 10) return null
+    // PNG: 89 50 4E 47 0D 0A 1A 0A + IHDR
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47 && buf.length >= 24) {
+      const w = buf.readUInt32BE(16)
+      const h = buf.readUInt32BE(20)
+      return w > 0 && h > 0 ? { width: w, height: h } : null
+    }
+    // GIF: GIF87a / GIF89a
+    if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf.length >= 10) {
+      const w = buf.readUInt16LE(6)
+      const h = buf.readUInt16LE(8)
+      return w > 0 && h > 0 ? { width: w, height: h } : null
+    }
+    // WEBP: RIFF....WEBP
+    if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP' && buf.length >= 30) {
+      const chunk = buf.subarray(12, 16).toString('ascii')
+      if (chunk === 'VP8X') {
+        const w = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16))
+        const h = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16))
+        return w > 0 && h > 0 ? { width: w, height: h } : null
+      }
+      if (chunk === 'VP8L') {
+        const b0 = buf[21], b1 = buf[22], b2 = buf[23], b3 = buf[24]
+        const w = 1 + (((b1 & 0x3F) << 8) | b0)
+        const h = 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6))
+        return w > 0 && h > 0 ? { width: w, height: h } : null
+      }
+      if (chunk === 'VP8 ') {
+        const w = buf.readUInt16LE(26) & 0x3FFF
+        const h = buf.readUInt16LE(28) & 0x3FFF
+        return w > 0 && h > 0 ? { width: w, height: h } : null
+      }
+    }
+    // JPEG: FF D8 ... SOF0..SOF3 / SOF5..SOF7 / SOF9..SOF11
+    if (buf[0] === 0xFF && buf[1] === 0xD8) {
+      let off = 2
+      while (off + 9 < buf.length) {
+        if (buf[off] !== 0xFF) { off += 1; continue }
+        const marker = buf[off + 1]
+        if (marker === 0xD8 || marker === 0xD9 || marker === 0x00 || (marker >= 0xD0 && marker <= 0xD7)) {
+          off += 2
+          continue
+        }
+        if (off + 4 > buf.length) break
+        const segLen = buf.readUInt16BE(off + 2)
+        const isSof = (marker >= 0xC0 && marker <= 0xC3)
+          || (marker >= 0xC5 && marker <= 0xC7)
+          || (marker >= 0xC9 && marker <= 0xCB)
+          || (marker >= 0xCD && marker <= 0xCF)
+        if (isSof && off + 8 < buf.length) {
+          const h = buf.readUInt16BE(off + 5)
+          const w = buf.readUInt16BE(off + 7)
+          return w > 0 && h > 0 ? { width: w, height: h } : null
+        }
+        if (segLen < 2) break
+        off += 2 + segLen
+      }
+    }
+  } catch { /* ignore */ }
+  return null
+}
+
+/**
  * 为 ByteDance ImageX `/top/v1` 代理接口生成 AWS Signature V4 请求头。
  * @param {object} opts - `{ method, url, body, accessKey, secretKey, sessionToken, region, service, now }`。
  * @returns {Record<string, string>} 包含 `Authorization`、`x-amz-date` 等签名头。
@@ -126,56 +196,14 @@ export async function resolveMediaSourceBytes(source, opts = {}) {
   return { bytes, filename: name, format: ext }
 }
 
-/**
- * 上传图片到豆包，用于图生图、图生视频首帧或视觉识图上下文。
- * @param {object} opts - `{ bytes, filename, cookieHeader, identity, fetchImpl, signal }`。
- * @returns {Promise<{kind: 'image', uri: string, cdnUrl: string, name: string, format: string, width: string, height: string}>} 附件描述。
- */
-export async function uploadImageAttachment(opts) {
-  installSystemCaCertificates()
-  const {
-    bytes,
-    filename = 'image.png',
-    cookieHeader,
-    identity,
-    fetchImpl = fetch,
-    signal,
-  } = opts ?? {}
-  if (!cookieHeader) throw new Error('缺少豆包会话 Cookie，无法上传参考图')
-  const ext = (extname(filename).replace(/^\./, '') || 'png').toLowerCase()
-  const mime = IMAGE_MIME[ext] ?? 'image/png'
+async function fetchUploadedImageUrl({ uri, ext, cookieHeader, identity, fetchImpl, signal }) {
   const query = buildDirectQuery(identity)
-  const csrf = csrfFromCookie(cookieHeader)
   const baseHeaders = buildDirectHeaders(cookieHeader, identity)
-
-  const form = new FormData()
-  form.append('data', new Blob([bytes], { type: mime }), filename)
-  form.append('file_type', ext)
-
-  const upHeaders = {
-    'user-agent': baseHeaders['user-agent'],
-    origin: DOUBAO_ORIGIN,
-    referer: baseHeaders.referer,
-    cookie: cookieHeader,
-    ...(csrf ? { 'x-tt-passport-csrf-token': csrf } : {}),
-  }
-  const upRes = await fetchImpl(`${DOUBAO_ORIGIN}/samantha/pages/upload_image?${query}`, {
-    method: 'POST',
-    headers: upHeaders,
-    body: form,
-    signal,
-  })
-  if (!upRes.ok) throw new Error(`上传图片失败（HTTP ${upRes.status}）`)
-  const upJson = await upRes.json()
-  if (upJson?.code !== 0 || !upJson?.data?.uri) {
-    throw new Error(`上传图片失败: ${upJson?.msg ?? JSON.stringify(upJson)}`)
-  }
-
   const urlRes = await fetchImpl(`${DOUBAO_ORIGIN}/alice/message/get_file_url?${query}`, {
     method: 'POST',
     headers: { ...baseHeaders, accept: 'application/json' },
     body: JSON.stringify({
-      uris: [upJson.data.uri],
+      uris: [uri],
       type: 'image',
       format: ext,
       expire_second: 3600,
@@ -188,30 +216,22 @@ export async function uploadImageAttachment(opts) {
   if (urlJson?.code !== 0 || !info?.main_url) {
     throw new Error(`获取上传图片链接失败: ${urlJson?.msg ?? JSON.stringify(urlJson)}`)
   }
-
-  return {
-    kind: 'image',
-    uri: info.uri ?? upJson.data.uri,
-    cdnUrl: info.main_url,
-    name: filename,
-    format: ext,
-    width: String(upJson.data.width ?? 64),
-    height: String(upJson.data.height ?? 64),
-  }
+  return info
 }
 
 /**
- * 通过 ByteDance ImageX 四步链路上传通用文档/文件附件。
- * @param {object} opts - `{ bytes, filename, cookieHeader, identity, fetchImpl, signal }`。
- * @returns {Promise<{kind: 'file', uri: string, name: string, size: number, fileType: string}>} 文件附件描述。
+ * 通过 ByteDance ImageX 四步链路上传二进制资源（`resourceType=1` 文档，`resourceType=2` 图片）。
+ * @param {object} opts - `{ bytes, filename, cookieHeader, identity, resourceType, fetchImpl, signal }`。
+ * @returns {Promise<{storeUri: string, size: number, ext: string, meta?: object}>} 上传确认结果。
  */
-export async function uploadFileAttachment(opts) {
+async function uploadViaImageX(opts) {
   installSystemCaCertificates()
   const {
     bytes,
     filename = 'file.txt',
     cookieHeader,
     identity,
+    resourceType = 1,
     fetchImpl = fetch,
     signal,
   } = opts ?? {}
@@ -228,7 +248,7 @@ export async function uploadFileAttachment(opts) {
   const prepRes = await fetchImpl(`${DOUBAO_ORIGIN}/alice/resource/prepare_upload?${query}`, {
     method: 'POST',
     headers: { ...baseHeaders, accept: 'application/json' },
-    body: JSON.stringify({ tenant_id: '5', scene_id: '5', resource_type: 1 }),
+    body: JSON.stringify({ tenant_id: '5', scene_id: '5', resource_type: resourceType }),
     signal,
   })
   if (!prepRes.ok) throw new Error(`prepare_upload 失败（HTTP ${prepRes.status}）`)
@@ -238,8 +258,8 @@ export async function uploadFileAttachment(opts) {
   }
   const { service_id: serviceId, upload_auth_token: tok } = prepJson.data
 
-  // 2) ApplyImageUpload
-  const applyUrl = `${DOUBAO_ORIGIN}/top/v1?Action=ApplyImageUpload&Version=2018-08-01&ServiceId=${encodeURIComponent(serviceId)}&NeedFallback=true&FileSize=${fileSize}&FileExtension=${encodeURIComponent(fileExt)}&s=jdnfglwfkl`
+  // 2) ApplyImageUpload（不可附加多余 query 参数如 &s=...，否则代理校验会返回 SignatureDoesNotMatch）
+  const applyUrl = `${DOUBAO_ORIGIN}/top/v1?Action=ApplyImageUpload&Version=2018-08-01&ServiceId=${encodeURIComponent(serviceId)}&NeedFallback=true&FileSize=${fileSize}&FileExtension=${encodeURIComponent(fileExt)}`
   const sign1 = awsSignV4({
     method: 'GET',
     url: applyUrl,
@@ -299,10 +319,107 @@ export async function uploadFileAttachment(opts) {
   }
 
   return {
-    kind: 'file',
-    uri: storeUri,
-    name: filename,
+    storeUri,
     size: fileSize,
-    fileType: ext || 'bin',
+    ext,
+    meta: commitJson?.Result?.PluginResult?.[0],
+  }
+}
+
+/**
+ * 上传图片到豆包，用于图生图、图生视频首帧或视觉识图上下文。
+ * 优先走 `/samantha/pages/upload_image`；触发审核拦截(671020000)给出明确提示；非审核故障自动回退 ImageX 官方链路。
+ * @param {object} opts - `{ bytes, filename, cookieHeader, identity, fetchImpl, signal }`。
+ * @returns {Promise<{kind: 'image', uri: string, cdnUrl: string, name: string, format: string, width: string, height: string}>} 附件描述。
+ */
+export async function uploadImageAttachment(opts) {
+  installSystemCaCertificates()
+  const {
+    bytes,
+    filename = 'image.png',
+    cookieHeader,
+    identity,
+    fetchImpl = fetch,
+    signal,
+  } = opts ?? {}
+  if (!cookieHeader) throw new Error('缺少豆包会话 Cookie，无法上传参考图')
+  const ext = (extname(filename).replace(/^\./, '') || 'png').toLowerCase()
+  const mime = IMAGE_MIME[ext] ?? 'image/png'
+  const dims = readImageDimensions(bytes)
+  const query = buildDirectQuery(identity)
+  const csrf = csrfFromCookie(cookieHeader)
+  const baseHeaders = buildDirectHeaders(cookieHeader, identity)
+
+  const form = new FormData()
+  form.append('data', new Blob([bytes], { type: mime }), filename)
+  form.append('file_type', ext)
+
+  const upHeaders = {
+    'user-agent': baseHeaders['user-agent'],
+    origin: DOUBAO_ORIGIN,
+    referer: baseHeaders.referer,
+    cookie: cookieHeader,
+    ...(csrf ? { 'x-tt-passport-csrf-token': csrf } : {}),
+  }
+  const upRes = await fetchImpl(`${DOUBAO_ORIGIN}/samantha/pages/upload_image?${query}`, {
+    method: 'POST',
+    headers: upHeaders,
+    body: form,
+    signal,
+  })
+  const upJson = await upRes.json().catch(() => null)
+  if (upJson?.code === 671020000 || /review\s*failed/i.test(String(upJson?.message ?? upJson?.msg ?? ''))) {
+    throw new Error('豆包官方内容审核拒绝了该参考图（671020000: review failed，通常为图片含敏感或泳装裸露内容）。请更换合规参考图、在画布中关闭「参考图像 LoadImage」旁路开关改为纯文生图/文生视频，或切换 Muse 引擎生成。')
+  }
+
+  let primaryErr = null
+  if (upRes.ok && upJson?.code === 0 && upJson?.data?.uri) {
+    const info = await fetchUploadedImageUrl({ uri: upJson.data.uri, ext, cookieHeader, identity, fetchImpl, signal })
+    return {
+      kind: 'image',
+      uri: info.uri ?? upJson.data.uri,
+      cdnUrl: info.main_url,
+      name: filename,
+      format: ext,
+      width: String(upJson.data.width ?? dims?.width ?? 64),
+      height: String(upJson.data.height ?? dims?.height ?? 64),
+    }
+  } else {
+    primaryErr = !upRes.ok
+      ? new Error(`上传图片失败（HTTP ${upRes.status}）`)
+      : new Error(`上传图片失败: ${upJson?.msg ?? JSON.stringify(upJson)}`)
+  }
+
+  try {
+    const uploaded = await uploadViaImageX({ bytes, filename, cookieHeader, identity, resourceType: 2, fetchImpl, signal })
+    const info = await fetchUploadedImageUrl({ uri: uploaded.storeUri, ext, cookieHeader, identity, fetchImpl, signal })
+    return {
+      kind: 'image',
+      uri: info.uri ?? uploaded.storeUri,
+      cdnUrl: info.main_url,
+      name: filename,
+      format: ext,
+      width: String(uploaded.meta?.ImageWidth ?? dims?.width ?? 64),
+      height: String(uploaded.meta?.ImageHeight ?? dims?.height ?? 64),
+    }
+  } catch (fallbackErr) {
+    throw primaryErr ?? fallbackErr
+  }
+}
+
+/**
+ * 通过 ByteDance ImageX 四步链路上传通用文档/文件附件。
+ * @param {object} opts - `{ bytes, filename, cookieHeader, identity, fetchImpl, signal }`。
+ * @returns {Promise<{kind: 'file', uri: string, name: string, size: number, fileType: string}>} 文件附件描述。
+ */
+export async function uploadFileAttachment(opts) {
+  const filename = opts?.filename ?? 'file.txt'
+  const uploaded = await uploadViaImageX({ ...opts, filename, resourceType: 1 })
+  return {
+    kind: 'file',
+    uri: uploaded.storeUri,
+    name: filename,
+    size: uploaded.size,
+    fileType: uploaded.ext || 'bin',
   }
 }

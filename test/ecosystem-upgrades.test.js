@@ -24,15 +24,20 @@ import {
   taskWorkspaceOperationsToDshCalls,
 } from '../src/tool-local.js'
 import {
+  describeEffectiveCatalog,
+  formatModelDisplayName,
   getEffectiveModels,
   invalidateDiscovery,
   mergeDiscoveredModels,
+  modelRateText,
   parseBriefListResponse,
   refreshDiscovery,
 } from '../src/discovery.js'
 import { estimateTextTokens, resolveChatUsage } from '../src/tokens.js'
 import { clearDpapiCache, DPAPI_SCHEMA, sealCredentialPayload, unsealCredentialPayload } from '../src/dpapi.js'
-import { isRefusal } from '../src/hardening.js'
+import { Circuit, isRefusal } from '../src/hardening.js'
+import { createMediaStudio } from '../src/media-jobs.js'
+import { openVerifyBrowser } from '../src/login.js'
 import { createDoubaoEngine } from '../src/doubao-engine.js'
 import { createDoubaoAdapter } from '../src/doubao-adapter.js'
 import { createOpenAIGateway } from '../src/openai-gateway.js'
@@ -600,5 +605,116 @@ describe('DSH Windows 本地工具链路兼容（pwsh / tool-call 块 / :local �
     })
     assert.match(resCloud.text, /agentMode: 1.*抢先切入/)
     assert.match(resCloud.text, /doubao-expert:local/)
+  })
+})
+
+describe('四项增强特性：模型倍率显示、持久风控记忆、对话 Token 日统计、验证浏览器入口', () => {
+  test('Feature 1: listModels/resolveModel 在展示名中透出倍率且不改路由 ID', async () => {
+    const { createDoubaoAdapter } = await import('../src/doubao-adapter.js')
+    const adapter = createDoubaoAdapter({
+      config: { includeWorkModels: true },
+      cookieSource: async () => ({ header: '', ready: false, source: 'none' }),
+    })
+    const models = await adapter.listModels('doubao')
+    const pro = models.find(m => m.id === 'doubao-2.1-pro')
+    const kimi = models.find(m => m.id === 'kimi-k3')
+    assert.ok(pro && kimi)
+    assert.match(pro.name, /0\.65x/, `doubao-2.1-pro 展示名应含 0.65x，实际: ${pro.name}`)
+    assert.match(kimi.name, /1\.48x/, `kimi-k3 展示名应含 1.48x，实际: ${kimi.name}`)
+    assert.equal(pro.id, 'doubao-2.1-pro')
+
+    const resolved = await adapter.resolveModel('doubao', 'doubao-2.1-pro')
+    assert.match(resolved.name, /0\.65x/)
+    assert.equal(formatModelDisplayName('豆包 Auto', '云端', { itemKey: '9' }), '豆包 Auto（云端 · 小额免费）')
+    assert.equal(modelRateText({ itemKey: '5' }), '0.65x')
+    assert.ok(describeEffectiveCatalog().models.some(m => m.id === 'doubao-2.1-pro' && m.rate === '0.65x'))
+  })
+
+  test('Feature 3: Circuit 账号级风控标记支持落盘持久化并在重连后直接走独立网页中转', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'doubao-risk-mem-'))
+    try {
+      const stateFile = path.join(dir, 'risk-cooldown.json')
+      const c1 = new Circuit({ cooldownMs: 60_000, accountRiskTtlMs: 60_000, stateFile })
+      c1.flagAccount('acc-1')
+      assert.equal(c1.isAccountFlagged('acc-1'), true)
+
+      const c2 = new Circuit({ cooldownMs: 60_000, accountRiskTtlMs: 60_000, stateFile })
+      assert.equal(c2.isAccountFlagged('acc-1'), true, '重启后新 Circuit 实例应仍记住账号处于避让期')
+
+      let directCalled = 0
+      let relayCalled = 0
+      const engine = createDoubaoEngine({
+        config: { directFirst: true, allowBrowserRelay: true, minIntervalMs: 0 },
+        riskStateFile: stateFile,
+        cookieSource: async () => ({ header: 'sessionid=x', source: 'saved', ready: true, account: { id: 'acc-1' } }),
+        canBrowserRelay: () => true,
+        browserRelay: async () => {
+          relayCalled += 1
+          return {
+            stream: (async function* () {
+              yield 'data: {"patch_op":[{"patch_value":{"content_block":[{"block_type":10000,"content":{"text_block":{"text":"中转直接应答"}}}]}}]}\n\n'
+              yield 'data: [DONE]\n\n'
+            })(),
+          }
+        },
+        fetchImpl: async () => {
+          directCalled += 1
+          return new Response('should not call direct', { status: 500 })
+        },
+      })
+      const out = await engine.chatOnce({ model: 'doubao', messages: [{ role: 'user', content: '你好' }] })
+      assert.equal(directCalled, 0, '处于直连避让期时应跳过直连探测')
+      assert.equal(relayCalled, 1)
+      assert.equal(out.text, '中转直接应答')
+
+      engine.circuit.reset()
+      const c3 = new Circuit({ stateFile })
+      assert.equal(c3.isAccountFlagged('acc-1'), false, 'reset() 应清空落盘风控标记')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('Feature 4: 聊天适配器与网关对话自动计入每日 Token 与轮次统计并持久化', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'doubao-chat-stats-'))
+    const jobsFile = path.join(dir, 'media-jobs.json')
+    try {
+      const studio = createMediaStudio({
+        jobsFile,
+        engine: { async *streamChat() { yield { type: 'done' } }, async chatOnce() { return { text: '' } } },
+        config: { mediaOutputDir: dir },
+      })
+      const { createDoubaoAdapter } = await import('../src/doubao-adapter.js')
+      const adapter = createDoubaoAdapter({
+        config: { defaultModel: 'doubao' },
+        mediaStudio: studio,
+        engine: {
+          async *streamChat() {
+            yield { type: 'text', text: '这是回答内容' }
+            yield { type: 'meta', usage: { dsh: { inputTokens: 120, outputTokens: 45, reasoningTokens: 10 } } }
+            yield { type: 'done' }
+          },
+        },
+      })
+      for await (const _chunk of adapter.stream({ model: 'doubao-expert', messages: [{ role: 'user', content: 'hi' }] })) {
+        // drain
+      }
+      const stats = studio.getDailyStats().stats
+      assert.equal(stats.chatTurns, 1)
+      assert.equal(stats.inputTokens, 120)
+      assert.equal(stats.outputTokens, 45)
+      assert.equal(stats.models['doubao-expert'].turns, 1)
+
+      const studioReload = createMediaStudio({ jobsFile, engine: { async *streamChat() {}, async chatOnce() {} } })
+      assert.equal(studioReload.getDailyStats().stats.inputTokens, 120, 'Token 统计应跨重启持久化')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('Feature 2: openVerifyBrowser 在无浏览器环境下优雅降级且不崩溃', async () => {
+    const res = await openVerifyBrowser({ env: {}, platform: 'linux', browserPath: '' })
+    assert.equal(typeof res.ok, 'boolean')
+    assert.ok(res.message)
   })
 })

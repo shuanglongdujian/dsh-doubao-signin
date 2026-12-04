@@ -586,15 +586,21 @@ export function formatMediaMarkdown(items, { hasLeadingText = false } = {}) {
   const blocks = []
   for (const item of list) {
     const savedLine = item.localPath ? `\n本机保存："${item.localPath}"` : ''
+    const isLocalOnly = Boolean(item.localPath && !/^https?:\/\//i.test(String(item.url ?? '')))
+    const displayUrl = isLocalOnly
+      ? `/plugins/dsh-doubao-signin/media?path=${encodeURIComponent(item.localPath)}`
+      : item.url
     if (item.kind === 'video') {
-      blocks.push(`🎬 **生成视频**：[点击观看 / 下载视频](${item.url})\n视频直链：${item.url}${savedLine}`)
+      blocks.push(`🎬 **生成视频**：[点击观看 / 下载视频](${displayUrl})${isLocalOnly ? '' : `\n视频直链：${displayUrl}`}${savedLine}`)
     } else if (item.kind === 'audio') {
-      blocks.push(`🎵 **生成音频**：[${item.name || '点击播放 / 下载音频'}](${item.url})${formatFileSize(item.size)}\n音频直链：${item.url}${savedLine}`)
+      blocks.push(`🎵 **生成音频**：[${item.name || '点击播放 / 下载音频'}](${displayUrl})${formatFileSize(item.size)}${isLocalOnly ? '' : `\n音频直链：${displayUrl}`}${savedLine}`)
     } else if (item.kind === 'file') {
       const label = item.name || (item.fileType ? `生成文件.${item.fileType}` : '点击下载文件')
-      blocks.push(`📎 **生成文件**：[${label}](${item.url})${formatFileSize(item.size)}\n下载直链：${item.url}${savedLine}`)
+      blocks.push(`📎 **生成文件**：[${label}](${displayUrl})${formatFileSize(item.size)}${isLocalOnly ? '' : `\n下载直链：${displayUrl}`}${savedLine}`)
+    } else if (isLocalOnly) {
+      blocks.push(`🖼️ **生成图片**：[点击查看原图](${displayUrl})${savedLine}`)
     } else {
-      blocks.push(`![生成图片](${item.url})${savedLine}`)
+      blocks.push(`![生成图片](${displayUrl})${savedLine}`)
     }
   }
   const joined = blocks.join('\n\n')

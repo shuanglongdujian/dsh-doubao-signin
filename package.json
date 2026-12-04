@@ -1,6 +1,6 @@
 {
   "name": "dsh-doubao-signin",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "豆包（Doubao）本地 OpenAI/Anthropic/MCP 兼容网关与 DSH 插件：15 模型、Seedream 生图、Seedance 生视频、创作画廊与安全签到（仅限个人学习研究，禁止违法用途，后果自负，部分技术保留）",
   "type": "module",
   "main": "./index.js",
@@ -51,6 +51,7 @@
     },
     "client": {
       "platform": "web",
+      "immediately": true,
       "inject": [
         "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-client-ui-slots",

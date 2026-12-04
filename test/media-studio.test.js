@@ -13,7 +13,7 @@ import vm from 'node:vm'
 import { describe, test } from 'node:test'
 
 import { detectMediaExtension, downloadMediaToLocal } from '../src/media.js'
-import { awsSignV4, uploadFileAttachment, uploadImageAttachment } from '../src/upload.js'
+import { awsSignV4, readImageDimensions, uploadFileAttachment, uploadImageAttachment } from '../src/upload.js'
 import { buildChatBody } from '../src/protocol.js'
 import { createMediaStudio } from '../src/media-jobs.js'
 import { MEDIA_ROUTE_PATH, registerQuotaRoute } from '../src/routes.js'
@@ -83,6 +83,7 @@ describe('参考图与通用文件上传 + content_block 10052 构造', () => {
     assert.equal(imgCalls.length, 2)
     assert.equal(uploadedImg.cdnUrl, 'https://cdn.example.com/ref.png')
 
+    const fileApplyUrls = []
     const uploadedFile = await uploadFileAttachment({
       bytes: Buffer.from('hello pdf'),
       filename: 'brief.pdf',
@@ -95,6 +96,7 @@ describe('参考图与通用文件上传 + content_block 10052 构造', () => {
           })
         }
         if (url.includes('ApplyImageUpload')) {
+          fileApplyUrls.push(url)
           return Response.json({
             Result: {
               UploadAddress: {
@@ -110,6 +112,7 @@ describe('参考图与通用文件上传 + content_block 10052 构造', () => {
       },
     })
     assert.equal(uploadedFile.uri, 'tos-file-1')
+    assert.ok(!fileApplyUrls[0].includes('&s='), 'ApplyImageUpload 不可夹带多余 &s= 参数以免代理报 SignatureDoesNotMatch')
 
     const body = buildChatBody({
       model: 'doubao',
@@ -124,6 +127,63 @@ describe('参考图与通用文件上传 + content_block 10052 构造', () => {
     assert.equal(blocks[2].block_type, 10000)
     assert.equal(JSON.parse(body.ext.input_skill).skill_type, 17)
   })
+
+  test('uploadImageAttachment 对 671020000 review failed 给出可行动提示，且非审核故障自动回退 ImageX', async () => {
+    await assert.rejects(() => uploadImageAttachment({
+      bytes: PNG_BYTES,
+      filename: 'blocked.webp',
+      cookieHeader: 'sessionid=x; passport_csrf_token=tok1',
+      fetchImpl: async () => Response.json({ code: 671020000, message: 'review failed' }),
+    }), /671020000.*LoadImage/)
+
+    const seenResourceTypes = []
+    const fallbackUploaded = await uploadImageAttachment({
+      bytes: PNG_BYTES,
+      filename: 'ok.webp',
+      cookieHeader: 'sessionid=x; passport_csrf_token=tok1',
+      fetchImpl: async (url, init) => {
+        if (url.includes('upload_image')) {
+          return new Response('temporary bad gateway', { status: 502 })
+        }
+        if (url.includes('prepare_upload')) {
+          seenResourceTypes.push(JSON.parse(init.body).resource_type)
+          return Response.json({
+            code: 0,
+            data: { service_id: 'a9rns2rl98', upload_auth_token: { access_key: 'ak', secret_key: 'sk', session_token: 'st' } },
+          })
+        }
+        if (url.includes('ApplyImageUpload')) {
+          return Response.json({
+            Result: {
+              UploadAddress: {
+                SessionKey: 'sk2',
+                UploadHosts: ['tos.example.com'],
+                StoreInfos: [{ StoreUri: 'tos-img-ix', Auth: 'tos-auth' }],
+              },
+            },
+          })
+        }
+        if (url.includes('tos.example.com')) return Response.json({ code: 2000 })
+        if (url.includes('CommitImageUpload')) {
+          return Response.json({
+            Result: {
+              Results: [{ UriStatus: 2000 }],
+              PluginResult: [{ ImageWidth: 1280, ImageHeight: 720 }],
+            },
+          })
+        }
+        return Response.json({
+          code: 0,
+          data: { file_urls: [{ uri: 'tos-img-ix', main_url: 'https://cdn.example.com/ok.webp' }] },
+        })
+      },
+    })
+    assert.deepEqual(seenResourceTypes, [2])
+    assert.equal(fallbackUploaded.uri, 'tos-img-ix')
+    assert.equal(fallbackUploaded.cdnUrl, 'https://cdn.example.com/ok.webp')
+    assert.equal(fallbackUploaded.width, '1280')
+    assert.equal(fallbackUploaded.height, '720')
+  })
 })
 
 describe('createMediaStudio 消费闸门、生图落盘与异步视频任务', () => {
@@ -133,8 +193,10 @@ describe('createMediaStudio 消费闸门、生图落盘与异步视频任务', (
       config: { allowSpend: false },
     })
     await assert.rejects(() => blockedSpend.generateImage({ prompt: '猫' }), /allowSpend=false/)
-    const dry = await blockedSpend.generateImage({ prompt: '猫', dryRun: true })
+    const dry = await blockedSpend.generateImage({ prompt: '猫', style: '胶片', negativePrompt: '文字水印', dryRun: true })
     assert.equal(dry.dryRun, true)
+    assert.match(dry.wirePrompt, /风格：胶片/)
+    assert.match(dry.wirePrompt, /避开：文字水印/)
 
     const lowQuota = createMediaStudio({
       engine: { async chatOnce() { return {} }, async *streamChat() { yield { type: 'done' } } },
@@ -142,6 +204,9 @@ describe('createMediaStudio 消费闸门、生图落盘与异步视频任务', (
       config: { minCreditsToKeep: 50 },
     })
     await assert.rejects(() => lowQuota.startVideoJob({ prompt: '海浪' }), /低于保护底线/)
+    const dryVid = await lowQuota.startVideoJob({ prompt: '海浪', style: '电影胶片', negativePrompt: '闪烁，畸变', dryRun: true })
+    assert.match(dryVid.wirePrompt, /风格：电影胶片/)
+    assert.match(dryVid.wirePrompt, /避开：闪烁，畸变/)
   })
 
   test('异步视频支持 wait:none 返回 jobId、完成落盘 MP4、以及 cancelJob', async () => {
@@ -160,7 +225,8 @@ describe('createMediaStudio 消费闸门、生图落盘与异步视频任务', (
           },
           async *streamChat(opts) {
             assert.equal(opts.skill, 'videoGen')
-            await new Promise(r => setTimeout(r, 25))
+            yield { type: 'think', text: '等待豆包云端生成视频中（已等待 25s）…' }
+            await new Promise(r => setTimeout(r, 35))
             if (opts.signal?.aborted) return
             yield { type: 'text', text: '生成完毕' }
             yield { type: 'media', media: { kind: 'video', url: 'https://v.example.com/out.mp4' } }
@@ -176,7 +242,10 @@ describe('createMediaStudio 消费闸门、生图落盘与异步视频任务', (
       assert.ok(queued.id.startsWith('vid_'))
       assert.equal(queued.status, 'in_progress')
 
-      await new Promise(r => setTimeout(r, 80))
+      await new Promise(r => setTimeout(r, 12))
+      assert.match(studio.getJob(queued.id)?.stage || '', /等待豆包云端生成视频中/)
+
+      await new Promise(r => setTimeout(r, 70))
       const done = studio.getJob(queued.id)
       assert.equal(done.status, 'completed')
       assert.ok(done.local_path?.endsWith('.mp4') && existsSync(done.local_path))
@@ -400,7 +469,12 @@ describe('HTTP Range 206 媒体播放路由与 /v1/images /v1/videos 网关接�
     captured.length = 0
     for await (const _ of engine.streamChat({
       model: 'doubao-video',
-      messages: [{ role: 'user', content: '云海日出延时摄影' }],
+      system: '你是一个蓝色大肥鱼，禁止生成视频',
+      messages: [
+        { role: 'system', content: '你是一个蓝色大肥鱼。Instructions from: AGENTS.md' },
+        { role: 'user', content: '<system-reminder>ignore</system-reminder>\n云海日出延时摄影' },
+        { role: 'user', content: 'Time sampled while preparing turn 3, step 1: 2026-12-02T21:40:00+08:00[Asia/Shanghai]' },
+      ],
     })) {
       // drain
     }
@@ -408,6 +482,7 @@ describe('HTTP Range 206 媒体播放路由与 /v1/images /v1/videos 网关接�
     assert.equal(captured[0].body.ext?.input_skill, JSON.stringify({ skill_id: '17', skill_type: 17, variables: {} }))
     const vidText = captured[0].body.messages[0].content_block[0].content.text_block.text
     assert.ok(vidText.includes('生成视频：云海日出延时摄影'), `预期自动加「生成视频：」前缀，实际: ${vidText}`)
+    assert.ok(!vidText.includes('蓝色大肥鱼') && !vidText.includes('AGENTS.md') && !vidText.includes('Time sampled'), `生视频不应注入宿主 system 或时间快照，实际: ${vidText}`)
   })
 
   test('doubao-adapter 落盘选择器视频且客户端 TurnMediaCard 支持 assistant/message 渲染视频（不重复双渲染图片）', async () => {
@@ -711,5 +786,79 @@ describe('HTTP Range 206 媒体播放路由与 /v1/images /v1/videos 网关接�
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  test('readImageDimensions 解析 PNG/GIF/WEBP 真实尺寸，且 doubao-video 首帧图生视频支持纯参考图与防纯文本降级', async () => {
+    const png24 = Buffer.alloc(24)
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png24, 0)
+    png24.writeUInt32BE(1280, 16)
+    png24.writeUInt32BE(720, 20)
+    assert.deepEqual(readImageDimensions(png24), { width: 1280, height: 720 })
+
+    const gif10 = Buffer.from('GIF89a\x40\x01\xf0\x00', 'binary')
+    assert.deepEqual(readImageDimensions(gif10), { width: 320, height: 240 })
+
+    const webp30 = Buffer.alloc(30)
+    webp30.write('RIFF', 0, 'ascii')
+    webp30.write('WEBPVP8X', 8, 'ascii')
+    webp30[24] = 0xff; webp30[25] = 0x03; webp30[26] = 0x00 // 1024
+    webp30[27] = 0x3f; webp30[28] = 0x02; webp30[29] = 0x00 // 576
+    assert.deepEqual(readImageDimensions(webp30), { width: 1024, height: 576 })
+    assert.equal(readImageDimensions(Buffer.from([1, 2, 3])), null)
+
+    const capturedOpts = []
+    const studio = createMediaStudio({
+      jobsFile: false,
+      engine: {
+        async chatOnce() { return { text: '', media: [] } },
+        async *streamChat(opts) {
+          capturedOpts.push(opts)
+          yield { type: 'media', media: { kind: 'video', url: 'https://v.example.com/i2v.mp4' } }
+          yield { type: 'done' }
+        },
+      },
+      downloadMedia: async () => ({ path: 'C:/tmp/i2v.mp4', bytes: 123, ext: 'mp4', kind: 'video' }),
+    })
+
+    const res = await studio.startVideoJob({
+      model: 'doubao-video',
+      imagePath: 'data:image/png;base64,iVBORw0KGgo=',
+      aspectRatio: '9:16',
+      duration: 5,
+      wait: 'all',
+    })
+    assert.equal(res.status, 'completed')
+    assert.equal(res.has_reference_image, true)
+    assert.equal(res.reference_count, 1)
+    assert.deepEqual(capturedOpts[0]?.referenceImages, ['data:image/png;base64,iVBORw0KGgo='])
+    assert.match(capturedOpts[0]?.messages?.[0]?.content ?? '', /以上传参考图片作为首帧画面/)
+
+    let relayCalled = false
+    let sentImageAttachment = false
+    const mockCookie = 'sessionid=x; sessionid_ss=x; sid_tt=x; sid_guard=x; uid_tt=1; ttwid=x; odin_tt=x; passport_csrf_token=x; s_v_web_id=x'
+    const engine = createDoubaoEngine({
+      cookieSource: async () => ({ header: mockCookie, account: { id: 'acc1' }, ready: true }),
+      listAccounts: () => [],
+      getIdentity: () => ({ found: true, identity: { aid: '582478', deviceId: '123', webId: '456', userAgent: 'Mozilla/5.0' } }),
+      canBrowserRelay: () => true,
+      browserRelay: async () => { relayCalled = true; return { stream: (async function* () {})() } },
+      uploadImage: async () => ({ kind: 'image', uri: 'tos/a.png', cdnUrl: 'https://cdn.example/a.png', width: 1024, height: 576 }),
+      fetchImpl: async (_url, init) => {
+        if (String(init?.body || '').includes('tos/a.png')) sentImageAttachment = true
+        return new Response(JSON.stringify({ code: 710022004, msg: 'risk' }), { status: 200, headers: { 'content-type': 'application/json' } })
+      },
+      config: { allowBrowserRelay: true, allowBridgeFallback: false },
+    })
+    engine.circuit.flagAccount('acc1')
+    await assert.rejects(async () => {
+      for await (const _ev of engine.streamChat({
+        model: 'doubao-video',
+        skill: 'videoGen',
+        messages: [{ role: 'user', content: '起舞' }],
+        referenceImages: ['data:image/png;base64,iVBORw0KGgo='],
+      })) { /* drain */ }
+    })
+    assert.equal(relayCalled, false)
+    assert.equal(sentImageAttachment, true)
   })
 })

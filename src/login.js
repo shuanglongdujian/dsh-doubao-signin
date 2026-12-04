@@ -304,6 +304,156 @@ export async function loginWithBrowser(opts = {}) {
 }
 
 /**
+ * 打开独立浏览器供人工过风控滑块 / 人机验证，通过后自动回写最新 Cookie 与网页指纹。
+ *
+ * 与 `loginWithBrowser` 共享独立 profile，不触碰豆包桌面客户端；绝不自动识别或绕过验证码，
+ * 仅在人工完成验证（验证码弹层消失或用户关窗完成验证）后收集已同步的新会话状态。
+ *
+ * @param {object} [opts] - 配置 `{ port, timeoutMs, accountId, targetUrl, onProgress, browserPath }`。
+ * @returns {Promise<{ok: boolean, message: string, cookieCount?: number, deviceId?: string}>} 结果。
+ */
+export async function openVerifyBrowser(opts = {}) {
+  const env = opts.env ?? process.env
+  const platform = opts.platform ?? process.platform
+  const port = opts.port ?? 9336
+  const timeoutMs = opts.timeoutMs ?? 180_000
+  const say = opts.onProgress ?? (() => {})
+  const accountId = opts.accountId
+  const targetUrl = opts.targetUrl ?? LOGIN_URL
+
+  const browserPath = opts.browserPath || findBrowser(env, platform)
+  if (!browserPath) {
+    return { ok: false, message: '没找到 Chrome 或 Edge，请先安装其中之一。' }
+  }
+
+  const profile = accountId ? accountBrowserProfileDir(accountId) : browserProfileDir()
+  mkdirSync(profile, { recursive: true })
+
+  say('正在打开独立验证浏览器窗口，请完成页面滑块或登录验证…')
+  const child = spawn(browserPath, [
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${profile}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-features=Translate',
+    targetUrl,
+  ], { detached: true, stdio: 'ignore' })
+  child.unref()
+
+  let childExited = false
+  child.once('exit', () => { childExited = true })
+
+  const deadline = Date.now() + timeoutMs
+  let conn = null
+  let latestCookies = []
+  let latestFingerprint = null
+  let sawCaptcha = false
+  let cancelled = false
+
+  const isDoubaoDomain = domain => /(^|\.)doubao\.com$/i.test(String(domain ?? '').replace(/^\./, ''))
+  const persistVerifySnapshot = (cookies, fpDoc) => {
+    const ready = sessionReadiness(cookies)
+    if (!ready.ok) return false
+    const pairs = cookies.map(c => ({ name: c.name, value: c.value }))
+    if (accountId) {
+      const dir = accountStateDir(accountId)
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(accountCredentialsPath(accountId), JSON.stringify({ savedAt: new Date().toISOString(), cookies: pairs }, null, 2), { encoding: 'utf8' })
+    } else {
+      saveCredentials(pairs)
+    }
+    return true
+  }
+
+  try {
+    let page
+    while (Date.now() < deadline && !childExited) {
+      try {
+        const targets = await listTargets(port)
+        page = targets.find(t => t.type === 'page' && /doubao\.com/.test(t.url ?? ''))
+        if (page) break
+      } catch { /* 启动中 */ }
+      await sleep(900)
+    }
+    if (!page) {
+      return { ok: false, message: '验证窗口未连接（可能被端口占用或被关闭）。' }
+    }
+
+    conn = new CdpClient(page.webSocketDebuggerUrl)
+    await conn.connect()
+    try { await conn.call('Network.enable') } catch {}
+
+    const { FINGERPRINT_SCHEMA, identityFromUrl, saveFingerprint, validateIdentity } = await import('./browser-fingerprint.js')
+    say('验证页面已打开：如有滑块请手工完成；完成后关闭浏览器窗口或等待自动检测通过。')
+
+    while (Date.now() < deadline && !childExited && !cancelled) {
+      try {
+        const ckRes = await conn.call('Network.getCookies', { urls: ['https://www.doubao.com', targetUrl] })
+        const list = (ckRes?.result?.cookies ?? ckRes?.cookies ?? []).filter(c => isDoubaoDomain(c?.domain))
+        if (list.length > 0) latestCookies = list
+
+        const probeJson = await conn.evaluate(`(() => {
+          try {
+            const isVis = el => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 8 && r.height > 8; };
+            const captcha = Boolean(Array.from(document.querySelectorAll('[class*="captcha"], [id*="captcha"], [class*="secsdk"], iframe[src*="captcha"]')).find(isVis));
+            const composer = Boolean(isVis(document.querySelector('.ProseMirror') || document.querySelector('[contenteditable="true"]')));
+            const urls = performance.getEntriesByType('resource').map(e => e.name).slice(-80);
+            const ua = navigator.userAgent || '';
+            return JSON.stringify({ captcha, composer, urls, ua });
+          } catch { return '{}' }
+        })()`).catch(() => '{}')
+
+        const probe = JSON.parse(probeJson || '{}')
+        for (const u of probe.urls ?? []) {
+          const ident = identityFromUrl(u)
+          if (ident && validateIdentity(ident.query).ok) {
+            latestFingerprint = {
+              schema: FINGERPRINT_SCHEMA,
+              capturedAt: new Date().toISOString(),
+              query: ident.query,
+              userAgent: probe.ua || '',
+              referer: targetUrl,
+            }
+            break
+          }
+        }
+        if (probe.captcha) {
+          sawCaptcha = true
+          say('检测到人机滑块验证框，请在浏览器窗口中手工完成验证…')
+        } else if (sawCaptcha && probe.composer && sessionReadiness(latestCookies).ok) {
+          persistVerifySnapshot(latestCookies, latestFingerprint)
+          if (latestFingerprint) saveFingerprint(latestFingerprint)
+          return {
+            ok: true,
+            message: `人机验证已通过，已同步 ${latestCookies.length} 个 Cookie 与网页指纹。`,
+            cookieCount: latestCookies.length,
+            ...(latestFingerprint?.query?.device_id ? { deviceId: latestFingerprint.query.device_id } : {}),
+          }
+        }
+      } catch {
+        // 用户关闭窗口或导航刷新
+        break
+      }
+      await sleep(1500)
+    }
+
+    if (persistVerifySnapshot(latestCookies, latestFingerprint)) {
+      if (latestFingerprint) saveFingerprint(latestFingerprint)
+      return {
+        ok: true,
+        message: `验证窗口已同步最新会话（${latestCookies.length} 个 Cookie）。`,
+        cookieCount: latestCookies.length,
+        ...(latestFingerprint?.query?.device_id ? { deviceId: latestFingerprint.query.device_id } : {}),
+      }
+    }
+    return { ok: false, message: '未获取到完整登录态 Cookie，请确认已在验证窗口完成登录与滑块验证。' }
+  } finally {
+    try { conn?.close() } catch { /* 已断开 */ }
+    try { child.kill() } catch { /* 可能已退出 */ }
+  }
+}
+
+/**
  * 读某账号已保存的 cookie 对。
  * @param {string} accountId - 账号 id。
  * @returns {Array<{name: string, value: string}>} cookie 对（没有则空数组）。

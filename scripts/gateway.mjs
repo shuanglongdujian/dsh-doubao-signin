@@ -14,6 +14,8 @@
  */
 import { createDoubaoEngine } from '../src/doubao-engine.js'
 import { createOpenAIGateway } from '../src/openai-gateway.js'
+import { createMuseStore } from '../src/muse-store.js'
+import { createMuseEngine } from '../src/muse-engine.js'
 import { installSystemCaCertificates } from '../src/direct.js'
 
 installSystemCaCertificates()
@@ -86,23 +88,29 @@ const engine = createDoubaoEngine({
   log: msg => console.log(`[doubao] ${msg}`),
 })
 
+const museStore = createMuseStore({ persist: true })
+const museEngine = createMuseEngine({ store: museStore })
+
 const server = createOpenAIGateway({
   engine,
+  museEngine,
   key,
   includeWorkModels: true,
   timeoutMs: 180_000,
 })
 
 server.listen(port, '127.0.0.1', () => {
-  console.log(`豆包本机反代网关已启动：http://127.0.0.1:${port}`)
-  console.log(`  OpenAI    Base URL : http://127.0.0.1:${port}/v1`)
+  console.log(`豆包 + Muse 本机反代网关已启动：http://127.0.0.1:${port}`)
+  console.log(`  OpenAI    Base URL : http://127.0.0.1:${port}/v1  (含 muse-image / muse-video / muse-spark)`)
   console.log(`  Anthropic Base URL : http://127.0.0.1:${port}`)
   console.log(`  无痕模式           : ${ephemeral ? '开（账号零对话残留）' : '关（服务端真多轮）'}`)
+  console.log(`  Muse 可用账号      : ${museStore.listAccounts().filter(a => a.enabled && a.essentialOk).length}`)
   console.log(`  API Key 校验       : ${key ? '已开启' : '未设 Key（仅限本机回环访问）'}`)
 })
 
 const shutdown = () => {
   signer?.close()
+  void museEngine.close()
   server.close(() => process.exit(0))
   server.closeAllConnections?.()
 }
