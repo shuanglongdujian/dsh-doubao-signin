@@ -49,6 +49,8 @@ export const QUOTA_ROUTE_PATH = '/plugins/dsh-doubao-signin/quota'
 /** 签到执行路由。 */
 export const CHECKIN_ROUTE_PATH = '/plugins/dsh-doubao-signin/checkin/run'
 export const CHECKIN_STATUS_ROUTE_PATH = '/plugins/dsh-doubao-signin/checkin/status'
+/** 只读任务面板（每日签到/做任务领额度等）。 */
+export const TASKS_ROUTE_PATH = '/plugins/dsh-doubao-signin/tasks'
 
 /** 扫码登录启动路由。 */
 export const LOGIN_START_ROUTE_PATH = '/plugins/dsh-doubao-signin/login/start'
@@ -189,6 +191,7 @@ function passLoopback(req, res) {
  * @param {object} deps - 依赖。
  * @param {() => Promise<object>} deps.readQuota - 读额度。
  * @param {() => Promise<object>} [deps.readCheckinStatus] - 只读签到状态。
+ * @param {() => Promise<object>} [deps.readTasks] - 只读任务面板。
  * @param {(opts: object) => Promise<object>} [deps.runCheckin] - 跑签到。
  * @param {() => Promise<object>} [deps.startLogin] - 拉起扫码登录。
  * @param {() => object} [deps.pollLogin] - 查扫码进度。
@@ -199,6 +202,7 @@ function passLoopback(req, res) {
 export function registerQuotaRoute(ctx, {
   readQuota,
   readCheckinStatus,
+  readTasks,
   runCheckin,
   startLogin,
   pollLogin,
@@ -295,6 +299,25 @@ export function registerQuotaRoute(ctx, {
           } catch (error) {
             log.error?.(`checkin status route 失败: ${error.message}`)
             json(res, 500, { ok: false, state: 'error', message: '暂时无法查询签到状态' })
+          }
+        },
+      })
+    }
+
+    // —— 任务面板（只读，GET）——
+    if (typeof readTasks === 'function') {
+      route({
+        kind: 'exact',
+        path: TASKS_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'GET') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            const result = await readTasks()
+            json(res, 200, result)
+          } catch (error) {
+            log.error?.(`tasks route 失败: ${error.message}`)
+            json(res, 500, { ok: false, tasks: [], message: '暂时无法读取任务面板' })
           }
         },
       })

@@ -19,6 +19,7 @@ window.__ModuleLoader__.load({
     const PLUGIN_STATUS_PATH = '/plugins/dsh-doubao-signin/status'
     const CHECKIN_RUN_PATH = '/plugins/dsh-doubao-signin/checkin/run'
     const CHECKIN_STATUS_PATH = '/plugins/dsh-doubao-signin/checkin/status'
+const TASKS_PATH = '/plugins/dsh-doubao-signin/tasks'
     const LOGIN_START_PATH = '/plugins/dsh-doubao-signin/login/start'
     const LOGIN_POLL_PATH = '/plugins/dsh-doubao-signin/login/poll'
     const LOGIN_CANCEL_PATH = '/plugins/dsh-doubao-signin/login/cancel'
@@ -306,6 +307,16 @@ window.__ModuleLoader__.load({
         'tab.models': '签到',
         'tab.muse': 'Muse 引擎',
         'tab.catalog': '模型',
+        'tab.tasks': '任务',
+        'tasks.desc': '豆包工作「做任务领额度」。状态只读；领取请到签到标签或豆包 App。',
+        'tasks.refresh': '刷新任务',
+        'tasks.empty': '暂无任务数据，先确认已登录。',
+        'tasks.reward': '额度',
+        'tasks.status.已完成': '已完成',
+        'tasks.status.可领取': '可领取',
+        'tasks.status.已领取': '已领取',
+        'tasks.status.进行中': '进行中',
+        'tasks.status.未开始': '未开始',
         'group.credits': '账号额度',
         'group.studio': '今日创作统计与近期画廊',
         'group.creativeModels': '生图 / 生视频与 Muse 直达模型（5 个）',
@@ -408,6 +419,16 @@ window.__ModuleLoader__.load({
         'tab.models': 'Check-in',
         'tab.muse': 'Muse',
         'tab.catalog': 'Models',
+        'tab.tasks': 'Tasks',
+        'tasks.desc': 'Doubao Work tasks for extra credits. Status is read-only; claim via Check-in tab or the Doubao app.',
+        'tasks.refresh': 'Refresh tasks',
+        'tasks.empty': 'No task data yet. Sign in first.',
+        'tasks.reward': 'credits',
+        'tasks.status.已完成': 'Done',
+        'tasks.status.可领取': 'Claimable',
+        'tasks.status.已领取': 'Claimed',
+        'tasks.status.进行中': 'In progress',
+        'tasks.status.未开始': 'Not started',
         'group.credits': 'Credit breakdown',
         'group.studio': 'Today’s Media Usage & Gallery',
         'group.creativeModels': 'Creative & Muse Models (5)',
@@ -507,6 +528,8 @@ window.__ModuleLoader__.load({
       const verifyPollTimer = react.useRef(null)
       const musePollTimer = react.useRef(null)
       const [tab, setTab] = react.useState('credits')
+      const [tasks, setTasks] = react.useState(null)
+      const [tasksLoading, setTasksLoading] = react.useState(false)
       const [login, setLogin] = react.useState({ phase: 'idle' })
       const [verify, setVerify] = react.useState({ phase: 'idle' })
       const [museStatus, setMuseStatus] = react.useState({ accounts: [], usableCount: 0 })
@@ -641,12 +664,32 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      const refreshTasks = react.useCallback(async () => {
+        if (tasksLoading) return
+        setTasksLoading(true)
+        try {
+          const response = await fetch(TASKS_PATH, {
+            method: 'GET',
+            credentials: 'same-origin',
+            headers: { accept: 'application/json' },
+            signal: AbortSignal.timeout(15_000),
+          })
+          const data = await response.json().catch(() => null)
+          if (quotaMounted.current) setTasks(data)
+        } catch {
+          if (quotaMounted.current) setTasks({ ok: false, tasks: [], message: '任务面板读取失败' })
+        } finally {
+          if (quotaMounted.current) setTasksLoading(false)
+        }
+      }, [tasksLoading])
+
       react.useEffect(() => {
         quotaMounted.current = true
         void refreshStatus()
         void refreshPluginStatus()
         void refreshMediaJobs()
         void refreshCatalogModels(false)
+        void refreshTasks()
         const timer = setInterval(() => {
           void refreshStatus()
           void refreshPluginStatus()
@@ -1463,6 +1506,42 @@ window.__ModuleLoader__.load({
           button('catalog-refresh', loadingModels ? t('action.checking') : t('action.refreshModels'), () => refreshCatalogModels(true), 'outline', loadingModels)),
       ))
 
+      // 任务状态 → 文案 key（与 src/doubao-tasks.js statusLabel 保持一致）
+      const taskStatusLabel = (status, checked) => {
+        if (checked) return '已完成'
+        if (status === 2) return '可领取'
+        if (status === 3) return '已领取'
+        if (status === 1) return '进行中'
+        return '未开始'
+      }
+
+      // —— 任务面板（做任务领额度）——
+      const tasksPanel = [
+        group('g-tasks', t('tab.tasks'), (() => {
+          const items = []
+          items.push(h('p', { key: 'tasks-desc', className: 'dsm-doubao-signin-hint' }, t('tasks.desc')))
+          items.push(h('div', { key: 'tasks-bar', className: 'dsm-doubao-signin-bar' },
+            button('tasks-refresh', tasksLoading ? t('action.checking') : t('tasks.refresh'), refreshTasks, 'outline', tasksLoading)))
+          const list = tasks?.tasks ?? []
+          if (!list.length) {
+            items.push(h('p', { key: 'tasks-empty', className: 'dsm-doubao-signin-hint' }, t('tasks.empty')))
+          } else {
+            items.push(h('div', { key: 'tasks-table', className: 'dsm-doubao-signin-table' },
+              ...list.map(task => {
+                const label = t('tasks.status.' + taskStatusLabel(task.status, task.checked))
+                return h('div', { key: 'task-' + task.code, className: 'dsm-doubao-signin-table-row' },
+                  h('span', { key: 'n', className: 'dsm-doubao-signin-table-name', title: task.subtitle },
+                    task.title || task.code,
+                    task.subtitle ? h('span', { className: 'dsm-doubao-signin-table-name-id' }, task.subtitle) : null),
+                  h('span', { key: 'r', className: 'dsm-doubao-signin-table-meta' },
+                    task.reward ? `+${task.reward} ${t('tasks.reward')}` : ''),
+                  h('span', { key: 's', className: 'dsm-doubao-signin-table-meta' }, label))
+              })))
+          }
+          return items
+        })()),
+      ]
+
       const tabs = [
         ['credits', t('tab.overview')],
         ['studio', t('tab.studio')],
@@ -1470,6 +1549,7 @@ window.__ModuleLoader__.load({
         ['gateway', t('tab.localGateway')],
         ['login', t('tab.gateway')],
         ['checkin', t('tab.models')],
+        ['tasks', t('tab.tasks')],
         ['catalog', t('tab.catalog')],
       ]
       const tabBar = h('div', { key: 'tabs', className: 'dsm-doubao-signin-panels', role: 'tablist' },
@@ -1502,6 +1582,7 @@ window.__ModuleLoader__.load({
         panel('gateway', gatewayPanel),
         panel('login', loginPanel),
         panel('checkin', checkinPanel),
+        panel('tasks', tasksPanel),
         panel('catalog', modelPanel),
         saveBar)
     }

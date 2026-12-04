@@ -1157,6 +1157,12 @@ export async function apply(ctx, rawConfig = {}) {
     registerQuotaRoute(scoped, {
       webServer: server,
       readCheckinStatus,
+      readTasks: async () => {
+        const cookie = await cookieSource().catch(() => ({ header: '' }))
+        if (!cookie.header) return { ok: false, tasks: [], message: '没有登录凭据，先扫码登录。' }
+        const { queryTasks } = await import('./src/doubao-tasks.js')
+        return queryTasks({ cookieHeader: cookie.header })
+      },
       readStatus: async () => ({
         ephemeral: config.ephemeral !== false,
         directFirst: config.directFirst !== false,
