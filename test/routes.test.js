@@ -409,3 +409,29 @@ test('registerQuotaRoute：/models 与 /verify/* 路由受 loopback 保护与方
   await vStart(h.makeReq('POST', { host: '127.0.0.1:8793', origin: 'https://evil.example' }), badOrigin)
   assert.equal(badOrigin.statusCode, 403)
 })
+
+test('registerQuotaRoute：/tasks 与 /task/claim 路由转发与方法保护', async () => {
+  const h = makeHarness()
+  let claimedBody = null
+  registerQuotaRoute(h.ctx, {
+    readQuota: async () => ({ ok: true }),
+    readTasks: async () => ({ ok: true, tasks: [{ code: 'select_work_fields', status: 2, taskId: 'tid_1' }] }),
+    claimTask: async body => { claimedBody = body; return { ok: true, reward: 100, message: '领取成功 +100 额度' } },
+  })
+  h.boot()
+  const tasksH = h.registered.find(r => r.path.endsWith('/tasks')).handler
+  const claimH = h.registered.find(r => r.path.endsWith('/task/claim')).handler
+
+  const tRes = h.makeRes()
+  await tasksH(h.makeReq('GET', { host: '127.0.0.1:8793' }), tRes)
+  assert.equal(tRes.statusCode, 200)
+  assert.equal(tRes.body.tasks[0].taskId, 'tid_1')
+
+  const tBadMethod = h.makeRes()
+  await tasksH(h.makeReq('POST', { host: '127.0.0.1:8793' }), tBadMethod)
+  assert.equal(tBadMethod.statusCode, 405)
+
+  const cBadOrigin = h.makeRes()
+  await claimH(h.makeReq('POST', { host: '127.0.0.1:8793', origin: 'https://evil.com' }), cBadOrigin)
+  assert.equal(cBadOrigin.statusCode, 403)
+})

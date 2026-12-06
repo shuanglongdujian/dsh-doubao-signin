@@ -51,6 +51,8 @@ export const CHECKIN_ROUTE_PATH = '/plugins/dsh-doubao-signin/checkin/run'
 export const CHECKIN_STATUS_ROUTE_PATH = '/plugins/dsh-doubao-signin/checkin/status'
 /** 只读任务面板（每日签到/做任务领额度等）。 */
 export const TASKS_ROUTE_PATH = '/plugins/dsh-doubao-signin/tasks'
+/** 执行任务操作（领奖/提交工作领域）。 */
+export const TASK_CLAIM_ROUTE_PATH = '/plugins/dsh-doubao-signin/task/claim'
 
 /** 扫码登录启动路由。 */
 export const LOGIN_START_ROUTE_PATH = '/plugins/dsh-doubao-signin/login/start'
@@ -192,6 +194,7 @@ function passLoopback(req, res) {
  * @param {() => Promise<object>} deps.readQuota - 读额度。
  * @param {() => Promise<object>} [deps.readCheckinStatus] - 只读签到状态。
  * @param {() => Promise<object>} [deps.readTasks] - 只读任务面板。
+ * @param {(opts: object) => Promise<object>} [deps.claimTask] - 执行任务（领奖/提交领域）。
  * @param {(opts: object) => Promise<object>} [deps.runCheckin] - 跑签到。
  * @param {() => Promise<object>} [deps.startLogin] - 拉起扫码登录。
  * @param {() => object} [deps.pollLogin] - 查扫码进度。
@@ -203,6 +206,7 @@ export function registerQuotaRoute(ctx, {
   readQuota,
   readCheckinStatus,
   readTasks,
+  claimTask,
   runCheckin,
   startLogin,
   pollLogin,
@@ -318,6 +322,26 @@ export function registerQuotaRoute(ctx, {
           } catch (error) {
             log.error?.(`tasks route 失败: ${error.message}`)
             json(res, 500, { ok: false, tasks: [], message: '暂时无法读取任务面板' })
+          }
+        },
+      })
+    }
+
+    // —— 执行任务（POST，纯 HTTP）——
+    if (typeof claimTask === 'function') {
+      route({
+        kind: 'exact',
+        path: TASK_CLAIM_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            const body = await readJsonReqBody(req)
+            const result = await claimTask(body ?? {})
+            json(res, 200, result)
+          } catch (error) {
+            log.error?.(`task claim route 失败: ${error.message}`)
+            json(res, 500, { ok: false, message: `任务操作失败: ${error.message}` })
           }
         },
       })

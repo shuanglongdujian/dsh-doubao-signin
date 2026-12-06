@@ -191,9 +191,11 @@ async function main() {
       ? fs.readFileSync(notesFile, 'utf8')
       : (argVal('notes') ?? `${TAG_NAME} 正式大版本发布。`)
 
+    let releaseId = null
     const relByTag = await gh('GET', `/repos/${OWNER}/${REPO}/releases/tags/${encodeURIComponent(TAG_NAME)}`)
     if (relByTag.status === 200) {
-      await gh('PATCH', `/repos/${OWNER}/${REPO}/releases/${relByTag.json.id}`, {
+      releaseId = relByTag.json.id
+      await gh('PATCH', `/repos/${OWNER}/${REPO}/releases/${releaseId}`, {
         name: argVal('title') ?? `${TAG_NAME} — Seedream 生图 / Seedance 生视频、创作画廊与本机兼容网关`,
         body: notesBody,
         draft: false,
@@ -209,15 +211,50 @@ async function main() {
         prerelease: false,
       })
       if (crRel.status !== 201) throw new Error(`创建 Release 失败 ${crRel.status}: ${JSON.stringify(crRel.json)}`)
+      releaseId = crRel.json.id
     }
     console.log(`🏷️ 已发布 Tag 与 Release: ${TAG_NAME}`)
+
+    // 自动打包离线 .tgz 并上传为 Release 附件，方便无 Git / 无法直连 GitHub 的用户安装
+    const packRes = process.platform === 'win32'
+      ? spawnSync('cmd.exe', ['/d', '/s', '/c', 'npm pack --silent'], { cwd: ROOT, encoding: 'utf8' })
+      : spawnSync('npm', ['pack', '--silent'], { cwd: ROOT, encoding: 'utf8' })
+    const packedName = (packRes.stdout ?? '').trim().split(/\r?\n/).pop()
+    if (packRes.status === 0 && packedName && fs.existsSync(path.join(ROOT, packedName))) {
+      const tgzPath = path.join(ROOT, packedName)
+      const tgzBytes = fs.readFileSync(tgzPath)
+      const existingAssets = await gh('GET', `/repos/${OWNER}/${REPO}/releases/${releaseId}/assets`)
+      const assetList = Array.isArray(existingAssets.json) ? existingAssets.json : []
+      for (const assetName of [packedName, `${pkg.name}.tgz`]) {
+        const dup = assetList.find(a => a.name === assetName)
+        if (dup) await gh('DELETE', `/repos/${OWNER}/${REPO}/releases/assets/${dup.id}`)
+        const up = await fetch(`https://uploads.github.com/repos/${OWNER}/${REPO}/releases/${releaseId}/assets?name=${encodeURIComponent(assetName)}`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer ' + t,
+            'User-Agent': 'dsh-publish',
+            'Content-Type': 'application/gzip',
+            'Content-Length': String(tgzBytes.length),
+          },
+          body: tgzBytes,
+        })
+        if (up.status !== 201) {
+          console.warn(`⚠️ 上传 Release 附件 ${assetName} 返回 ${up.status}`)
+        } else {
+          console.log(`📦 已上传离线安装包附件: ${assetName} (${(tgzBytes.length / 1024).toFixed(1)} KB)`)
+        }
+      }
+      fs.unlinkSync(tgzPath)
+    } else {
+      console.warn(`⚠️ npm pack 失败，未上传离线 .tgz 附件: ${packRes.stderr || packRes.stdout}`)
+    }
   }
 
   console.log('\n✅ 已发布')
   console.log('  仓库:        https://github.com/' + OWNER + '/' + REPO)
   console.log('  插件提交:    ' + commit1)
   console.log('  索引提交:    ' + commit2)
-  console.log('  直装命令:    pnpm add git+https://github.com/' + OWNER + '/' + REPO + '.git#' + commit1)
+  console.log('  一键安装:    克隆后运行 node scripts/install-dsh.mjs（自动写入 dsh.profile.bundles）')
 }
 
 main().catch(e => { console.error('❌', e.message); process.exit(1) })

@@ -20,6 +20,7 @@ window.__ModuleLoader__.load({
     const CHECKIN_RUN_PATH = '/plugins/dsh-doubao-signin/checkin/run'
     const CHECKIN_STATUS_PATH = '/plugins/dsh-doubao-signin/checkin/status'
 const TASKS_PATH = '/plugins/dsh-doubao-signin/tasks'
+const TASK_CLAIM_PATH = '/plugins/dsh-doubao-signin/task/claim'
     const LOGIN_START_PATH = '/plugins/dsh-doubao-signin/login/start'
     const LOGIN_POLL_PATH = '/plugins/dsh-doubao-signin/login/poll'
     const LOGIN_CANCEL_PATH = '/plugins/dsh-doubao-signin/login/cancel'
@@ -250,6 +251,12 @@ const TASKS_PATH = '/plugins/dsh-doubao-signin/tasks'
 .dsm-doubao-signin-table-meta{
   text-align:right;font-size:12px;color:var(--dsw-alias-label-tertiary,#999);white-space:nowrap;
 }
+.dsm-doubao-signin-task-row{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  padding:10px 14px;margin:0;border-top:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.24));font-size:12px;
+}
+.dsm-doubao-signin-task-row:first-child{border-top:0}
+.dsm-doubao-signin-task-actions{display:flex;align-items:center;gap:10px;flex:none;margin-left:auto}
 .dsm-doubao-signin-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0}
 .dsm-doubao-signin-bar-status{flex:1 1 auto;min-width:0;font-size:12px;line-height:18px;
   color:var(--dsw-alias-label-tertiary,#999);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -308,8 +315,12 @@ const TASKS_PATH = '/plugins/dsh-doubao-signin/tasks'
         'tab.muse': 'Muse 引擎',
         'tab.catalog': '模型',
         'tab.tasks': '任务',
-        'tasks.desc': '豆包工作「做任务领额度」。状态只读；领取请到签到标签或豆包 App。',
+        'tasks.desc': '豆包工作「做任务领额度」：支持在插件内直接查看状态、执行签到、提交工作领域并领取奖励。',
         'tasks.refresh': '刷新任务',
+        'tasks.claim': '领奖',
+        'tasks.selectFields': '选领域领奖',
+        'tasks.fieldsHint': '勾选工作领域后点「选领域领奖」（纯 HTTP 完成，无需安装桌面端）。',
+        'tasks.claimed': '已领取',
         'tasks.empty': '暂无任务数据，先确认已登录。',
         'tasks.reward': '额度',
         'tasks.status.已完成': '已完成',
@@ -324,7 +335,7 @@ const TASKS_PATH = '/plugins/dsh-doubao-signin/tasks'
         'group.musePool': 'Muse 多账号池与 48h 续签保活',
         'group.museUsage': '如何反代生成 Muse 视频与图片',
         'group.login': '浏览器扫码登录（可脱离桌面端）',
-        'group.checkin': '每日签到（仅桌面客户端可用）',
+        'group.checkin': '每日签到（可直接在插件内完成）',
         'group.catalog': '模型清单（15 个全部可见）',
         'group.gateway': '本机反代网关（给外部软件用）',
         'group.gatewayUrls': '接入地址与启动命令',
@@ -345,7 +356,7 @@ const TASKS_PATH = '/plugins/dsh-doubao-signin/tasks'
         'hint.saveUnsaved': '有未保存的更改',
         'hint.credits': '每 30 秒自动刷新；读取失败会明确提示，不会静默显示 0。',
         'hint.login': '扫码后 Cookie 与网页指纹保存在本机 ~/.dsh/doubao-signin/，可脱离豆包桌面客户端直接生图/对话/生视频。',
-        'hint.checkin': '实测验证：即使伪装桌面端参数，网页端仍显示“该活动仅支持在豆包电脑版参与”，因此每日领取仍需桌面客户端；仅查状态可脱离客户端。',
+        'hint.checkin': '优先使用已保存的豆包登录 Cookie、CSRF 令牌与桌面设备指纹直连签到；遇到 710010702 时自动尝试本机桌面端 CDP 或无头浏览器（SamanthaDoubao UA + 官方 bdms 签名）兜底，并带每日防猛点保护。',
         'hint.gateway': '支持 Cursor、Cherry Studio、Cline、Roo Code、Claude Code 等外部软件接入（含 /v1/chat/completions、/v1/messages、/v1/images/generations 与 /v1/videos，无需装豆包桌面端）。',
         'gw.openai': 'OpenAI 兼容地址（Base URL）',
         'gw.anthropic': 'Anthropic 兼容地址（ANTHROPIC_BASE_URL）',
@@ -420,8 +431,12 @@ const TASKS_PATH = '/plugins/dsh-doubao-signin/tasks'
         'tab.muse': 'Muse',
         'tab.catalog': 'Models',
         'tab.tasks': 'Tasks',
-        'tasks.desc': 'Doubao Work tasks for extra credits. Status is read-only; claim via Check-in tab or the Doubao app.',
+        'tasks.desc': 'Doubao Work tasks for extra credits. Check status, complete check-in, submit work fields, and claim rewards directly inside the plugin.',
         'tasks.refresh': 'Refresh tasks',
+        'tasks.claim': 'Claim',
+        'tasks.selectFields': 'Pick fields & claim',
+        'tasks.fieldsHint': 'Pick work fields then claim — pure HTTP, no desktop client needed.',
+        'tasks.claimed': 'Claimed',
         'tasks.empty': 'No task data yet. Sign in first.',
         'tasks.reward': 'credits',
         'tasks.status.已完成': 'Done',
@@ -436,7 +451,7 @@ const TASKS_PATH = '/plugins/dsh-doubao-signin/tasks'
         'group.musePool': 'Muse Account Pool & 48h Keepalive',
         'group.museUsage': 'How to Generate Muse Images & Videos',
         'group.login': 'Browser QR Sign-in (Client-optional)',
-        'group.checkin': 'Daily Check-in (Desktop UI only)',
+        'group.checkin': 'Daily Check-in (Plugin HTTP)',
         'group.catalog': 'Model Catalog (all 15 visible)',
         'group.gateway': 'Local Reverse-Proxy Gateway',
         'group.gatewayUrls': 'Client Endpoints & CLI',
@@ -457,7 +472,7 @@ const TASKS_PATH = '/plugins/dsh-doubao-signin/tasks'
         'hint.saveUnsaved': 'Unsaved changes',
         'hint.credits': 'Auto-refreshes every 30s. Failed reads show unavailable instead of 0.',
         'hint.login': 'QR credentials & web fingerprint persist in ~/.dsh/doubao-signin/, so chat/gateway/media work even without the desktop app.',
-        'hint.checkin': 'Verified: Doubao blocks web/headless check-in ("Desktop app only"), so claiming requires the desktop app while read-only status works without it.',
+        'hint.checkin': 'Uses saved Doubao Cookie and device fingerprint directly inside the plugin (checks status before claiming so already-signed accounts are skipped; desktop app optional).',
         'hint.gateway': 'Connect Cherry Studio, Cursor, Cline, or Claude Code (/v1/chat/completions, /v1/messages, /v1/images/generations, /v1/videos) without the Doubao desktop app.',
         'gw.openai': 'OpenAI Base URL',
         'gw.anthropic': 'Anthropic Base URL (ANTHROPIC_BASE_URL)',
@@ -530,6 +545,10 @@ const TASKS_PATH = '/plugins/dsh-doubao-signin/tasks'
       const [tab, setTab] = react.useState('credits')
       const [tasks, setTasks] = react.useState(null)
       const [tasksLoading, setTasksLoading] = react.useState(false)
+      const tasksLoadingRef = react.useRef(false)
+      const [taskBusy, setTaskBusy] = react.useState('')
+      const [taskAction, setTaskAction] = react.useState(null)
+      const [selectedFields, setSelectedFields] = react.useState(['office'])
       const [login, setLogin] = react.useState({ phase: 'idle' })
       const [verify, setVerify] = react.useState({ phase: 'idle' })
       const [museStatus, setMuseStatus] = react.useState({ accounts: [], usableCount: 0 })
@@ -665,7 +684,8 @@ const TASKS_PATH = '/plugins/dsh-doubao-signin/tasks'
       }, [])
 
       const refreshTasks = react.useCallback(async () => {
-        if (tasksLoading) return
+        if (tasksLoadingRef.current === true) return
+        tasksLoadingRef.current = true
         setTasksLoading(true)
         try {
           const response = await fetch(TASKS_PATH, {
@@ -675,13 +695,51 @@ const TASKS_PATH = '/plugins/dsh-doubao-signin/tasks'
             signal: AbortSignal.timeout(15_000),
           })
           const data = await response.json().catch(() => null)
-          if (quotaMounted.current) setTasks(data)
+          if (quotaMounted.current) {
+            setTasks(data || { ok: false, tasks: [], message: `任务面板响应异常（HTTP ${response.status}）` })
+          }
         } catch {
           if (quotaMounted.current) setTasks({ ok: false, tasks: [], message: '任务面板读取失败' })
         } finally {
+          tasksLoadingRef.current = false
           if (quotaMounted.current) setTasksLoading(false)
         }
-      }, [tasksLoading])
+      }, [])
+
+      const runTaskClaim = react.useCallback(async task => {
+        const code = typeof task === 'string' ? task : String(task?.code ?? '')
+        const taskId = typeof task === 'object' ? String(task?.taskId ?? '') : ''
+        if (!code || taskBusy) return
+        if (code === 'select_work_fields' && selectedFields.length === 0) {
+          setTaskAction({ ok: false, message: '请先至少勾选一个工作领域。' })
+          return
+        }
+        setTaskBusy(code)
+        try {
+          const body = code === 'select_work_fields'
+            ? { action: 'claim', taskCode: code, taskId, fields: selectedFields }
+            : (code === 'daily_signin'
+                ? { action: 'checkin', taskCode: code, taskId }
+                : { action: 'claim', taskCode: code, taskId })
+          const response = await fetch(TASK_CLAIM_PATH, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(40_000),
+          })
+          const data = await response.json().catch(() => null)
+          if (quotaMounted.current) {
+            setTaskAction(data || { ok: response.ok, message: response.ok ? '操作已提交' : `HTTP ${response.status}` })
+            void refreshTasks()
+            if (response.ok && data?.ok === true) void refreshStatus(true)
+          }
+        } catch (error) {
+          if (quotaMounted.current) setTaskAction({ ok: false, message: String(error?.message ?? error) })
+        } finally {
+          if (quotaMounted.current) setTaskBusy('')
+        }
+      }, [taskBusy, selectedFields, refreshTasks, refreshStatus])
 
       react.useEffect(() => {
         quotaMounted.current = true
@@ -738,7 +796,10 @@ const TASKS_PATH = '/plugins/dsh-doubao-signin/tasks'
           })
           const data = await response.json()
           setCheckinResult({ ok: data?.ok === true, state: data?.state ?? 'unknown', message: data?.message ?? '' })
-          if (response.ok && data?.ok === true) void refreshStatus(true)
+          if (response.ok && data?.ok === true) {
+            void refreshStatus(true)
+            void refreshTasks()
+          }
         } catch (error) {
           setCheckinResult({ ok: false, state: 'error', message: String(error?.message ?? error) })
         } finally {
@@ -1516,27 +1577,71 @@ const TASKS_PATH = '/plugins/dsh-doubao-signin/tasks'
       }
 
       // —— 任务面板（做任务领额度）——
+      const WORK_FIELDS_FALLBACK = [
+        { id: 'finance', label: '金融' }, { id: 'education_research', label: '教育科研' },
+        { id: 'enterprise_management', label: '企业管理' }, { id: 'research_development_operations', label: '研发运维' },
+        { id: 'ecommerce', label: '电商' }, { id: 'legal_government', label: '法律政务' },
+        { id: 'office', label: '办公' }, { id: 'marketing_sales', label: '营销销售' },
+        { id: 'life_travel', label: '生活出行' }, { id: 'multimedia_creation', label: '多媒体创作' },
+        { id: 'healthcare', label: '医疗' }, { id: 'content_creation', label: '内容创作' },
+        { id: 'productivity_tools', label: '效率工具' }, { id: 'tax_payment', label: '财税支付' },
+        { id: 'data_analysis', label: '数据分析' }, { id: 'product', label: '产品' },
+        { id: 'engineering', label: '工程' }, { id: 'other', label: '其他' },
+      ]
       const tasksPanel = [
         group('g-tasks', t('tab.tasks'), (() => {
           const items = []
           items.push(h('p', { key: 'tasks-desc', className: 'dsm-doubao-signin-hint' }, t('tasks.desc')))
           items.push(h('div', { key: 'tasks-bar', className: 'dsm-doubao-signin-bar' },
             button('tasks-refresh', tasksLoading ? t('action.checking') : t('tasks.refresh'), refreshTasks, 'outline', tasksLoading)))
+          if (tasks && tasks.ok === false && tasks.message) {
+            items.push(h('p', { key: 'tasks-err', className: 'dsm-doubao-signin-error' }, tasks.message))
+          }
           const list = tasks?.tasks ?? []
+          const fieldTask = list.find(x => x.code === 'select_work_fields')
+          const fieldTaskDone = Boolean(fieldTask && (fieldTask.checked === true || fieldTask.status === 3))
+          const fieldOptions = fieldTask?.options?.length ? fieldTask.options : (fieldTask && !fieldTaskDone ? WORK_FIELDS_FALLBACK : [])
           if (!list.length) {
-            items.push(h('p', { key: 'tasks-empty', className: 'dsm-doubao-signin-hint' }, t('tasks.empty')))
+            if (!tasks || tasks.ok !== false) {
+              items.push(h('p', { key: 'tasks-empty', className: 'dsm-doubao-signin-hint' }, t('tasks.empty')))
+            }
           } else {
+            // 工作领域勾选（仅在有该任务且未完成时显示）
+            if (fieldOptions.length && !fieldTaskDone) {
+              items.push(h('p', { key: 'fields-hint', className: 'dsm-doubao-signin-hint' }, t('tasks.fieldsHint')))
+              items.push(h('div', { key: 'fields-picker', className: 'dsm-doubao-signin-bar' },
+                ...fieldOptions.map(opt => h('button', {
+                  key: 'field-' + opt.id,
+                  type: 'button',
+                  className: 'dsm-doubao-signin-panel-tab' + (selectedFields.includes(opt.id) ? ' dsm-doubao-signin-panel-tab-active' : ''),
+                  onClick: () => setSelectedFields(prev => prev.includes(opt.id) ? prev.filter(x => x !== opt.id) : [...prev, opt.id]),
+                }, opt.label))))
+            }
             items.push(h('div', { key: 'tasks-table', className: 'dsm-doubao-signin-table' },
               ...list.map(task => {
-                const label = t('tasks.status.' + taskStatusLabel(task.status, task.checked))
-                return h('div', { key: 'task-' + task.code, className: 'dsm-doubao-signin-table-row' },
-                  h('span', { key: 'n', className: 'dsm-doubao-signin-table-name', title: task.subtitle },
+                const isDone = task.checked === true || task.status === 3
+                const isDailyClaimable = task.code === 'daily_signin' && !isDone && (task.status === 1 || task.status === 2)
+                const effectiveStatus = isDailyClaimable ? 2 : task.status
+                const label = t('tasks.status.' + taskStatusLabel(effectiveStatus, task.checked))
+                const canAct = !isDone && (isDailyClaimable || task.status === 2 || task.code === 'select_work_fields')
+                const btnLabel = taskBusy === task.code
+                  ? t('action.checking')
+                  : (task.code === 'select_work_fields'
+                      ? t('tasks.selectFields')
+                      : (task.code === 'daily_signin' ? t('action.checkin') : t('tasks.claim')))
+                return h('div', { key: 'task-' + task.code, className: 'dsm-doubao-signin-task-row' },
+                  h('span', { key: 'n', className: 'dsm-doubao-signin-table-name', style: { flex: '1 1 200px' }, title: task.subtitle },
                     task.title || task.code,
                     task.subtitle ? h('span', { className: 'dsm-doubao-signin-table-name-id' }, task.subtitle) : null),
-                  h('span', { key: 'r', className: 'dsm-doubao-signin-table-meta' },
-                    task.reward ? `+${task.reward} ${t('tasks.reward')}` : ''),
-                  h('span', { key: 's', className: 'dsm-doubao-signin-table-meta' }, label))
+                  h('div', { key: 'act', className: 'dsm-doubao-signin-task-actions' },
+                    task.reward ? h('span', { key: 'r', className: 'dsm-doubao-signin-table-meta' }, `+${task.reward} ${t('tasks.reward')}`) : null,
+                    h('span', { key: 's', className: `dsm-doubao-signin-badge${isDone ? ' dsm-doubao-signin-badge-ok' : (effectiveStatus === 2 ? ' dsm-doubao-signin-badge-warn' : '')}` }, label),
+                    canAct ? button('claim-' + task.code, btnLabel, () => runTaskClaim(task), effectiveStatus === 2 ? 'primary' : 'outline', Boolean(taskBusy)) : null))
               })))
+          }
+          if (taskAction) {
+            items.push(h('p', { key: 'task-result', className: taskAction.ok ? 'dsm-doubao-signin-hint' : 'dsm-doubao-signin-error' },
+              `${taskAction.ok ? '✓' : '✗'} ${taskAction.message ?? ''}`))
           }
           return items
         })()),
@@ -1563,6 +1668,7 @@ const TASKS_PATH = '/plugins/dsh-doubao-signin/tasks'
             setTab(id)
             if (id === 'studio') void refreshMediaJobs()
             else if (id === 'muse') void refreshMuseStatus()
+            else if (id === 'tasks') void refreshTasks()
             else if (id === 'catalog') void refreshCatalogModels(false)
           },
         }, label)))

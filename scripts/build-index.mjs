@@ -4,6 +4,7 @@
  *
  * 用法：
  *   node scripts/build-index.mjs --commit <40位SHA> [--out market-index.json] [--timestamp <unix秒>]
+ *   node scripts/build-index.mjs --npm [--registry https://registry.npmjs.org] [--out market-index.json]
  *
  * 输出的 commit 应指向一个已推送到 GitHub 的真实提交；索引自身的提交不会改变它，
  * 所以「先 commit 拿 SHA → 生成索引 → 再 commit 索引」的顺序是对的。
@@ -41,9 +42,11 @@ function arg(name) {
   return i >= 0 ? argv[i + 1] : undefined
 }
 
+const useNpm = argv.includes('--npm')
+const registry = arg('registry')
 const commit = arg('commit')
-if (!commit || !/^[0-9a-f]{40}$/.test(commit)) {
-  console.error('必须给 --commit <40位小写hex SHA>（先 git commit，再拿 SHA 来生成索引）')
+if (!useNpm && (!commit || !/^[0-9a-f]{40}$/.test(commit))) {
+  console.error('必须传 --npm，或传 --commit <40位小写hex SHA>（先 git commit，再拿 SHA 来生成索引）')
   process.exit(2)
 }
 const out = arg('out') ?? path.join(root, 'market-index.json')
@@ -121,11 +124,16 @@ const index = {
         {
           version: pkg.version,
           publishTimestamp: timestamp,
-          source: {
-            type: 'git',
-            url: repoUrl,
-            commit,
-          },
+          source: useNpm
+            ? {
+                type: 'npm',
+                ...(registry ? { registry } : {}),
+              }
+            : {
+                type: 'git',
+                url: repoUrl,
+                commit,
+              },
           engines: {
             dsh: pkg.engines?.dsh ?? '*',
           },

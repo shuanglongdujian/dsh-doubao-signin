@@ -627,3 +627,98 @@ test('画布右键与添加节点浮层点击完整生命周期：mousedown 不�
   tree = renderStateful(statefulReact.createElement(galleryComp, {}))
   assert.equal(findAllNodes(tree, n => Boolean(n.props?.['data-node-id'])).length, countNodesBefore + 2, '顶栏添加节点菜单点击后也应真正新增节点')
 })
+
+test('设置卡任务面板：透传 taskId、完成态隐藏领奖按钮、刷新列表不抹掉操作结果', async () => {
+  const posted = []
+  let taskStatus = 2
+  let cursor = 0
+  const state = []
+  const effects = new Map()
+  const hookReact = {
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    Fragment: 'Fragment',
+    useCallback: fn => fn,
+    useMemo: fn => fn(),
+    useState(init) {
+      const idx = cursor++
+      if (!(idx in state)) state[idx] = typeof init === 'function' ? init() : init
+      return [state[idx], v => { state[idx] = typeof v === 'function' ? v(state[idx]) : v }]
+    },
+    useRef(init) { return hookReact.useState(() => ({ current: init }))[0] },
+    useEffect(fn) {
+      const idx = cursor++
+      if (!effects.has(idx)) effects.set(idx, fn())
+    },
+  }
+  const { reg } = runBundle({
+    setInterval: () => 1,
+    clearInterval: () => {},
+    async fetch(url, init = {}) {
+      if (url.endsWith('/task/claim')) {
+        posted.push(JSON.parse(init.body))
+        taskStatus = 3
+        return { ok: true, status: 200, json: async () => ({ ok: true, reward: 150, message: '领取成功 +150 额度' }) }
+      }
+      if (url.endsWith('/tasks')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            tasks: [
+              { code: 'daily_signin', title: '每日签到', status: 1, rewardMode: 2, reward: 200, taskId: '', checked: false },
+              { code: 'pc_task_demo', title: '体验工作台', status: taskStatus, reward: 150, taskId: 'tid_123', checked: false },
+              { code: 'select_work_fields', title: '选择工作领域', status: 3, reward: 100, taskId: 'tid_wf', checked: false },
+            ],
+          }),
+        }
+      }
+      if (url.endsWith('/quota')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, total: 350, windows: [] }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, jobs: [], models: [], accounts: [] }) }
+    },
+  })
+  let cardComp = null
+  reg.factory(name => (name === 'react' ? hookReact : undefined)).apply({
+    effect: fn => fn(),
+    locale: { register() {}, bind: () => key => key },
+    slots: {
+      inject: (_n, fn) => fn(),
+      register: (spec, comp) => { if (spec.name === 'settings.section') cardComp = comp; return () => {} },
+    },
+  })
+  const render = () => { cursor = 0; return cardComp({ t: key => key, surface: 'settings' }) }
+  const find = (node, key) => {
+    if (!node || typeof node !== 'object') return undefined
+    if (node.props?.key === key) return node
+    return node.children?.map(child => find(child, key)).find(Boolean)
+  }
+  const settle = () => new Promise(resolve => setImmediate(resolve))
+
+  render()
+  await settle()
+  find(render(), 'tab-tasks').props.onClick()
+  await settle()
+
+  const t1 = render()
+  assert.equal(find(t1, 'panel-tasks').props.hidden, false)
+  // 已完成的 select_work_fields(status=3) 不应继续显示领奖按钮
+  assert.equal(find(t1, 'claim-select_work_fields'), undefined)
+  // 未签的 daily_signin(status=1, checked=false) 必须显示签到按钮
+  assert.ok(find(t1, 'claim-daily_signin'), '未签每日签到(status=1)应渲染签到按钮')
+  // 可领取普通任务应显示领奖按钮并携带真实 taskId
+  const claimBtn = find(t1, 'claim-pc_task_demo')
+  assert.ok(claimBtn, '可领取任务应渲染领奖按钮')
+  await claimBtn.props.onClick()
+  await settle()
+
+  assert.deepEqual(posted[0], { action: 'claim', taskCode: 'pc_task_demo', taskId: 'tid_123' })
+  const t2 = render()
+  const resNode = find(t2, 'task-result')
+  assert.ok(resNode, '刷新任务列表后操作结果提示仍应保留')
+  assert.match(JSON.stringify(resNode.children), /领取成功 \+150/)
+  assert.equal(find(t2, 'claim-pc_task_demo'), undefined, '领取完刷新为 status=3 后按钮应收起')
+
+  for (const dispose of effects.values()) dispose?.()
+})

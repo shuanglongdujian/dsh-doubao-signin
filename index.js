@@ -20,7 +20,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { findClient, listTargets, runCheckin } from './src/checkin.js'
-import { loadCredentials, loginWithBrowser, openVerifyBrowser, credentialsPath, resolveCookieHeader, readAccountCookies } from './src/login.js'
+import { loadCredentials, saveCredentials, loginWithBrowser, openVerifyBrowser, credentialsPath, resolveCookieHeader, readAccountCookies } from './src/login.js'
 import { CREATIVE_MODELS, MODELS } from './src/protocol.js'
 import { createDoubaoEngine, parseModelMode, resolveDoubaoModel } from './src/doubao-engine.js'
 import { ClientSigner } from './src/signer.js'
@@ -28,7 +28,7 @@ import { parseQuotaSummary, renderQuota, QUOTA_PATH } from './src/quota.js'
 import { buildDirectQuery, directPostJson, installSystemCaCertificates } from './src/direct.js'
 import { describeEffectiveCatalog, invalidateDiscovery, refreshDiscovery } from './src/discovery.js'
 import { identityFromFingerprint } from './src/browser-fingerprint.js'
-import { findClientIdentity, toIdentity } from './src/identity.js'
+import { findClientIdentity, loadCachedDesktopIdentity, saveCachedDesktopIdentity, toIdentity } from './src/identity.js'
 import { registerQuotaRoute } from './src/routes.js'
 import { createDoubaoAdapter, PROVIDER } from './src/doubao-adapter.js'
 import { createOpenAIGateway } from './src/openai-gateway.js'
@@ -50,7 +50,7 @@ import {
   savePool,
 } from './src/account-pool.js'
 import { runAutoCheckin, loadAutoCheckinState } from './src/auto-checkin.js'
-import { querySigninState, performCheckin } from './src/doubao-checkin.js'
+import { querySigninState, performCheckin, browserCheckinViaHeadless } from './src/doubao-checkin.js'
 
 /** Cordis 插件名。 */
 export const name = 'doubao-signin'
@@ -79,6 +79,8 @@ export const DEFAULTS = {
   autoCheckin: true,
   /** 自动签到启动延迟（毫秒）。 */
   autoCheckinDelayMs: 30_000,
+  /** 遇到 710010702 且本机未安装豆包桌面版时，是否允许尝试无头 Edge/Chrome 浏览器通道（SamanthaDoubao UA + bdms 签名）。 */
+  headlessBrowserCheckin: true,
   /** 多账号池：凭据失效时自动换下一个账号。 */
   accountFailover: true,
   /** 全部 15 个模型始终可见（含工作面模型）。 */
@@ -271,9 +273,22 @@ export async function apply(ctx, rawConfig = {}) {
   const getIdentity = () => {
     if (identityCache !== undefined) return identityCache
     const probe = findClientIdentity()
-    identityCache = probe.found ? { found: true, identity: toIdentity(probe.info), source: probe.dir } : { found: false }
+    if (probe.found) {
+      const identity = toIdentity({ ...probe.info, desktopRegistered: true })
+      saveCachedDesktopIdentity(identity)
+      identityCache = { found: true, identity, source: probe.dir }
+      return identityCache
+    }
+    const cached = loadCachedDesktopIdentity()
+    if (cached) {
+      identityCache = { found: true, identity: cached, source: 'cached-desktop-identity' }
+      return identityCache
+    }
+    identityCache = { found: false }
     return identityCache
   }
+
+  const resolveIdentity = () => getIdentity()?.identity ?? identityFromFingerprint()
 
   const ensureSigner = async () => {
     if (signer?.conn) return signer
@@ -290,7 +305,18 @@ export async function apply(ctx, rawConfig = {}) {
   const cookieSource = async () => resolveCookieHeader({
     fromClient: async () => {
       const client = await ensureSigner()
-      return client.cookieHeader()
+      const header = await client.cookieHeader()
+      // 若成功从真实豆包桌面客户端借到会话 Cookie，顺手以 DPAPI 加密落盘，方便后续免开客户端复用
+      if (header && !process.env.NODE_TEST_CONTEXT && !loadCredentials()) {
+        const parsed = String(header).split(';').map(s => s.trim()).filter(Boolean).map(p => {
+          const eq = p.indexOf('=')
+          return eq > 0 ? { name: p.slice(0, eq).trim(), value: p.slice(eq + 1).trim() } : null
+        }).filter(Boolean)
+        if (parsed.length > 0) {
+          try { saveCredentials(parsed) } catch { /* 忽略落盘错误 */ }
+        }
+      }
+      return header
     },
     fromPool: () => {
       const picked = pickAccount(listEnabledAccounts())
@@ -349,8 +375,72 @@ export async function apply(ctx, rawConfig = {}) {
     if (!cookie.header) {
       return { ok: false, state: 'unlogged', message: '没有登录凭据。先扫码登录，再查签到状态。' }
     }
-    const { querySigninStatus } = await import('./src/signin-status.js')
-    return querySigninStatus(cookie.header)
+    const { querySigninState } = await import('./src/doubao-checkin.js')
+    return querySigninState({ cookieHeader: cookie.header, ids: resolveIdentity() })
+  }
+
+  const executePluginCheckin = async ({ cookie, dryRun = false, exePath, port = config.cdpPort, relaunchClient = config.relaunchClient } = {}) => {
+    const resolvedCookie = cookie ?? await cookieSource().catch(() => ({ header: '' }))
+    const ids = resolveIdentity()
+    if (dryRun) {
+      if (!resolvedCookie?.header) return readCheckinStatus()
+      return querySigninState({ cookieHeader: resolvedCookie.header, ids })
+    }
+    if (resolvedCookie?.header) {
+      const accountKey = resolvedCookie.account?.id
+      const res = await performCheckin({ cookieHeader: resolvedCookie.header, ids, accountKey })
+      if (resolvedCookie.account?.id) {
+        if (res.ok) markAccountOk(resolvedCookie.account.id)
+        else if (res.state === 'unlogged') markAccountFailed(resolvedCookie.account.id, res.message)
+      }
+      if (res.ok || res.state !== 'risk_blocked' || res.riskThrottled) {
+        return res
+      }
+
+      // 遇到 710010702（未触发每日上限前）：
+      // ① 本机装有豆包桌面版时自动回退 CDP 点签；
+      try {
+        await findClient(exePath || config.exePath || undefined)
+        const cdpRes = await runCheckin({
+          port,
+          exePath: exePath || config.exePath || undefined,
+          dryRun: false,
+          relaunchClient,
+          timeoutMs: 30_000,
+        })
+        if (cdpRes?.ok) return cdpRes
+      } catch {
+        // 本机未安装豆包桌面版，继续尝试无头浏览器通道
+      }
+
+      // ② 未安装桌面端时尝试无头 Edge/Chrome（SamanthaDoubao UA + 官方 bdms.js 真签名点击）
+      if (config.headlessBrowserCheckin !== false && !process.env.NODE_TEST_CONTEXT) {
+        const headlessRes = await browserCheckinViaHeadless({
+          cookieHeader: resolvedCookie.header,
+          ids,
+          accountKey,
+        }).catch(() => null)
+        if (headlessRes?.ok) return headlessRes
+        if (headlessRes?.state === 'risk_blocked') return headlessRes
+      }
+      return res
+    }
+    try {
+      await findClient(exePath || config.exePath || undefined)
+      return await runCheckin({
+        port,
+        exePath: exePath || config.exePath || undefined,
+        dryRun: false,
+        relaunchClient,
+        timeoutMs: 30_000,
+      })
+    } catch {
+      return {
+        ok: false,
+        state: 'no_cookie',
+        message: '没有豆包登录凭据。请先在设置页「登录」标签扫码（或调用 doubao_login），即可直接在插件内完成签到。',
+      }
+    }
   }
 
   // —— 统一核心引擎 ——
@@ -755,33 +845,91 @@ export async function apply(ctx, rawConfig = {}) {
       }
     },
     async execute(args) {
-      // 拿登录 Cookie（复用项目现有的凭据来源）
-      let cookieHeader = ''
       try {
-        const c = await resolveCookieHeader({ fromClient: async () => '' })
-        cookieHeader = c?.header ?? ''
-      } catch { /* 下面会报 no_cookie */ }
-
-      if (args.dryRun === true) {
-        if (!cookieHeader) return readCheckinStatus() // 兜底走旧的只读路径
-        try {
-          return await querySigninState({ cookieHeader })
-        } catch (error) {
-          return { ok: false, state: 'error', message: `查询签到状态失败: ${error.message}` }
-        }
-      }
-
-      // 真签到：纯 HTTP scene 参数，不需要客户端
-      if (!cookieHeader) {
-        return {
-          ok: false, state: 'client_required',
-          message: '没有豆包登录凭据。先跑一次 doubao_login 扫码登录，再签到。',
-        }
-      }
-      try {
-        return await performCheckin({ cookieHeader })
+        return await executePluginCheckin({
+          dryRun: args.dryRun === true,
+          exePath: args.exePath,
+          relaunchClient: args.relaunchClient ?? config.relaunchClient,
+        })
       } catch (error) {
         return { ok: false, state: 'error', message: `签到失败: ${error.message}` }
+      }
+    },
+  })
+
+  // —— doubao_task：做任务领额度（纯 HTTP + 设备指纹透传）——
+  ctx.tools.register({
+    name: 'doubao_task',
+    description:
+      '查询并完成豆包工作任务领额度（不需要豆包电脑版）。'
+      + 'action=query 查看当前账号全部任务与真实 taskId；'
+      + 'action=list 查看可选 18 项工作领域；'
+      + 'action=submit 提交工作领域（fields 为领域 id 数组）；'
+      + 'action=claim 领取奖励（工作领域传 fields；每日签到传 taskCode="daily_signin"；其它可领任务传 taskId 或 taskCode）。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['list', 'query', 'submit', 'claim'], description: '默认 list；查账号实时任务请用 query。' },
+        taskCode: { type: 'string', description: '任务 code，如 select_work_fields、daily_signin。' },
+        taskId: { type: 'string', description: '领奖所需 task_id（非工作领域任务可选，未传时按 taskCode 自动查找）。' },
+        fields: { type: 'array', items: { type: 'string' }, description: '工作领域 id 数组，如 ["office","finance"]。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: true,
+        properties: { ok: { type: 'boolean' }, message: { type: 'string' } },
+        required: ['ok', 'message'],
+      },
+      render(_args, value) {
+        const lines = [`${value.ok ? '✓' : '✗'} ${value.message}`]
+        if (Array.isArray(value.tasks) && value.tasks.length) {
+          for (const tk of value.tasks) {
+            lines.push(`  - [${tk.code}] ${tk.title} | 状态=${tk.status}${tk.checked ? '(今日已完成)' : ''} | 奖励=${tk.reward || 0}${tk.taskId ? ` | taskId=${tk.taskId}` : ''}`)
+          }
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    timeoutMs: 60_000,
+    isConcurrencySafe: () => false,
+    presentCall(args) {
+      return { card: 'generic', title: '豆包任务操作', kind: 'other', rawInput: args }
+    },
+    async execute(args) {
+      const action = args.action ?? 'list'
+      const { WORK_FIELDS, submitWorkFields, claimTaskReward } = await import('./src/doubao-task-actions.js')
+      if (action === 'list') {
+        return {
+          ok: true,
+          message: '可选工作领域：' + WORK_FIELDS.map(f => `${f.id}(${f.label})`).join('、'),
+          fields: WORK_FIELDS,
+        }
+      }
+      const cookie = await cookieSource().catch(() => ({ header: '' }))
+      if (!cookie.header) return { ok: false, state: 'no_cookie', message: '没有登录凭据，先 doubao_login 扫码。' }
+      const ids = resolveIdentity()
+      try {
+        if (action === 'query') {
+          const { queryTasks } = await import('./src/doubao-tasks.js')
+          return await queryTasks({ cookieHeader: cookie.header, ids })
+        }
+        if (action === 'submit') {
+          return await submitWorkFields({ cookieHeader: cookie.header, fields: args.fields ?? [], ids })
+        }
+        if (action === 'claim') {
+          return await claimTaskReward({
+            cookieHeader: cookie.header,
+            taskId: args.taskId,
+            taskCode: args.taskCode,
+            fields: args.fields,
+            ids,
+          })
+        }
+        return { ok: false, message: `未知 action: ${action}` }
+      } catch (error) {
+        return { ok: false, message: `任务操作失败: ${error.message}` }
       }
     },
   })
@@ -1159,9 +1307,26 @@ export async function apply(ctx, rawConfig = {}) {
       readCheckinStatus,
       readTasks: async () => {
         const cookie = await cookieSource().catch(() => ({ header: '' }))
-        if (!cookie.header) return { ok: false, tasks: [], message: '没有登录凭据，先扫码登录。' }
+        if (!cookie.header) return { ok: false, state: 'no_cookie', tasks: [], message: '没有登录凭据，先扫码登录。' }
         const { queryTasks } = await import('./src/doubao-tasks.js')
-        return queryTasks({ cookieHeader: cookie.header })
+        return queryTasks({ cookieHeader: cookie.header, ids: resolveIdentity() })
+      },
+      claimTask: async (opts) => {
+        const cookie = await cookieSource().catch(() => ({ header: '' }))
+        if (!cookie.header) return { ok: false, state: 'no_cookie', message: '没有登录凭据，先扫码登录。' }
+        const ids = resolveIdentity()
+        if (opts.action === 'checkin' || opts.taskCode === 'daily_signin') {
+          return executePluginCheckin({ cookie, dryRun: false })
+        }
+        const { submitWorkFields, claimTaskReward } = await import('./src/doubao-task-actions.js')
+        if (opts.action === 'submit') return submitWorkFields({ cookieHeader: cookie.header, fields: opts.fields ?? [], ids })
+        return claimTaskReward({
+          cookieHeader: cookie.header,
+          taskId: opts.taskId,
+          taskCode: opts.taskCode,
+          fields: opts.fields,
+          ids,
+        })
       },
       readStatus: async () => ({
         ephemeral: config.ephemeral !== false,
@@ -1433,24 +1598,7 @@ export async function apply(ctx, rawConfig = {}) {
           return { ok: false, summary: `读不了额度：${error.message}` }
         }
       },
-      runCheckin: async () => {
-        try {
-          await findClient(config.exePath || undefined)
-        } catch {
-          return {
-            ok: false,
-            state: 'client_required',
-            message: '签到只能在豆包电脑版客户端点真实按钮。网页代签会返回 710010702 并作废今天的额度（不可补救）。请先安装并登录客户端。',
-          }
-        }
-        return runCheckin({
-          port: config.cdpPort,
-          exePath: config.exePath || undefined,
-          dryRun: false,
-          relaunchClient: config.relaunchClient,
-          timeoutMs: 30_000,
-        })
-      },
+      runCheckin: async () => executePluginCheckin({ dryRun: false }),
       startLogin: async () => {
         if (loginTask) return loginState
         loginState = { phase: 'starting', message: '正在拉起浏览器…' }
@@ -1470,7 +1618,7 @@ export async function apply(ctx, rawConfig = {}) {
               postJson: (p, b) => directPostJson({
                 path: p,
                 body: b,
-                identity: findIdentity()?.identity ?? identityFromFingerprint(),
+                identity: resolveIdentity(),
                 getCookie: async () => (await cookieSource()).header,
               }),
             })
@@ -1508,7 +1656,7 @@ export async function apply(ctx, rawConfig = {}) {
     }
   }
 
-  // —— 每日自动签到（仅在客户端可用时执行） ——
+  // —— 每日自动签到（优先纯 HTTP，缺 Cookie 且有桌面端时自动兜底 CDP）——
   if (config.autoCheckin !== false) {
     const timer = setTimeout(() => {
       runAutoCheckin({
@@ -1516,27 +1664,15 @@ export async function apply(ctx, rawConfig = {}) {
         log: m => log('自动签到: ' + m),
         accounts: () => {
           const list = listEnabledAccounts()
-          if (list.length) return [list[0]]
+          if (list.length) return list
           return loadCredentials() ? [{ id: 'default', label: '默认账号' }] : []
         },
-        runOne: async () => {
-          try {
-            await findClient(config.exePath || undefined)
-            const r = await runCheckin({
-              port: config.cdpPort,
-              exePath: config.exePath || undefined,
-              dryRun: false,
-              relaunchClient: config.relaunchClient,
-              timeoutMs: 25_000,
-            })
-            return { ok: r.ok === true, state: r.state ?? 'unknown', message: r.message }
-          } catch (error) {
-            return {
-              ok: false,
-              state: 'client_required',
-              message: '签到需要豆包电脑版客户端（网页端没有签到入口，且网页代签会作废当天额度）：' + error.message,
-            }
-          }
+        runOne: async account => {
+          const cookie = account?.id && account.id !== 'default'
+            ? { header: accountCookieHeader(account), account }
+            : await cookieSource().catch(() => ({ header: '' }))
+          const r = await executePluginCheckin({ cookie, dryRun: false })
+          return { ok: r.ok === true, state: r.state ?? 'unknown', message: r.message }
         },
       }).catch(error => log('自动签到失败: ' + error.message))
     }, config.autoCheckinDelayMs ?? 30_000)

@@ -100,8 +100,9 @@ export function readCheckin(detail) {
     return { state: 'error', found: true, kinds, message: '签到任务缺少今日签到状态，暂时无法判断资格' }
   }
   const status = readNumber(task.task_status)
+  const rewardMode = readNumber(task.reward_mode) ?? 0
   const claimed = daily.checked_in_today
-  const claimable = !claimed && status === 2
+  const claimable = !claimed && (status === 2 || (status === 1 && rewardMode === 2))
   const points = readNumber(daily.reward?.reward_amount) ?? 0
   const streak = readNumber(daily.continuous_days) ?? 0
 
@@ -112,7 +113,7 @@ export function readCheckin(detail) {
     message = `今天已签到${streak ? `，连续 ${streak} 天` : ''}`
   } else if (claimable) {
     state = 'can_sign'
-    message = `今日可签${points > 0 ? `（+${points} 额度）` : ''}，请到豆包电脑版客户端点签到`
+    message = `今日可签${points > 0 ? `（+${points} 额度）` : ''}，可在插件内或豆包电脑版客户端签到`
   } else if (status === 1) {
     state = 'ineligible'
     message = '今日未签，当前账号暂不可领'

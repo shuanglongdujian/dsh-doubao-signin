@@ -1,11 +1,12 @@
 {
   "name": "dsh-doubao-signin",
-  "version": "1.2.0",
-  "description": "豆包（Doubao）本地 OpenAI/Anthropic/MCP 兼容网关与 DSH 插件：15 模型、Seedream 生图、Seedance 生视频、创作画廊与安全签到（仅限个人学习研究，禁止违法用途，后果自负，部分技术保留）",
+  "version": "1.3.0",
+  "description": "零 API Key 的豆包(Seedream/Seedance) + Muse 免费多模态创作算力中台（Free Media Hub）：内置 ComfyUI 云端节点、OpenAI/Anthropic/MCP 网关、多账号容灾与 DeepSeek Harness 原生插件（仅限个人学习研究，禁止违法用途，后果自负）",
   "type": "module",
   "main": "./index.js",
   "bin": {
-    "doubao-gateway": "./scripts/gateway.mjs"
+    "doubao-gateway": "./scripts/gateway.mjs",
+    "doubao-muse-mcp": "./scripts/mcp-stdio.mjs"
   },
   "exports": {
     ".": "./index.js",
@@ -20,6 +21,10 @@
     "client",
     "locale",
     "scripts/gateway.mjs",
+    "scripts/install-dsh.mjs",
+    "scripts/mcp-stdio.mjs",
+    "integrations/comfyui",
+    "docs/integrations.md",
     "icon.svg",
     "cordis.patch.yml",
     "LICENSE",
@@ -30,14 +35,18 @@
     "dsh",
     "dsh-plugin",
     "doubao",
+    "muse",
+    "seedream",
+    "seedance",
+    "comfyui",
+    "mcp",
+    "free-media-hub",
     "豆包",
-    "checkin",
-    "签到",
     "2api"
   ],
   "author": "shuanglongdujian",
   "engines": {
-    "dsh": ">=0.2.2-rc.0",
+    "dsh": ">=0.1.0-0 <1.0.0",
     "node": ">=22.19.0"
   },
   "dsh": {
@@ -61,9 +70,9 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.1.0",
-    "@deepseek-ai/dsh-tools": "^0.2.2-rc.0",
-    "@deepseek-ai/schemastery": "~3.19.0"
+    "@deepseek-ai/cordis": ">=4.0.0-0 <5.0.0",
+    "@deepseek-ai/dsh-tools": ">=0.1.0-0 <1.0.0",
+    "@deepseek-ai/schemastery": ">=3.18.0-0 <4.0.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {
@@ -86,7 +95,9 @@
     "test": "node --test",
     "mount": "node test/live-mount.mjs",
     "gateway": "node scripts/gateway.mjs",
+    "mcp": "node scripts/mcp-stdio.mjs",
     "index": "node scripts/build-index.mjs",
-    "prepack": "node --test test/manifest.test.js"
+    "check:manifest": "node --test test/manifest.test.js",
+    "install:dsh": "node scripts/install-dsh.mjs"
   }
 }

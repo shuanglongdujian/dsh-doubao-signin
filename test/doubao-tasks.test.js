@@ -41,3 +41,21 @@ test('statusLabel 覆盖所有状态', () => {
   assert.equal(statusLabel(3, false), '已领取')
   assert.equal(statusLabel(1, false), '进行中')
 })
+
+test('queryTasks 识别登录失效与 HTTP 错误，不静默吞成空任务列表', async () => {
+  const r1 = await queryTasks({
+    cookieHeader: 'sessionid=x',
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ code: 710012001, msg: 'expired' }) }),
+  })
+  assert.equal(r1.ok, false)
+  assert.equal(r1.state, 'unlogged')
+  assert.match(r1.message, /过期|失效/)
+
+  const r2 = await queryTasks({
+    cookieHeader: 'sessionid=x',
+    fetchImpl: async () => ({ ok: false, status: 502, text: async () => 'bad gateway' }),
+  })
+  assert.equal(r2.ok, false)
+  assert.equal(r2.state, 'error')
+  assert.match(r2.message, /502/)
+})

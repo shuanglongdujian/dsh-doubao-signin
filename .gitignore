@@ -11,3 +11,5 @@ cookie*.json
 dist/
 coverage/
 *.before-doubao
+__pycache__/
+*.pyc

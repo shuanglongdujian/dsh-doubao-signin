@@ -49,7 +49,7 @@ test('cordis.patch.yml 无 BOM、是合法 YAML 数组', () => {
     `cordis.patch.yml 顶层不是数组: ${JSON.stringify(firstContent)}`)
 })
 
-test('files 白名单里的每一条都真实存在（prepack 关口）', () => {
+test('files 白名单里的每一条都真实存在（打包校验关口）', () => {
   const pkg = JSON.parse(readBytes(PKG_PATH).toString('utf8'))
   for (const entry of pkg.files) {
     const p = path.join(ROOT, entry)
@@ -78,6 +78,12 @@ test('index.js / src/*.js 无 BOM、语法可解析', () => {
     const text = bytes.toString('utf8')
     assert.ok(!text.includes('\r\n'), `${rel} 混入了 CRLF（仓库约定 LF）`)
   }
+})
+
+test('package.json 不含会阻断 Git 依赖安装的 prepare/prepack 钩子', () => {
+  const pkg = JSON.parse(readBytes(PKG_PATH).toString('utf8'))
+  assert.equal(pkg.scripts?.prepack, undefined, '不要配置 scripts.prepack，否则部分包管理器在 Git 安装时会执行测试并失败')
+  assert.equal(pkg.scripts?.prepare, undefined, '不要配置 scripts.prepare，否则 pnpm 10/11 会触发 ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED')
 })
 
 /**

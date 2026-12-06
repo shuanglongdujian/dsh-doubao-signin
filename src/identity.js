@@ -17,9 +17,68 @@
  *
  * @module src/identity.js
  */
-import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs'
-import { join, posix } from 'node:path'
+import { readFileSync, readdirSync, statSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { dirname, join, posix } from 'node:path'
 import { homedir } from 'node:os'
+
+/** 桌面端注册设备身份的本地持久化缓存路径（仅存设备 ID 与版本号，不含敏感凭据）。 */
+export function desktopIdentityCachePath(env = process.env) {
+  return join(env.DSH_HOME ?? join(homedir(), '.dsh'), 'doubao-signin', 'desktop-identity.json')
+}
+
+/**
+ * 将已探测到的豆包桌面端设备身份持久化到本地缓存，供卸载/关闭桌面端后继续复用。
+ * @param {object} identity - `toIdentity` 的产物。
+ * @param {string} [cachePath] - 可选覆盖路径（测试用）。
+ * @returns {string|undefined} 落盘路径。
+ */
+export function saveCachedDesktopIdentity(identity, cachePath) {
+  if (!identity?.deviceId) return undefined
+  if (process.env.NODE_TEST_CONTEXT && !cachePath) return undefined
+  const file = cachePath || desktopIdentityCachePath()
+  const payload = {
+    schema: 'doubao-signin/desktop-identity/v1',
+    savedAt: new Date().toISOString(),
+    deviceId: String(identity.deviceId),
+    webId: String(identity.webId || identity.deviceId),
+    fp: String(identity.fp || `verify_${identity.deviceId}`),
+    chromiumVersion: String(identity.chromiumVersion || '147.0.7727.149'),
+    clientVersion: String(identity.clientVersion || '2.38.16'),
+    desktopRegistered: true,
+  }
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify(payload, null, 2) + '\n', 'utf8')
+    return file
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 读取已缓存的豆包桌面端设备身份。
+ * @param {string} [cachePath] - 可选覆盖路径（测试用）。
+ * @returns {object|undefined} 缓存身份或 undefined。
+ */
+export function loadCachedDesktopIdentity(cachePath) {
+  if (process.env.NODE_TEST_CONTEXT && !cachePath) return undefined
+  const file = cachePath || desktopIdentityCachePath()
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    if (!parsed?.deviceId) return undefined
+    return {
+      deviceId: String(parsed.deviceId),
+      fp: String(parsed.fp || `verify_${parsed.deviceId}`),
+      webId: String(parsed.webId || parsed.deviceId),
+      chromiumVersion: String(parsed.chromiumVersion || '147.0.7727.149'),
+      clientVersion: String(parsed.clientVersion || '2.38.16'),
+      desktopRegistered: parsed.desktopRegistered !== false,
+      cached: true,
+    }
+  } catch {
+    return undefined
+  }
+}
 
 /**
  * 客户端用户数据目录候选（按平台）。
@@ -158,6 +217,7 @@ export function toIdentity(info) {
     webId: info?.webId ?? deviceId,
     chromiumVersion: info?.chromiumVersion ?? '147.0.7727.149',
     clientVersion: info?.clientVersion ?? '2.35.12',
+    ...(info?.desktopRegistered || info?.source ? { desktopRegistered: true } : {}),
   }
 }
 

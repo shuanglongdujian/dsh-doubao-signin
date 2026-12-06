@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "豆包兼容网关与创作研究插件",
-    "description": "接入 DeepSeek Harness 与本机 OpenAI/Anthropic/MCP 兼容网关：支持 15 个模型、Seedream 生图与 Seedance 生视频、创作统计画廊、无痕低留痕对话、多账号池与桌面端安全签到。仅限个人学习与兼容性研究使用，严禁违法违规用途，后果由使用者自负（部分核心技术细节不予公开）。"
+    "title": "豆包 + Muse 免费多模态算力中台（Free Media Hub）",
+    "description": "零 API Key 的豆包(Seedream/Seedance) + Muse 免费多模态算力中台：内置 ComfyUI 零依赖节点、标准 stdio/HTTP MCP（Claude Code / Cursor）、OpenAI/Anthropic 兼容网关、Base64 图生图/图生视频、多账号容灾与 DSH 原生任务/签到插件。仅限个人学习与兼容性研究使用，严禁违法违规用途，后果自负。"
   }
 }

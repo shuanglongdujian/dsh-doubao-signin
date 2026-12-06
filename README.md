@@ -1,6 +1,9 @@
-# dsh-doubao-signin
+# dsh-doubao-signin · 豆包 + Muse 免费多模态算力中台（Free Media Hub）
 
-将豆包（Doubao）多模型推理与 Seedream 生图 / Seedance 生视频能力统一接入 **[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）插件生态** 与 **本机 OpenAI / Anthropic / MCP 兼容网关**，内置「创作」统计画廊、四重消费保护、多账号池容灾及桌面端安全辅助每日签到（无 Playwright 重依赖，日常对话与生图/生视频无需安装豆包桌面客户端）。
+> **零 API Key、零 Playwright 重依赖、免本地显存** —— 将 **豆包（Seedream 生图 / Seedance 生视频 / 15 对话与工作模型）** 与 **Muse（`muse-image` / `muse-video` / `muse-spark`）** 聚合为统一的 **OpenAI / Anthropic / MCP 算力网关**，开箱即插 **ComfyUI（附赠原生自定义节点包）**、**Claude Code / Cursor（stdio & HTTP MCP）**、**Toonflow / ArcReel / Cherry Studio** 以及 **[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）原生插件**。
+
+- 详细外部生态接入配置见 👉 **[docs/integrations.md](docs/integrations.md)**
+- 开箱即用 ComfyUI 云端节点包见 👉 **[integrations/comfyui/ComfyUI-Doubao-Muse-Hub/](integrations/comfyui/ComfyUI-Doubao-Muse-Hub/README.md)**
 
 > **⚠️ 重要声明｜仅限学习研究 · 严禁违法用途 · 后果自负**
 >
@@ -32,8 +35,9 @@
 
 | 入口形态 | 适用对象 | 核心能力 |
 |---|---|---|
-| **DSH 原生插件**<br>模型选择器 + 9 个 Agent 工具 + 设置面板 | DeepSeek Harness 桌面版 / Web / CLI | 安装即在模型选择器接入 **2 个创作直达模型**（`doubao-image` / `doubao-video`）与 **15 个云端/工作模型**；设置页提供额度看板、「创作」统计画廊、扫码登录、手动/自动签到、消费防护与无痕开关 |
-| **本机兼容网关**<br>OpenAI + Anthropic + MCP | Cursor、Cherry Studio、Cline、Roo Code、Claude Code 等第三方软件 | 本机回环地址 `127.0.0.1:8793` 提供 `OpenAI /v1`、`Anthropic /v1/messages`、`/v1/images/generations`、`/v1/videos` 与 `POST /mcp`（支持随 DSH 自启或 `npm run gateway` 独立运行） |
+| **ComfyUI 云端节点包**<br>`integrations/comfyui/ComfyUI-Doubao-Muse-Hub` | 正版 ComfyUI 创作者 | 零额外 pip 依赖、零 API Key，在 ComfyUI 画布中直接调用 **Seedream 生图 / 多参考图改图、Seedance 首帧图生视频、Muse 生图/生视频与免费提示词润色** |
+| **标准 OpenAI / Anthropic / MCP 中台**<br>`http://127.0.0.1:8793` + `scripts/mcp-stdio.mjs` | Claude Code、Cursor、Toonflow、ArcReel、Cherry Studio、Cline | 提供 `/v1/images/generations`（支持 Base64 参考图）、`/v1/videos`（异步不重复扣费）、`/v1/chat/completions`、`/v1/messages`、`/v1/hub/status`、HTTP `/mcp` 与零配置 `stdio` MCP；支持 `--host 0.0.0.0 --key` 供 Docker/局域网访问 |
+| **DSH 原生插件**<br>模型选择器 + 10 个 Agent 工具 + 设置面板 | DeepSeek Harness 桌面版 / Web / CLI | 安装即接入 `doubao-image` / `doubao-video` / `muse-image` / `muse-video` / `muse-spark` 与 15 个豆包对话/工作模型；内置额度看板、创作画廊、多账号池容灾、四重消费保护与防风控签到 |
 
 ### 核心特性
 1. **Seedream 生图 & Seedance 生视频直达**：
@@ -53,58 +57,64 @@
 
 ---
 
-## 三、详细安装指南（三选一）
+## 三、详细安装指南（按网络环境任选其一）
 
 ### 环境准备
-- **Node.js**：`>= 22.19.0`
-- **DeepSeek Harness（DSH）**：`>= 0.2.2-rc.0`（若仅需使用独立网关 `npm run gateway`，可不装 DSH）
+- **DeepSeek Harness（DSH）**：`>= 0.1.0`（完整兼容 `0.2.0` / `0.2.1` / `0.2.2` / `0.2.3-alpha` 等桌面端与 Web 版；若仅使用独立网关，可不装 DSH）
+- **Node.js**：DSH 桌面端已内置 Node 与 pnpm，普通用户**无需单独安装全局 Node.js**（若独立运行网关，需 Node `>= 22.19.0`）
 - **浏览器**：本机已安装 Chrome 或 Edge（用于扫码登录及可选网页中转）
-- **豆包桌面客户端（仅签到需要）**：日常对话、生图、生视频**无需安装桌面版**；仅每日领取签到积分需要在桌面端界面触发
+- **豆包桌面客户端（可选）**：日常对话、生图、生视频及网页签到均**无需安装桌面版**
+
+> **⚠️ 国内网络安装必读**：
+> - DSH 官方插件市场对 GitHub 源强制执行 **5 秒 `git ls-remote` 探活**，且自定义索引地址需直连 `raw.githubusercontent.com`。如果你没有给系统/Git 配置代理，直接从 GitHub 源安装容易超时。
+> - **最稳的装法**：优先用 **方式 1（本地/离线 `.tgz` 一键安装）**；如果作者已发布 npm 包，则在 DSH「设置 → 插件」直接输入包名 `dsh-doubao-signin` 走国内 `npmmirror` 镜像秒装。
 
 ---
 
-### 方式 1：通过 DSH 插件市场直接安装（推荐）
+### 方式 1：一键安装到 DSH 桌面端（最稳，无需全局 Node，自动启用插件）
 
-1. 打开 DeepSeek Harness → 进入 **插件市场 / Plugin Market** → 添加自定义插件市场索引地址：
-   ```text
-   https://raw.githubusercontent.com/shuanglongdujian/dsh-doubao-signin/main/market-index.json
-   ```
-2. 在市场列表中找到 **「豆包兼容网关与创作研究插件 (`dsh-doubao-signin`)」**，点击安装。
-3. 安装完成后，**重启一次 DeepSeek Harness** 即可在左侧设置栏看到 **「豆包」**，模型选择器顶部会出现豆包系列模型。
-
----
-
-### 方式 2：命令行直接安装到 DSH Profile（适合开发者 / 最新版）
+> **注意**：直接对 `~/.dsh/profiles/desktop` 手动执行 `pnpm add` **不会**写入 `dsh.profile.bundles`，重启 DSH 后插件不会生效！请使用仓库自带的 `scripts/install-dsh.mjs`（或下方完整脚本），它会自动调用 DSH 内置运行时并完成注册。
 
 #### Windows（PowerShell）
-```powershell
-# 1. 进入 DSH 的 desktop profile 目录
-cd "$env:USERPROFILE\.dsh\profiles\desktop"
 
-# 2. 从 GitHub 主线直接安装（或换成本地克隆目录路径）
-$pnpm = "$env:USERPROFILE\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\pnpm\bin\pnpm.cjs"
-node $pnpm add "git+https://github.com/shuanglongdujian/dsh-doubao-signin.git#main"
-```
-
-如果你希望修改源码并实时调试，也可以先克隆到本地再以本地路径/软链安装：
-```powershell
-git clone https://github.com/shuanglongdujian/dsh-doubao-signin.git
-cd dsh-doubao-signin
-npm test
-npm run mount   # 校验 9 个工具、12 条 loopback 路由与模型注册
-
-cd "$env:USERPROFILE\.dsh\profiles\desktop"
-$pnpm = "$env:USERPROFILE\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\pnpm\bin\pnpm.cjs"
-node $pnpm add "<你克隆的本地 dsh-doubao-signin 绝对路径>"
-```
+1. 下载本仓库（任选其一）：
+   - 有 Git：`git clone https://github.com/shuanglongdujian/dsh-doubao-signin.git`
+   - 无 Git：在 GitHub 页面点击 **Code → Download ZIP** 解压（或从 Releases 下载 `dsh-doubao-signin.tgz`）
+2. 进入解压后的仓库目录，用 **DSH 自带的 Node** 运行一键安装脚本：
+   ```powershell
+   cd dsh-doubao-signin
+   $dshNode = "$env:USERPROFILE\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe"
+   if (-not (Test-Path $dshNode)) { $dshNode = "node" }
+   & $dshNode scripts/install-dsh.mjs
+   ```
+   *(如果下载的是离线 `.tgz` 文件，也可在任意目录执行 `& $dshNode scripts/install-dsh.mjs --source "C:\path\to\dsh-doubao-signin.tgz"`；需要卸载时加 `--uninstall`。)*
 
 #### macOS / Linux
+
 ```bash
-cd ~/.dsh/profiles/desktop
-pnpm add "git+https://github.com/shuanglongdujian/dsh-doubao-signin.git#main"
+git clone https://github.com/shuanglongdujian/dsh-doubao-signin.git
+cd dsh-doubao-signin
+DSH_NODE="$HOME/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node"
+[ -x "$DSH_NODE" ] || DSH_NODE="node"
+"$DSH_NODE" scripts/install-dsh.mjs
 ```
 
-> 安装后请**完全退出并重启 DeepSeek Harness**，确保宿主重新加载设置卡片与服务端插件。
+> 安装完成后，请**完全退出并重启 DeepSeek Harness**，即可在左侧设置栏看到 **「豆包」**，模型选择器顶部会出现豆包系列模型。
+
+---
+
+### 方式 2：通过 DSH 插件市场安装
+
+- **若已发布到 npm（推荐，国内可走淘宝镜像免代理）**：
+  1. 打开 DeepSeek Harness → **设置 → 插件（Settings → Plugins）**。
+  2. 在手动安装输入框填入 `dsh-doubao-signin` 点击安装，完成后重启 DSH。
+- **使用自定义 GitHub 市场索引（需能稳定访问 GitHub 与 `raw.githubusercontent.com`，且本机已安装 Git）**：
+  1. 打开 DeepSeek Harness → **插件市场 / Plugin Market** → 添加自定义插件市场索引地址：
+     ```text
+     https://raw.githubusercontent.com/shuanglongdujian/dsh-doubao-signin/main/market-index.json
+     ```
+  2. 在市场列表中找到 **「豆包兼容网关与创作研究插件 (`dsh-doubao-signin`)」**，点击安装并重启 DSH。
+  3. 若提示 `connection to github.com timed out`（DSH 默认 5 秒探活超时），请改用上方 **方式 1** 本地安装。
 
 ---
 
@@ -232,10 +242,12 @@ curl -s http://127.0.0.1:8793/mcp \
 ## 九、开发调试、校验与模块概览
 
 ```bash
-npm test                 # 离线单元测试与集成校验（318 项用例）
+npm test                 # 离线单元测试与集成校验
 npm run mount            # Cordis 上下文、工具 Schema、路由与模型挂载实测
-npm run prepack          # 发布前文件白名单、行尾 LF 与无 BOM 检查
-npm run gateway          # 独立启动本机 OpenAI / Anthropic / MCP 兼容网关
+npm run check:manifest   # 发布前文件白名单、行尾 LF 与无 BOM 检查
+npm run install:dsh      # 一键安装并注册到本机 DSH desktop profile
+npm run gateway          # 独立启动豆包 + Muse 免费多模态算力中台（127.0.0.1:8793）
+npm run mcp              # 启动标准 stdio MCP 服务（供 Claude Code / Cursor 零配置接入）
 ```
 
 公开模块概览（底层细节实现已按需收敛）：
