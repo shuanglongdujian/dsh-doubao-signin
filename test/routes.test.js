@@ -435,3 +435,26 @@ test('registerQuotaRoute：/tasks 与 /task/claim 路由转发与方法保护', 
   await claimH(h.makeReq('POST', { host: '127.0.0.1:8793', origin: 'https://evil.com' }), cBadOrigin)
   assert.equal(cBadOrigin.statusCode, 403)
 })
+
+test('registerQuotaRoute：跨站 Sec-Fetch-Site/Referer 严格拒绝 403，且 /checkin/risk/reset 可清理计数', async () => {
+  const h = makeHarness()
+  registerQuotaRoute(h.ctx, {
+    readQuota: async () => ({ ok: true }),
+    resetCheckinRisk: () => ({ ok: true, cleared: 2, message: '已清除 2 次' }),
+  })
+  h.boot()
+  const resetH = h.registered.find(r => r.path.endsWith('/checkin/risk/reset')).handler
+
+  const crossSite = h.makeRes()
+  await resetH(h.makeReq('POST', { host: '127.0.0.1:8793', 'sec-fetch-site': 'cross-site' }), crossSite)
+  assert.equal(crossSite.statusCode, 403)
+
+  const evilRef = h.makeRes()
+  await resetH(h.makeReq('POST', { host: '127.0.0.1:8793', referer: 'https://evil.example/pwn' }), evilRef)
+  assert.equal(evilRef.statusCode, 403)
+
+  const ok = h.makeRes()
+  await resetH(h.makeReq('POST', { host: '127.0.0.1:8793', 'sec-fetch-site': 'same-origin' }), ok)
+  assert.equal(ok.statusCode, 200)
+  assert.equal(ok.body.cleared, 2)
+})

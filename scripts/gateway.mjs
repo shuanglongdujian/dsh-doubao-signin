@@ -21,9 +21,14 @@ import { installSystemCaCertificates } from '../src/direct.js'
 
 installSystemCaCertificates()
 import { findClientIdentity, toIdentity } from '../src/identity.js'
-import { resolveCookieHeader } from '../src/login.js'
+import { resolveCookieHeader, loginWithBrowser } from '../src/login.js'
 import { accountCookieHeader, listEnabledAccounts, pickAccount } from '../src/account-pool.js'
 import { ClientSigner } from '../src/signer.js'
+import { QUOTA_PATH, parseQuotaSummary, renderQuota } from '../src/quota.js'
+import { buildDirectQuery } from '../src/direct.js'
+import { querySigninState, smartPerformCheckin, readCheckinRiskSummary, clearAllCheckinRiskAttempts } from '../src/doubao-checkin.js'
+import { queryTasks } from '../src/doubao-tasks.js'
+import { claimTaskReward } from '../src/doubao-task-actions.js'
 
 const argv = process.argv.slice(2)
 const hasFlag = name => argv.includes(`--${name}`)
@@ -98,6 +103,85 @@ const engine = createDoubaoEngine({
 const museStore = createMuseStore({ persist: true })
 const museEngine = createMuseEngine({ store: museStore })
 
+let loginState = { phase: 'idle', message: '' }
+let loginAbort = null
+
+const hubActions = {
+  readQuota: async signal => {
+    const cookie = await cookieSource().catch(() => ({ header: '', source: 'none' }))
+    if (!cookie.header) return { ok: false, summary: '尚未登录，请点击「扫码登录豆包」' }
+    const probe = getIdentity()
+    const query = probe.found ? buildDirectQuery(probe.identity) : `aid=582478&device_platform=web&_t=${Date.now()}`
+    const r = await fetch(`https://www.doubao.com${QUOTA_PATH}?${query}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/plain, */*',
+        origin: 'https://www.doubao.com',
+        referer: 'https://www.doubao.com/chat/',
+        cookie: cookie.header,
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36',
+      },
+      body: '{}',
+      signal: signal ?? AbortSignal.timeout(20_000),
+    })
+    if (!r.ok) return { ok: false, summary: `额度接口 HTTP ${r.status}` }
+    const parsed = parseQuotaSummary(await r.json().catch(() => null))
+    if (!parsed) return { ok: false, summary: '额度解析失败' }
+    return { ok: true, total: parsed.total, windows: parsed.windows, source: cookie.source, summary: renderQuota(parsed.windows, parsed.total) }
+  },
+  readCheckinStatus: async () => {
+    const cookie = await cookieSource().catch(() => ({ header: '' }))
+    if (!cookie.header) return { ok: false, state: 'unlogged', message: '尚未登录，请先扫码登录。' }
+    const res = await querySigninState({ cookieHeader: cookie.header, ids: getIdentity().identity ?? {} })
+    return { ...res, risk: readCheckinRiskSummary() }
+  },
+  runCheckin: async () => {
+    const cookie = await cookieSource().catch(() => ({ header: '' }))
+    if (!cookie.header) return { ok: false, state: 'no_cookie', message: '尚未登录，请先扫码登录。' }
+    return smartPerformCheckin({ cookieHeader: cookie.header, ids: getIdentity().identity ?? {}, accountKey: cookie.account?.id })
+  },
+  resetCheckinRisk: () => {
+    const res = clearAllCheckinRiskAttempts()
+    return { ...res, message: res.cleared > 0 ? `已清除今日 ${res.cleared} 次风控本地计数。` : '今日无风控计数需要清除。' }
+  },
+  readTasks: async () => {
+    const cookie = await cookieSource().catch(() => ({ header: '' }))
+    if (!cookie.header) return { ok: false, tasks: [], milestones: [], message: '尚未登录，请先扫码登录。' }
+    return queryTasks({ cookieHeader: cookie.header, ids: getIdentity().identity ?? {} })
+  },
+  claimTask: async opts => {
+    const cookie = await cookieSource().catch(() => ({ header: '' }))
+    if (!cookie.header) return { ok: false, message: '尚未登录，请先扫码登录。' }
+    return claimTaskReward({ cookieHeader: cookie.header, taskId: opts?.taskId, taskCode: opts?.taskCode, fields: opts?.fields, ids: getIdentity().identity ?? {} })
+  },
+  startLogin: async () => {
+    if (loginState.phase === 'waiting') return { ok: true, ...loginState }
+    loginAbort?.abort()
+    loginAbort = new AbortController()
+    loginState = { phase: 'waiting', message: '浏览器登录窗口已打开，请用豆包 / 抖音 App 扫码登录…' }
+    void loginWithBrowser({
+      signal: loginAbort.signal,
+      log: msg => console.log(`[login] ${msg}`),
+    }).then(() => {
+      loginState = { phase: 'done', message: '扫码登录成功！Cookie 已保存到本机 ~/.dsh/doubao-signin/。' }
+    }).catch(err => {
+      if (loginAbort?.signal.aborted) {
+        loginState = { phase: 'idle', message: '已取消扫码登录。' }
+      } else {
+        loginState = { phase: 'error', message: `扫码登录失败: ${err?.message || err}` }
+      }
+    })
+    return { ok: true, ...loginState }
+  },
+  pollLogin: () => ({ ...loginState }),
+  cancelLogin: () => {
+    loginAbort?.abort()
+    loginAbort = null
+    loginState = { phase: 'idle', message: '已取消扫码登录。' }
+  },
+}
+
 const server = createOpenAIGateway({
   engine,
   museEngine,
@@ -105,11 +189,13 @@ const server = createOpenAIGateway({
   allowRemote,
   includeWorkModels: true,
   timeoutMs: 180_000,
+  hubActions,
 })
 
 server.listen(port, host, () => {
   const displayHost = host === '0.0.0.0' ? '127.0.0.1' : host
-  console.log(`豆包 + Muse 免费多模态算力中台（Free Media Hub）已启动：http://${displayHost}:${port}`)
+  console.log(`豆包 + Muse 免费多模态算力中台（Free Media Hub v1.4.0）已启动：http://${displayHost}:${port}`)
+  console.log(`  Web 控制台（扫码/签到/试跑）: http://${displayHost}:${port}/ui`)
   console.log(`  OpenAI / Toonflow Base URL : http://${displayHost}:${port}/v1  (doubao-image / doubao-video / muse-image / muse-video / muse-spark)`)
   console.log(`  Anthropic Base URL         : http://${displayHost}:${port}`)
   console.log(`  HTTP MCP Endpoint          : http://${displayHost}:${port}/mcp`)

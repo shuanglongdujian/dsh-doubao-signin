@@ -19,6 +19,7 @@ window.__ModuleLoader__.load({
     const PLUGIN_STATUS_PATH = '/plugins/dsh-doubao-signin/status'
     const CHECKIN_RUN_PATH = '/plugins/dsh-doubao-signin/checkin/run'
     const CHECKIN_STATUS_PATH = '/plugins/dsh-doubao-signin/checkin/status'
+    const CHECKIN_RISK_RESET_PATH = '/plugins/dsh-doubao-signin/checkin/risk/reset'
 const TASKS_PATH = '/plugins/dsh-doubao-signin/tasks'
 const TASK_CLAIM_PATH = '/plugins/dsh-doubao-signin/task/claim'
     const LOGIN_START_PATH = '/plugins/dsh-doubao-signin/login/start'
@@ -351,18 +352,23 @@ const TASK_CLAIM_PATH = '/plugins/dsh-doubao-signin/task/claim'
         'action.cancel': '取消',
         'action.checkinStatus': '查看今日状态',
         'action.checkin': '执行每日签到',
+        'action.resetCheckinRisk': '清除今日风控计数',
         'action.save': '保存设置',
         'action.saved': '已保存',
         'hint.saveUnsaved': '有未保存的更改',
         'hint.credits': '每 30 秒自动刷新；读取失败会明确提示，不会静默显示 0。',
         'hint.login': '扫码后 Cookie 与网页指纹保存在本机 ~/.dsh/doubao-signin/，可脱离豆包桌面客户端直接生图/对话/生视频。',
-        'hint.checkin': '优先使用已保存的豆包登录 Cookie、CSRF 令牌与桌面设备指纹直连签到；遇到 710010702 时自动尝试本机桌面端 CDP 或无头浏览器（SamanthaDoubao UA + 官方 bdms 签名）兜底，并带每日防猛点保护。',
+        'hint.checkin': '优先使用隐身无头浏览器（零 JS 注入 + 对齐 Chromium Client Hints + 官方 bdms.js 真签名）免豆包桌面客户端直接签到；若本机装有桌面端也保留 CDP 兜底，并带每日防猛点保护。',
         'hint.gateway': '支持 Cursor、Cherry Studio、Cline、Roo Code、Claude Code 等外部软件接入（含 /v1/chat/completions、/v1/messages、/v1/images/generations 与 /v1/videos，无需装豆包桌面端）。',
         'gw.openai': 'OpenAI 兼容地址（Base URL）',
         'gw.anthropic': 'Anthropic 兼容地址（ANTHROPIC_BASE_URL）',
-        'gw.mcp': '创作工具 MCP 地址（Claude Code / Cursor / Magpie）',
+        'gw.mcp': 'HTTP MCP 地址（Claude Code / Cursor）',
+        'gw.dashboard': '独立 Web 控制台（免 DSH 扫码/签到/生图）',
+        'gw.stdioMcp': '标准 stdio MCP 启动命令（Claude Code / Cursor）',
+        'gw.comfyui': 'ComfyUI 零依赖节点安装命令',
         'gw.cli': '不依赖 DSH 独立启动命令',
-        'gw.keyTip': 'API Key：默认回环免密（随便填即可）；模型名支持 doubao-image（生图）、doubao-video（生视频）及下方 15 个模型 ID。',
+        'gw.keyTip': 'API Key：默认回环免密（随便填即可）；支持 doubao-image / doubao-video / muse-image / muse-video / muse-spark 及 15 个豆包对话模型。',
+        'tasks.milestones': '累计额度里程碑',
         'studio.empty': '暂无持久化创作记录；在聊天或网关生成图片/视频后会自动落盘并显示在这里。',
         'studio.refresh': '刷新画廊',
         'studio.resume': '续查进度',
@@ -467,18 +473,23 @@ const TASK_CLAIM_PATH = '/plugins/dsh-doubao-signin/task/claim'
         'action.cancel': 'Cancel',
         'action.checkinStatus': 'Check today’s status',
         'action.checkin': 'Run daily check-in',
+        'action.resetCheckinRisk': 'Reset risk counter',
         'action.save': 'Save settings',
         'action.saved': 'Saved',
         'hint.saveUnsaved': 'Unsaved changes',
         'hint.credits': 'Auto-refreshes every 30s. Failed reads show unavailable instead of 0.',
         'hint.login': 'QR credentials & web fingerprint persist in ~/.dsh/doubao-signin/, so chat/gateway/media work even without the desktop app.',
-        'hint.checkin': 'Uses saved Doubao Cookie and device fingerprint directly inside the plugin (checks status before claiming so already-signed accounts are skipped; desktop app optional).',
-        'hint.gateway': 'Connect Cherry Studio, Cursor, Cline, or Claude Code (/v1/chat/completions, /v1/messages, /v1/images/generations, /v1/videos) without the Doubao desktop app.',
+        'hint.checkin': 'Uses stealth headless browser (zero JS hooks + matched Chromium Client Hints + official bdms.js signature) for desktop-free check-in, with desktop CDP fallback and daily anti-spam throttling.',
+        'hint.gateway': 'Connect ComfyUI, Cherry Studio, Cursor, Cline, or Claude Code (/v1/chat/completions, /v1/messages, /v1/images/generations, /v1/videos, /ui) without the Doubao desktop app.',
         'gw.openai': 'OpenAI Base URL',
         'gw.anthropic': 'Anthropic Base URL (ANTHROPIC_BASE_URL)',
-        'gw.mcp': 'Media MCP Endpoint (Claude Code / Cursor / Magpie)',
+        'gw.mcp': 'HTTP MCP Endpoint (Claude Code / Cursor)',
+        'gw.dashboard': 'Standalone Web Dashboard (QR Login / Check-in / Playground)',
+        'gw.stdioMcp': 'Standard stdio MCP Command (Claude Code / Cursor)',
+        'gw.comfyui': 'ComfyUI Zero-Dep Nodes Installer',
         'gw.cli': 'Standalone CLI command',
-        'gw.keyTip': 'API Key: any placeholder on localhost; supports doubao-image, doubao-video, and the 15 model IDs below.',
+        'gw.keyTip': 'API Key: any placeholder on localhost; supports doubao-image, doubao-video, muse-image, muse-video, muse-spark, and 15 Doubao models.',
+        'tasks.milestones': 'Points Milestones',
         'studio.empty': 'No persisted image/video jobs yet. Generated items appear here automatically.',
         'studio.refresh': 'Refresh',
         'studio.resume': 'Check status',
@@ -804,6 +815,27 @@ const TASK_CLAIM_PATH = '/plugins/dsh-doubao-signin/task/claim'
           setCheckinResult({ ok: false, state: 'error', message: String(error?.message ?? error) })
         } finally {
           setCheckingIn(false)
+        }
+      }
+
+      const resetCheckinRiskAction = async () => {
+        setCheckingStatus(true)
+        try {
+          const response = await fetch(CHECKIN_RISK_RESET_PATH, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { accept: 'application/json' },
+          })
+          const data = await response.json().catch(() => null)
+          setCheckinResult({
+            ok: response.ok && data?.ok !== false,
+            state: 'reset',
+            message: data?.message ?? '已清除今日风控本地计数。',
+          })
+        } catch (error) {
+          setCheckinResult({ ok: false, state: 'error', message: String(error?.message ?? error) })
+        } finally {
+          setCheckingStatus(false)
         }
       }
 
@@ -1257,9 +1289,12 @@ const TASK_CLAIM_PATH = '/plugins/dsh-doubao-signin/task/claim'
         [
           h('p', { key: 'gw-hint', className: 'dsm-doubao-signin-hint' }, t('hint.gateway')),
           h('div', { key: 'gw-kv', className: 'dsm-doubao-signin-kvlist' },
+            copyRow('dashboard', t('gw.dashboard'), `http://127.0.0.1:${gwPort}/ui`),
             copyRow('openai', t('gw.openai'), openAiUrl),
             copyRow('anthropic', t('gw.anthropic'), anthropicUrl),
             copyRow('mcp', t('gw.mcp'), mcpUrl),
+            copyRow('stdio-mcp', t('gw.stdioMcp'), 'npm run mcp'),
+            copyRow('comfyui', t('gw.comfyui'), 'npm run install:comfyui'),
             copyRow('cli', t('gw.cli'), 'npm run gateway')),
           h('p', { key: 'gw-key', className: 'dsm-doubao-signin-hint' }, t('gw.keyTip')),
         ],
@@ -1381,7 +1416,8 @@ const TASK_CLAIM_PATH = '/plugins/dsh-doubao-signin/task/claim'
         }
         items.push(h('div', { key: 'checkin-bar', className: 'dsm-doubao-signin-bar' },
           button('checkin-status', checkingStatus ? t('action.checking') : t('action.checkinStatus'), checkTodayStatus, 'outline', checkingIn || checkingStatus),
-          button('checkin-run', checkingIn ? t('action.checking') : t('action.checkin'), runCheckinAction, 'primary', checkingIn || checkingStatus)))
+          button('checkin-run', checkingIn ? t('action.checking') : t('action.checkin'), runCheckinAction, 'primary', checkingIn || checkingStatus),
+          button('checkin-reset-risk', t('action.resetCheckinRisk'), resetCheckinRiskAction, 'outline', checkingIn || checkingStatus)))
         items.push(h('p', { key: 'checkin-note', className: 'dsm-doubao-signin-hint' }, t('hint.checkin')))
         return items
       })())))
@@ -1637,6 +1673,26 @@ const TASK_CLAIM_PATH = '/plugins/dsh-doubao-signin/task/claim'
                     task.reward ? h('span', { key: 'r', className: 'dsm-doubao-signin-table-meta' }, `+${task.reward} ${t('tasks.reward')}`) : null,
                     h('span', { key: 's', className: `dsm-doubao-signin-badge${isDone ? ' dsm-doubao-signin-badge-ok' : (effectiveStatus === 2 ? ' dsm-doubao-signin-badge-warn' : '')}` }, label),
                     canAct ? button('claim-' + task.code, btnLabel, () => runTaskClaim(task), effectiveStatus === 2 ? 'primary' : 'outline', Boolean(taskBusy)) : null))
+              })))
+          }
+          const milestones = Array.isArray(tasks?.milestones) ? tasks.milestones : []
+          const totalPts = Number(tasks?.progress?.total_amount ?? 0)
+          if (milestones.length > 0) {
+            items.push(h('p', { key: 'ms-title', className: 'dsm-doubao-signin-hint', style: { marginTop: '10px', fontWeight: 600 } },
+              `${t('tasks.milestones')}${totalPts > 0 ? `（当前累计 ${fmtNumber(totalPts)} 点）` : ''}`))
+            items.push(h('div', { key: 'ms-table', className: 'dsm-doubao-signin-table' },
+              ...milestones.map(ms => {
+                const isDone = ms.claimed === true || ms.status === 3
+                const canClaim = !isDone && (ms.claimable === true || ms.status === 2)
+                const badgeText = isDone ? t('tasks.status.done') : (canClaim ? t('tasks.status.ready') : `${fmtNumber(totalPts)} / ${fmtNumber(ms.threshold)}`)
+                return h('div', { key: 'ms-' + ms.code, className: 'dsm-doubao-signin-task-row' },
+                  h('span', { key: 'n', className: 'dsm-doubao-signin-table-name', style: { flex: '1 1 200px' }, title: ms.subtitle },
+                    ms.title || ms.code,
+                    ms.subtitle ? h('span', { className: 'dsm-doubao-signin-table-name-id' }, ms.subtitle) : null),
+                  h('div', { key: 'act', className: 'dsm-doubao-signin-task-actions' },
+                    ms.reward ? h('span', { key: 'r', className: 'dsm-doubao-signin-table-meta' }, `+${ms.reward} ${t('tasks.reward')}`) : null,
+                    h('span', { key: 's', className: `dsm-doubao-signin-badge${isDone ? ' dsm-doubao-signin-badge-ok' : (canClaim ? ' dsm-doubao-signin-badge-warn' : '')}` }, badgeText),
+                    canClaim ? button('claim-' + ms.code, taskBusy === ms.code ? t('action.checking') : t('tasks.claim'), () => runTaskClaim({ code: ms.code, taskId: ms.taskId || '' }), 'primary', Boolean(taskBusy)) : null))
               })))
           }
           if (taskAction) {

@@ -1,15 +1,15 @@
 # 生态接入指南：把豆包 + Muse 免费算力中台接入 ComfyUI / Claude Code / Cursor / Toonflow
 
-本网关默认监听 `http://127.0.0.1:8793`（随 DeepSeek Harness 自动启动，或执行 `npm run gateway` 独立运行），将 **豆包（Seedream 生图 / Seedance 生视频 / 15 对话与工作模型）** 与 **Muse（`muse-image` / `muse-video` / `muse-spark`）** 统一封装为标准 **OpenAI API + Anthropic API + HTTP/stdio MCP**。
+本网关默认监听 `http://127.0.0.1:8793`（随 DeepSeek Harness 自动启动，或执行 `npm run gateway` 独立运行），内置独立 Web 控制台 **`http://127.0.0.1:8793/ui`**（免 DSH 直接扫码登录、一键隐身签到、领取里程碑奖励与在线生图/生视频），并将 **豆包（Seedream 生图 / Seedance 生视频 / 15 对话与工作模型）** 与 **Muse（`muse-image` / `muse-video` / `muse-spark`）** 统一封装为标准 **OpenAI API + Anthropic API + HTTP/stdio MCP**。
 
 ---
 
 ## 1. 接入 ComfyUI（推荐：零显存、零 API Key 跑 Seedream & Seedance & Muse）
 
-1. 将仓库中的 `integrations/comfyui/ComfyUI-Doubao-Muse-Hub` 复制到 `ComfyUI/custom_nodes/`。
+1. 一键安装节点与 3 套预设工作流：`npm run install:comfyui -- --comfyui "你的ComfyUI目录"`（或手动复制 `integrations/comfyui/ComfyUI-Doubao-Muse-Hub` 到 `ComfyUI/custom_nodes/`）。
 2. 无需额外安装任何 pip 包（仅依赖 Python 标准库与 ComfyUI 自带的 `torch`/`numpy`/`Pillow`）。
-3. 启动算力中台：`npm run gateway`（或开启 DSH 设置页中的反代网关）。
-4. 重启 ComfyUI，右键画布 → **`Doubao & Muse Hub (Free)`**：
+3. 启动算力中台：`npm run gateway` 并打开 `http://127.0.0.1:8793/ui` 扫码登录（或开启 DSH 设置页中的反代网关）。
+4. 重启 ComfyUI，可直接把 `workflows/` 下 3 个 JSON 拖入画布开跑，或右键画布 → **`Doubao & Muse Hub (Free)`**：
    - `Doubao / Muse Image Gen (Seedream)`：支持接 `LoadImage` 节点的 `IMAGE` 作为参考图（自动 Base64 传输）。
    - `Doubao / Muse Video Gen (Seedance)`：支持接 `IMAGE` 作为首帧图生视频，自动异步轮询并下载 MP4 到 `ComfyUI/output/doubao_muse_hub/`。
    - `Doubao / Muse Prompt Director`：免费大模型自动润色中/英文分镜提示词。

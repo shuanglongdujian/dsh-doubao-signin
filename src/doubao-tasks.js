@@ -37,12 +37,44 @@ export function readTasks(detail) {
 }
 
 /**
+ * 从 detail 响应提取累计额度里程碑奖励（如 500/2000/5000 点额外领奖）。
+ * @param {object} detail - detail JSON。
+ * @returns {Array<object>} 按门槛升序排列的里程碑列表。
+ */
+export function readMilestones(detail) {
+  const data = detail?.data ?? detail
+  const raw = Array.isArray(data?.milestones)
+    ? data.milestones
+    : (Array.isArray(data?.campaign_group?.milestones) ? data.campaign_group.milestones : [])
+  return raw
+    .map(m => {
+      const status = Number(m?.task_status ?? 0)
+      return {
+        code: m?.campaign_code ?? '',
+        campaignGroupCode: m?.campaign_group_code ?? 'pc_incentive_task_mvp_v3',
+        title: m?.title ?? '',
+        subtitle: m?.subtitle ?? '',
+        kind: m?.task_kind ?? 'points_milestone',
+        threshold: Number(m?.milestone_threshold ?? 0),
+        reward: Number(m?.reward_summaries?.[0]?.reward_amount ?? 0),
+        status,
+        reached: status === 2 || status === 3,
+        claimed: status === 3,
+        claimable: status === 2,
+        taskId: m?.task_id ? String(m.task_id) : '',
+      }
+    })
+    .filter(m => m.code && m.threshold > 0)
+    .sort((a, b) => a.threshold - b.threshold)
+}
+
+/**
  * 只读查询任务面板。
  * @param {object} opts - `{ cookieHeader, ids, fetchImpl }`。
- * @returns {Promise<object>} `{ ok, state?, tasks, progress, message }`。
+ * @returns {Promise<object>} `{ ok, state?, tasks, milestones, progress, message }`。
  */
 export async function queryTasks({ cookieHeader, ids = {}, fetchImpl = fetch } = {}) {
-  if (!cookieHeader) return { ok: false, state: 'no_cookie', tasks: [], progress: {}, message: '没有登录凭据，先扫码登录。' }
+  if (!cookieHeader) return { ok: false, state: 'no_cookie', tasks: [], milestones: [], progress: {}, message: '没有登录凭据，先扫码登录。' }
   try {
     const detailRes = await fetchCampaignDetail({ cookieHeader, ids, fetchImpl })
     if (!detailRes.ok) {
@@ -50,20 +82,24 @@ export async function queryTasks({ cookieHeader, ids = {}, fetchImpl = fetch } =
         ok: false,
         state: detailRes.state ?? 'error',
         tasks: [],
+        milestones: [],
         progress: {},
         message: detailRes.message || '查询任务失败',
       }
     }
     const tasks = readTasks(detailRes.json)
+    const milestones = readMilestones(detailRes.json)
     const progress = detailRes.json?.data?.progress ?? {}
+    const claimableMilestones = milestones.filter(m => m.claimable).length
     return {
       ok: true,
       tasks,
+      milestones,
       progress,
-      message: `共 ${tasks.length} 个任务`,
+      message: `共 ${tasks.length} 个任务${milestones.length ? `，${milestones.length} 个里程碑${claimableMilestones ? `（${claimableMilestones} 个可领取）` : ''}` : ''}`,
     }
   } catch (error) {
-    return { ok: false, state: 'error', tasks: [], progress: {}, message: `查询任务失败: ${error.message}` }
+    return { ok: false, state: 'error', tasks: [], milestones: [], progress: {}, message: `查询任务失败: ${error.message}` }
   }
 }
 

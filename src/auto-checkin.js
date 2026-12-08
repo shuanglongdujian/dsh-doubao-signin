@@ -31,6 +31,12 @@ export const AUTO_CHECKIN_SCHEMA = 'doubao-signin/auto-checkin/v1'
 /** 默认延迟：等宿主其它服务先就绪，也等凭据续期跑一轮。 */
 export const DEFAULT_DELAY_MS = 30_000
 
+/** 多账号串行错峰默认间隔（毫秒），避免同秒并发触发 IP 风控。 */
+export const DEFAULT_STAGGER_MS = 18_000
+
+/** 遇到 710010702 临时风控后的同日冷却退避时间（默认 4 小时）。 */
+export const DEFAULT_RISK_RETRY_DELAY_MS = 4 * 3600_000
+
 /**
  * 状态文档路径（独立文件，不与其它文档混写）。
  * @returns {string} 路径。
@@ -41,19 +47,23 @@ export function autoCheckinStatePath() {
 
 /**
  * 读状态文档。
- * @returns {{schema: string, enabled: boolean, lastDate: string|null, lastResults: Array<object>}} 状态。
+ * @returns {{schema: string, enabled: boolean, lastDate: string|null, lastResults: Array<object>, nextRetryAt: number|null, retryCountToday: number}} 状态。
  */
 export function loadAutoCheckinState() {
   try {
     const parsed = JSON.parse(fs.readFileSync(autoCheckinStatePath(), 'utf8'))
+    const today = beijingDayKey()
+    const sameDay = parsed?.lastDate === today
     return {
       schema: AUTO_CHECKIN_SCHEMA,
       enabled: parsed?.enabled !== false,
       lastDate: parsed?.lastDate ?? null,
       lastResults: Array.isArray(parsed?.lastResults) ? parsed.lastResults : [],
+      nextRetryAt: sameDay && Number.isFinite(parsed?.nextRetryAt) ? parsed.nextRetryAt : null,
+      retryCountToday: sameDay && Number.isInteger(parsed?.retryCountToday) ? parsed.retryCountToday : 0,
     }
   } catch {
-    return { schema: AUTO_CHECKIN_SCHEMA, enabled: true, lastDate: null, lastResults: [] }
+    return { schema: AUTO_CHECKIN_SCHEMA, enabled: true, lastDate: null, lastResults: [], nextRetryAt: null, retryCountToday: 0 }
   }
 }
 
@@ -81,44 +91,73 @@ export function beijingDayKey(now = new Date()) {
 }
 
 /**
- * 今天是否已经跑过。
+ * 今天是否已经完成（若今天早前仅因 710010702 冷却退避且已过 `nextRetryAt`，则允许同日静默补签 1 次）。
  * @param {object} [state] - 状态（缺省现读）。
- * @returns {boolean} 已跑过为 true。
+ * @param {number} [nowMs] - 当前时间戳（毫秒，供测试注入）。
+ * @returns {boolean} 已处理完为 true。
  */
-export function alreadyRanToday(state = loadAutoCheckinState()) {
-  return state.lastDate === beijingDayKey()
+export function alreadyRanToday(state = loadAutoCheckinState(), nowMs = Date.now()) {
+  if (state.lastDate !== beijingDayKey(new Date(nowMs))) return false
+  if (Number.isFinite(state.nextRetryAt) && state.nextRetryAt > 0 && nowMs >= state.nextRetryAt) {
+    return false
+  }
+  return true
 }
 
 /**
- * 调度器：启动后延迟一段时间，若今天没跑过就执行。
+ * 调度器：启动后延迟一段时间，若今天没跑过（或风控冷却期已过）就错峰串行执行。
  *
  * @param {object} deps - 依赖。
  * @param {(account: object) => Promise<object>} deps.runOne - 对一个账号跑签到（返回 {ok, state, message}）。
  * @param {() => Array<object>} [deps.accounts] - 账号列表。
- * @param {number} [deps.delayMs] - 延迟毫秒。
+ * @param {number} [deps.delayMs] - 启动延迟毫秒。
+ * @param {number} [deps.staggerMs] - 多账号间隔毫秒（默认 18s，测试可传 0）。
+ * @param {number} [deps.riskRetryDelayMs] - 遇到 710010702 后的冷却退避时长（默认 4 小时）。
+ * @param {number} [deps.maxRetriesPerDay] - 单日因风控触发的自动补签上限（默认 1 次）。
+ * @param {number} [deps.nowMs] - 当前时间（测试可注入）。
  * @param {(msg: string) => void} [deps.log] - 日志。
  * @param {boolean} [deps.enabled] - 开关（缺省读文档）。
- * @returns {{ran: boolean, results?: Array<object>, message?: string}} 结果。
+ * @returns {{ran: boolean, results?: Array<object>, nextRetryAt?: number|null, message?: string}} 结果。
  */
-export async function runAutoCheckin({ runOne, accounts, delayMs = DEFAULT_DELAY_MS, log = () => {}, enabled } = {}) {
+export async function runAutoCheckin({
+  runOne,
+  accounts,
+  delayMs = DEFAULT_DELAY_MS,
+  staggerMs = process.env.NODE_TEST_CONTEXT ? 0 : DEFAULT_STAGGER_MS,
+  riskRetryDelayMs = DEFAULT_RISK_RETRY_DELAY_MS,
+  maxRetriesPerDay = 1,
+  nowMs,
+  log = () => {},
+  enabled,
+} = {}) {
+  const now = () => (typeof nowMs === 'number' ? nowMs : Date.now())
   const state = loadAutoCheckinState()
   const on = enabled === undefined ? state.enabled : enabled !== false
   if (!on) return { ran: false, message: '自动签到开关已关闭' }
-  if (alreadyRanToday(state)) return { ran: false, message: '今天已经签过了' }
+  if (alreadyRanToday(state, now())) return { ran: false, message: '今天已经签过了' }
 
   if (delayMs > 0) {
     log(`自动签到将在 ${Math.round(delayMs / 1000)}s 后开始`)
     await sleep(delayMs)
   }
 
+  const today = beijingDayKey(new Date(now()))
+  const isRetry = state.lastDate === today && Number.isFinite(state.nextRetryAt)
+  const retryCountToday = isRetry ? (Number(state.retryCountToday) || 0) + 1 : 0
+
   const list = accounts?.() ?? []
   if (!list.length) {
-    saveAutoCheckinState({ ...state, lastDate: beijingDayKey(), lastResults: [] })
+    saveAutoCheckinState({ ...state, lastDate: today, lastResults: [], nextRetryAt: null, retryCountToday: 0 })
     return { ran: false, message: '账号池是空的，没有可签到的账号' }
   }
 
   const results = []
-  for (const account of list) {
+  for (let i = 0; i < list.length; i++) {
+    const account = list[i]
+    if (i > 0 && staggerMs > 0) {
+      log(`多账号错峰等待 ${Math.round(staggerMs / 1000)}s 后继续下一账号`)
+      await sleep(staggerMs)
+    }
     try {
       const r = await runOne(account)
       results.push({ account: account.id, ...r })
@@ -129,9 +168,23 @@ export async function runAutoCheckin({ runOne, accounts, delayMs = DEFAULT_DELAY
     }
   }
 
-  // 记今天已处理：只要跑完就记（即便全失败，也避免每次启动都刷一遍）
-  saveAutoCheckinState({ ...state, lastDate: beijingDayKey(), lastResults: results })
-  return { ran: true, results }
+  // 若存在 710010702 临时风控拦截且尚未超过今日自动补签上限，安排 4 小时后静默补签 1 次
+  const hasRiskBlocked = results.some(r => r.state === 'risk_blocked' && !r.ok)
+  const nextRetryAt = hasRiskBlocked && retryCountToday < maxRetriesPerDay && riskRetryDelayMs > 0
+    ? now() + riskRetryDelayMs
+    : null
+  if (nextRetryAt) {
+    log(`检测到 710010702 临时风控，已安排 ${Math.round(riskRetryDelayMs / 3600_000)} 小时后自动静默补签 1 次`)
+  }
+
+  saveAutoCheckinState({
+    ...state,
+    lastDate: today,
+    lastResults: results,
+    nextRetryAt,
+    retryCountToday,
+  })
+  return { ran: true, results, nextRetryAt }
 }
 
 /**

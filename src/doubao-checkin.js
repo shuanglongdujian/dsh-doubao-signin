@@ -29,7 +29,8 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { DETAIL_PATH, CAMPAIGN_SCENE, SIGNIN_TASK, LOGIN_INVALID, COMMON_PARAMS } from './signin-status.js'
 import { CdpClient, listTargets } from './checkin.js'
-import { findBrowser } from './login.js'
+import { installSystemCaCertificates } from './direct.js'
+import { browserProfileDir, findBrowser } from './login.js'
 
 /** 签到接口。 */
 export const CHECKIN_PATH = '/alice/ug/campaign/landing/checkin'
@@ -131,6 +132,49 @@ export function recordCheckinRiskAttempt(accountKey = 'default', opts = {}) {
     fs.writeFileSync(file, JSON.stringify({ day: today, accounts, updatedAt: new Date().toISOString() }, null, 2) + '\n', 'utf8')
   } catch { /* 写入失败不影响主流程 */ }
   return count
+}
+
+/** 读今日所有账号的风控拦截摘要（供设置面板与独立看板展示）。 */
+export function readCheckinRiskSummary(opts = {}) {
+  const file = opts.statePath || checkinRiskStatePath()
+  const today = beijingDateKey(opts.now)
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
+    if (parsed?.day !== today || !parsed?.accounts || typeof parsed.accounts !== 'object') {
+      return { day: today, totalHits: 0, accounts: {}, updatedAt: null }
+    }
+    const totalHits = Object.values(parsed.accounts).reduce((s, v) => s + (Number(v) || 0), 0)
+    return {
+      day: today,
+      totalHits,
+      accounts: { ...parsed.accounts },
+      updatedAt: parsed.updatedAt ?? null,
+    }
+  } catch {
+    return { day: today, totalHits: 0, accounts: {}, updatedAt: null }
+  }
+}
+
+/** 清空今日全部账号的 710010702 风控本地计数（冷却后手动重试前调用）。 */
+export function clearAllCheckinRiskAttempts(opts = {}) {
+  if (process.env.NODE_TEST_CONTEXT && !opts.statePath) return { ok: true, cleared: 0 }
+  const file = opts.statePath || checkinRiskStatePath()
+  const today = beijingDateKey(opts.now)
+  const prev = readCheckinRiskSummary(opts)
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, JSON.stringify({ day: today, accounts: {}, updatedAt: new Date().toISOString() }, null, 2) + '\n', 'utf8')
+    return { ok: true, cleared: prev.totalHits }
+  } catch (err) {
+    return { ok: false, cleared: 0, message: err?.message || '清理失败' }
+  }
+}
+
+/** 规范化风控账号键（单账号默认模式统一归到 'default'，避免 uid_tt 与 'default' 拆成两份计数）。 */
+export function normalizeRiskAccountKey(accountKey, uid = '') {
+  const raw = String(accountKey || '').trim()
+  if (raw) return raw
+  return uid ? 'default' : 'default'
 }
 
 /** 清除今日某账号的风控计数（签到成功或已签时调用）。 */
@@ -323,6 +367,7 @@ export async function readJsonPayload(res) {
  * @returns {Promise<{ok: boolean, state?: string, json?: object, signin?: object, message?: string}>} detail 结果。
  */
 export async function fetchCampaignDetail({ cookieHeader, ids = {}, fetchImpl = fetch } = {}) {
+  if (fetchImpl === fetch) installSystemCaCertificates()
   const uid = extractCookieValue(cookieHeader, 'uid_tt') || extractCookieValue(cookieHeader, 'uid_tt_ss')
   const res = await fetchImpl(detailCampaignUrl(ids, { uid }), {
     method: 'POST',
@@ -421,7 +466,7 @@ export async function performCheckin({
   if (!cookieHeader) return { ok: false, state: 'no_cookie', message: '没有豆包登录凭据，先扫码登录。' }
 
   const uid = extractCookieValue(cookieHeader, 'uid_tt') || extractCookieValue(cookieHeader, 'uid_tt_ss')
-  const acctKey = accountKey || uid || 'default'
+  const acctKey = normalizeRiskAccountKey(accountKey, uid)
 
   // 1. 先查状态并严格判错：失效、无活动或未开放时不碰 checkin
   let detailRes
@@ -469,6 +514,7 @@ export async function performCheckin({
   }
 
   // 3. 签到：只传 scene，携带设备参数、SamanthaDoubao UA 与 CSRF 头
+  if (fetchImpl === fetch) installSystemCaCertificates()
   let claim
   try {
     const r = await fetchImpl(checkinUrl(ids, { uid, useDesktopParams: Boolean(ids?.desktopRegistered && ids?.deviceId) }), {
@@ -561,17 +607,219 @@ function sleep(ms) {
 }
 
 /**
- * 无头 Edge/Chrome 浏览器通道签到（对齐 tututashu/doubao-auto-checkin）。
+ * 构造无头隐身浏览器启动参数（消除 bdms.js `webdriver` 标记，不写死失配 UA）。
+ * @param {object} opts - `{ port, profileDir, headless }`。
+ * @returns {string[]} Chromium 启动参数数组。
+ */
+export function buildStealthBrowserArgs({ port = 9348, profileDir, headless = true } = {}) {
+  return [
+    ...(headless ? ['--headless=new'] : ['--window-position=-2400,-2400']),
+    '--disable-blink-features=AutomationControlled',
+    '--no-proxy-server',
+    `--remote-debugging-port=${port}`,
+    ...(profileDir ? [`--user-data-dir=${profileDir}`] : []),
+    '--window-size=1280,900',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-features=Translate',
+    'about:blank',
+  ]
+}
+
+/**
+ * 按当前浏览器真实 Chromium 版本构造与 Client Hints 100% 对齐的 SamanthaDoubao UA 覆盖参数，
+ * 避免 bdms.js `t.consistent`（bit 10）因 UA 与 userAgentData 版本不一致而标红。
+ * @param {string} rawBrowserUa - `Browser.getVersion().userAgent`。
+ * @param {string} [clientVersion] - SamanthaDoubao 客户端版本号。
+ * @returns {object} `Emulation.setUserAgentOverride` 参数对象。
+ */
+export function buildMatchedSamanthaOverride(rawBrowserUa = '', clientVersion = DEFAULT_SAMANTHA_VERSION) {
+  const m = String(rawBrowserUa || '').match(/(?:Headless)?Chrome\/([\d.]+)/)
+  const fullChromeVer = m ? m[1] : '131.0.0.0'
+  const majorVer = fullChromeVer.split('.')[0] || '131'
+  const ver = String(clientVersion || DEFAULT_SAMANTHA_VERSION).trim() || DEFAULT_SAMANTHA_VERSION
+  return {
+    userAgent: `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${fullChromeVer} Safari/537.36 SamanthaDoubao/${ver}`,
+    acceptLanguage: 'zh-CN,zh;q=0.9',
+    platform: 'Win32',
+    userAgentMetadata: {
+      brands: [
+        { brand: 'Not(A:Brand', version: '99' },
+        { brand: 'Chromium', version: majorVer },
+        { brand: 'Google Chrome', version: majorVer },
+      ],
+      fullVersionList: [
+        { brand: 'Not(A:Brand', version: '99.0.0.0' },
+        { brand: 'Chromium', version: fullChromeVer },
+        { brand: 'Google Chrome', version: fullChromeVer },
+      ],
+      fullVersion: fullChromeVer,
+      platform: 'Windows',
+      platformVersion: '15.0.0',
+      architecture: 'x86',
+      model: '',
+      mobile: false,
+      bitness: '64',
+      wow64: false,
+    },
+  }
+}
+
+/**
+ * 返回签到专用的持久化浏览器 profile 路径（替代每次新建临时空目录，避免 bdms `incognito` 标红）。
+ * @param {string} [accountKey] - 账号标识。
+ * @param {object} [opts] - `{ env, preferSharedDefault }`。
+ * @returns {string} 持久化目录路径。
+ */
+export function resolveCheckinProfileDir(accountKey = 'default', opts = {}) {
+  const env = opts.env ?? process.env
+  const root = path.join(env.DSH_HOME ?? path.join(os.homedir(), '.dsh'), 'doubao-signin')
+  const key = String(accountKey || 'default').trim() || 'default'
+  if (opts.preferSharedDefault !== false) {
+    // 1. 多账号池：优先复用该账号独立的扫码登录 profile
+    if (key !== 'default') {
+      const safeAcct = key.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64)
+      const acctProfile = path.join(root, 'accounts', safeAcct, 'browser-profile')
+      if (fs.existsSync(acctProfile)) return acctProfile
+    }
+    // 2. 单账号/默认扫码登录（即使 acctKey 传入 uid_tt 哈希）：务必优先复用已预热的 browser-profile
+    const shared = path.join(root, 'browser-profile')
+    if (fs.existsSync(shared)) return shared
+  }
+  const safe = key.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 48) || 'default'
+  const dir = path.join(root, 'checkin-profiles', safe)
+  fs.mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+/**
+ * 生成平滑人类鼠标移动轨迹（供 bdms.js `moveList` / `ubcode` 采集真实交互信号）。
+ * @param {number} fromX - 起点 X。
+ * @param {number} fromY - 起点 Y。
+ * @param {number} toX - 目标 X。
+ * @param {number} toY - 目标 Y。
+ * @param {number} [steps] - 步数。
+ * @returns {Array<{x: number, y: number}>} 路径点数组。
+ */
+export function buildHumanMouseTrail(fromX, fromY, toX, toY, steps = 8) {
+  const count = Math.max(2, Math.min(20, Number(steps) || 8))
+  const points = []
+  for (let i = 1; i <= count; i++) {
+    const t = i / count
+    const ease = 1 - Math.pow(1 - t, 2)
+    const wave = i === count ? 0 : Math.sin(t * Math.PI) * 6
+    points.push({
+      x: Math.round((fromX + (toX - fromX) * ease + wave) * 10) / 10,
+      y: Math.round((fromY + (toY - fromY) * ease - wave * 0.5) * 10) / 10,
+    })
+  }
+  return points
+}
+
+async function tryAttachRunningRelayTab(relayPort = 9334) {
+  try {
+    const targets = await listTargets(relayPort)
+    const anyPage = targets.find(t => t.type === 'page' && t.webSocketDebuggerUrl)
+    if (!anyPage) return null
+    const created = await fetch(`http://127.0.0.1:${relayPort}/json/new?about:blank`, {
+      method: 'PUT',
+      signal: AbortSignal.timeout(4_000),
+    }).then(r => (r.ok ? r.json() : null)).catch(() => null)
+    const tab = created?.webSocketDebuggerUrl
+      ? created
+      : await fetch(`http://127.0.0.1:${relayPort}/json/new?about:blank`, {
+        signal: AbortSignal.timeout(4_000),
+      }).then(r => (r.ok ? r.json() : null)).catch(() => null)
+    if (!tab?.webSocketDebuggerUrl) return null
+    return {
+      child: null,
+      target: tab,
+      reusedRelayPort: relayPort,
+      closeTab: async () => {
+        if (tab.id) {
+          await fetch(`http://127.0.0.1:${relayPort}/json/close/${encodeURIComponent(tab.id)}`, {
+            signal: AbortSignal.timeout(3_000),
+          }).catch(() => {})
+        }
+      },
+    }
+  } catch {
+    return null
+  }
+}
+
+async function launchStealthCdp(exe, port, profileDir, timeoutMs) {
+  const child = spawn(exe, buildStealthBrowserArgs({ port, profileDir, headless: true }), { stdio: 'ignore' })
+  const deadline = Date.now() + timeoutMs
+  let target = null
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) break
+    try {
+      const targets = await listTargets(port)
+      target = targets.find(t => t.type === 'page')
+      if (target?.webSocketDebuggerUrl) break
+    } catch { /* 启动中 */ }
+    await sleep(250)
+  }
+  if (!target?.webSocketDebuggerUrl) {
+    try { child.kill() } catch {}
+    return null
+  }
+  return { child, target }
+}
+
+/**
+ * 无头 Edge/Chrome 隐身浏览器通道签到（零豆包客户端实证打穿方案）。
  *
- * 特点：
- * - 不需要启动豆包桌面软件；
- * - 使用 `--headless=new` + `SamanthaDoubao` UA + 注入会话 Cookie 打开活动页；
- * - 由官方页面自带的 `bdms.js` 生成真实 `a_bogus` 并用 CDP 真实鼠标点击「立即签到」；
- * - 自动截获 `/alice/ug/campaign/landing/checkin` 响应码，识别 `710010702` 与成功态。
+ * 关键反风控对齐（基于豆包 `bdms.js` + `agent-explore` 生产包逆向实证）：
+ * 1. 先只读查 `campaign/v3/detail`，已签/失效/无任务时不启动浏览器；
+ * 2. 复用持久化浏览器 profile（若默认目录被占用则自动切账号独立持久目录），避免 `t.incognito`；
+ * 3. `--disable-blink-features=AutomationControlled` 消除 `t.webdriver`；
+ * 4. 禁止调用 `Runtime.enable` 避免 CDP 控制台序列化探针触发 `t.debugger`；
+ * 5. 零页面 JS 注入、零 XHR Monkey-Patch（避免 `t.hook`），改用纯 CDP `Network.getResponseBody` 抓响应；
+ * 6. 读取真实 Chromium 版本并用 `Emulation.setUserAgentOverride` 对齐 UA 与 `userAgentMetadata`（消除 `t.consistent`）；
+ * 7. 使用平滑人类鼠标轨迹移动后再点击，填满 `bdms` `moveList`/`ubcode` 行为特征。
  *
- * @param {object} opts - `{ cookieHeader, ids, browserPath, port, timeoutMs, accountKey, riskStatePath }`。
+ * @param {object} opts - `{ cookieHeader, ids, browserPath, port, timeoutMs, accountKey, riskStatePath, maxRiskAttempts, force, fetchImpl, profileDir, skipPrecheck }`。
  * @returns {Promise<object>} 签到结果。
  */
+/** 仅同步登录鉴权类 Cookie，避免拿旧快照覆盖 browser-profile 里活体的 msToken / ttwid / s_v_web_id。 */
+const AUTH_SYNC_COOKIE_ALLOW = new Set([
+  'sessionid',
+  'sessionid_ss',
+  'sid_tt',
+  'sid_guard',
+  'uid_tt',
+  'uid_tt_ss',
+  'odin_tt',
+  'passport_csrf_token',
+  'passport_csrf_token_default',
+  'passport_auth_status',
+  'passport_auth_status_ss',
+  'store-region',
+  'store-region-src',
+  'sid_ucp_v1',
+  'ssid_ucp_v1',
+])
+
+/**
+ * 筛选需要同步到持久化浏览器 profile 的鉴权 Cookie（跳过易失反爬 Cookie）。
+ * @param {string} cookieHeader - 完整 Cookie 头。
+ * @returns {Array<{name: string, value: string}>} 需同步的键值对。
+ */
+export function filterAuthCookiesForProfile(cookieHeader = '') {
+  const out = []
+  for (const pair of String(cookieHeader || '').split(';').map(s => s.trim()).filter(Boolean)) {
+    const eq = pair.indexOf('=')
+    if (eq <= 0) continue
+    const name = pair.slice(0, eq).trim()
+    const value = pair.slice(eq + 1).trim()
+    if (!name || !value) continue
+    if (AUTH_SYNC_COOKIE_ALLOW.has(name)) out.push({ name, value })
+  }
+  return out
+}
+
 export async function browserCheckinViaHeadless({
   cookieHeader,
   ids = {},
@@ -580,77 +828,125 @@ export async function browserCheckinViaHeadless({
   timeoutMs = 35_000,
   accountKey,
   riskStatePath,
+  maxRiskAttempts = MAX_RISK_ATTEMPTS_PER_DAY,
+  force = false,
+  fetchImpl = fetch,
+  profileDir,
+  // 默认不在浏览器启动前发无签名 Node fetch 预检，避免 Node TLS 指纹在点击前 1 秒提前暴露自动化特征；
+  // 浏览器页面自身已通过官方 bdms.js 签名加载 detail 并判断「已签到/可签到」。
+  skipPrecheck = true,
 } = {}) {
   if (!cookieHeader) return { ok: false, state: 'no_cookie', message: '没有豆包登录凭据，先扫码登录。' }
   const exe = browserPath || findBrowser()
   if (!exe) return { ok: false, state: 'no_browser', message: '本机未找到 Chrome 或 Edge，无法启动无头浏览器签到。' }
 
   const uid = extractCookieValue(cookieHeader, 'uid_tt') || extractCookieValue(cookieHeader, 'uid_tt_ss')
-  const acctKey = accountKey || uid || 'default'
-  const ua = ids?.userAgent || samanthaUserAgent(ids?.clientVersion)
-  const tmpProfile = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-doubao-headless-ck-'))
-  const child = spawn(exe, [
-    '--headless=new',
-    '--no-proxy-server',
-    `--remote-debugging-port=${port}`,
-    `--user-data-dir=${tmpProfile}`,
-    `--user-agent=${ua}`,
-    '--window-size=1280,900',
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--disable-features=Translate',
-    'about:blank',
-  ], { stdio: 'ignore' })
+  const acctKey = normalizeRiskAccountKey(accountKey, uid)
 
+  // 1. 先只读查一次状态，已签/未登录/无任务时不浪费启动浏览器
+  let before
+  if (!skipPrecheck) {
+    try {
+      const detailRes = await fetchCampaignDetail({ cookieHeader, ids, fetchImpl })
+      if (!detailRes.ok) return detailRes
+      before = detailRes.signin
+      if (before.checked || before.status === 3) {
+        clearCheckinRiskAttempt(acctKey, { statePath: riskStatePath })
+        return { ok: true, state: 'already', before, via: 'headless_browser', message: `今天已签到（连续 ${before.days} 天，+${before.reward} 额度），跳过。` }
+      }
+      if (!before.found) {
+        return { ok: false, state: 'no_task', before, via: 'headless_browser', message: '当前账号没有每日签到任务（可能是工作版/企业账号），已跳过。' }
+      }
+      if (!isSigninClaimable(before)) {
+        return { ok: false, state: 'not_ready', before, via: 'headless_browser', message: `今日暂不可签到（状态=${before.status}），已跳过以免误触限流。` }
+      }
+    } catch {
+      // 只读探针网络抖动时仍可继续让浏览器通道实测
+    }
+  }
+
+  // 2. 710010702 每日防猛点节流
+  const priorHits = readCheckinRiskAttempts(acctKey, { statePath: riskStatePath })
+  if (!force && maxRiskAttempts > 0 && priorHits >= maxRiskAttempts) {
+    return {
+      ok: false,
+      state: 'risk_blocked',
+      riskBlocked: true,
+      riskThrottled: true,
+      riskAttemptsToday: priorHits,
+      code: RISK_BLOCKED_CODE,
+      before,
+      via: 'headless_browser',
+      message: buildRiskBlockedMessage(
+        priorHits,
+        Boolean(ids?.desktopRegistered && ids?.deviceId),
+        '已触发今日保护上限并自动跳过，避免反复重试加重风控',
+      ),
+    }
+  }
+
+  // 3. 启动隐身无头浏览器（优先复用已预热的 browser-profile；若被独立中转浏览器占锁，优先复用中转进程开临时标签页，最后才退到专属持久化目录）
+  const primaryProfile = profileDir || resolveCheckinProfileDir(acctKey, { preferSharedDefault: true })
+  let launched = await launchStealthCdp(exe, port, primaryProfile, Math.min(timeoutMs, 10_000))
+  if (!launched && !profileDir) {
+    launched = await tryAttachRunningRelayTab(9334)
+  }
+  if (!launched && !profileDir) {
+    const dedicated = resolveCheckinProfileDir(acctKey, { preferSharedDefault: false })
+    if (dedicated !== primaryProfile) {
+      launched = await launchStealthCdp(exe, port + 1, dedicated, Math.min(timeoutMs, 12_000))
+    }
+  }
+  if (!launched) {
+    return { ok: false, state: 'error', via: 'headless_browser', message: '无头浏览器启动超时，未能建立调试连接。' }
+  }
+
+  const { child, target, closeTab } = launched
   let cdp = null
   try {
-    const deadline = Date.now() + Math.min(timeoutMs, 20_000)
-    let target = null
-    while (Date.now() < deadline) {
-      try {
-        const targets = await listTargets(port)
-        target = targets.find(t => t.type === 'page')
-        if (target?.webSocketDebuggerUrl) break
-      } catch { /* 启动中 */ }
-      await sleep(300)
-    }
-    if (!target?.webSocketDebuggerUrl) {
-      return { ok: false, state: 'error', via: 'headless_browser', message: '无头浏览器启动超时，未能建立调试连接。' }
-    }
-
     cdp = new CdpClient(target.webSocketDebuggerUrl)
     await cdp.connect()
+
+    // 读取真实浏览器版本并对齐 UA + Client Hints（消除 bdms t.consistent）
+    const ver = await cdp.call('Browser.getVersion').catch(() => ({}))
+    const uaOverride = buildMatchedSamanthaOverride(ver?.userAgent, ids?.clientVersion)
+
     await cdp.call('Network.enable')
     await cdp.call('Page.enable')
-    await cdp.call('Runtime.enable')
+    // 严禁调用 Runtime.enable（防 bdms t.debugger 控制台序列化检测）；Runtime.evaluate 无需它即可工作
+    await cdp.call('Emulation.setUserAgentOverride', uaOverride)
 
-    // 注入 XHR 监听，精确捕获 official DailyCheckIn 返回码
-    await cdp.call('Page.addScriptToEvaluateOnNewDocument', {
-      source: `(() => {
-        window.__DSH_CK_RESP__ = null;
-        const origOpen = XMLHttpRequest.prototype.open;
-        const origSend = XMLHttpRequest.prototype.send;
-        XMLHttpRequest.prototype.open = function(m, u) {
-          this.__dshUrl = String(u || '');
-          return origOpen.apply(this, arguments);
-        };
-        XMLHttpRequest.prototype.send = function() {
-          if (this.__dshUrl && this.__dshUrl.includes('/alice/ug/campaign/landing/checkin')) {
-            this.addEventListener('loadend', () => {
-              window.__DSH_CK_RESP__ = { status: this.status, text: String(this.responseText || '').slice(0, 1000) };
-            });
-          }
-          return origSend.apply(this, arguments);
-        };
-      })();`,
+    // 纯 CDP 协议层捕获 /alice/ug/campaign/landing/checkin 响应（零页面 JS 注入，避免 bdms t.hook）
+    const pendingCheckinReqs = new Map()
+    let checkinResp = null
+    cdp.onEvent('Network.requestWillBeSent', params => {
+      const url = String(params?.request?.url || '')
+      if (url.includes(CHECKIN_PATH)) {
+        pendingCheckinReqs.set(params.requestId, { url, status: 0 })
+      }
+    })
+    cdp.onEvent('Network.responseReceived', params => {
+      const rec = pendingCheckinReqs.get(params.requestId)
+      if (rec) rec.status = Number(params?.response?.status || 0)
+    })
+    cdp.onEvent('Network.loadingFinished', async params => {
+      const rec = pendingCheckinReqs.get(params.requestId)
+      if (!rec) return
+      try {
+        const body = await cdp.call('Network.getResponseBody', { requestId: params.requestId }, 5_000)
+        const text = body?.base64Encoded
+          ? Buffer.from(body.body, 'base64').toString('utf8')
+          : String(body?.body || '')
+        checkinResp = { status: rec.status, text: text.slice(0, 2000) }
+      } catch { /* 读取响应体失败时走后续 detail 复核 */ }
     })
 
-    for (const pair of String(cookieHeader).split(';').map(s => s.trim()).filter(Boolean)) {
-      const eq = pair.indexOf('=')
-      if (eq <= 0) continue
+    // 仅同步登录态 Cookie，保留 browser-profile 里由官方 SDK 维护的活体 msToken / ttwid / s_v_web_id
+    const cookiesToSync = filterAuthCookiesForProfile(cookieHeader)
+    for (const { name, value } of cookiesToSync) {
       await cdp.call('Network.setCookie', {
-        name: pair.slice(0, eq).trim(),
-        value: pair.slice(eq + 1).trim(),
+        name,
+        value,
         domain: '.doubao.com',
         path: '/',
         secure: true,
@@ -660,8 +956,17 @@ export async function browserCheckinViaHeadless({
     await cdp.call('Page.navigate', { url: CAMPAIGN_REFERER })
     const readyDeadline = Date.now() + Math.max(12_000, timeoutMs - 8_000)
     let cardState = null
+    let moveStep = 0
     while (Date.now() < readyDeadline) {
-      await sleep(800)
+      await sleep(700)
+      moveStep++
+      // 页面加载期间产生自然指针轨迹，预热 bdms moveList / ubcode
+      await cdp.call('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: 220 + (moveStep * 47) % 480,
+        y: 170 + (moveStep * 31) % 300,
+      }).catch(() => {})
+
       const evalRes = await cdp.call('Runtime.evaluate', {
         returnByValue: true,
         expression: `(() => {
@@ -672,7 +977,7 @@ export async function browserCheckinViaHeadless({
               ready: false,
               clientOnly: text.includes('仅支持在豆包电脑版参与'),
               regionBan: location.pathname.includes('region-ban'),
-              loginWall: Boolean(document.querySelector('[class*="login"], [class*="qrcode"]')) && text.length > 0,
+              loginWall: location.search.includes('loginSuccessBackUrl') || (Boolean(document.querySelector('[class*="login"], [class*="qrcode"]')) && text.length > 0),
             });
           }
           const btns = [...card.querySelectorAll('button, [role="button"]')];
@@ -707,26 +1012,29 @@ export async function browserCheckinViaHeadless({
       return { ok: false, state: 'not_ready', via: 'headless_browser', message: '无头浏览器页面未出现可点击的签到按钮。' }
     }
 
-    // 真实 CDP 鼠标点击触发 bdms.js 签名请求
-    await sleep(250)
+    // 等待 bdms / webmssdk / UserLaunchCore 完全稳态后再平滑移动鼠标点击
+    await sleep(600)
+    await cdp.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 260, y: 195 }).catch(() => {})
+    await sleep(300)
+    const trail = buildHumanMouseTrail(260, 195, cardState.x, cardState.y, 8)
+    for (const pt of trail) {
+      await cdp.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y })
+      await sleep(50)
+    }
+    await sleep(120)
     await cdp.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: cardState.x, y: cardState.y, button: 'left', clickCount: 1 })
+    await sleep(75)
     await cdp.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cardState.x, y: cardState.y, button: 'left', clickCount: 1 })
 
-    const settleDeadline = Date.now() + 8_000
-    let xhrResp = null
+    const settleDeadline = Date.now() + 9_000
     while (Date.now() < settleDeadline) {
-      await sleep(500)
-      const r = await cdp.call('Runtime.evaluate', {
-        returnByValue: true,
-        expression: 'JSON.stringify(window.__DSH_CK_RESP__)',
-      }).catch(() => null)
-      const val = r?.result?.value ? JSON.parse(r.result.value) : null
-      if (val) { xhrResp = val; break }
+      if (checkinResp) break
+      await sleep(350)
     }
 
-    if (xhrResp?.text) {
+    if (checkinResp?.text) {
       let json = null
-      try { json = JSON.parse(xhrResp.text) } catch {}
+      try { json = JSON.parse(checkinResp.text) } catch {}
       const code = Number(json?.code)
       if (code === RISK_BLOCKED_CODE) {
         const attempts = recordCheckinRiskAttempt(acctKey, { statePath: riskStatePath })
@@ -740,7 +1048,7 @@ export async function browserCheckinViaHeadless({
           message: buildRiskBlockedMessage(
             attempts,
             Boolean(ids?.desktopRegistered && ids?.deviceId),
-            '无头浏览器带真签名点击同样被豆包风控拦截',
+            '无头隐身浏览器带真签名点击仍被豆包风控拦截',
           ),
         }
       }
@@ -749,28 +1057,32 @@ export async function browserCheckinViaHeadless({
       }
       if (code === 0 && (json?.data?.checked_in === true || json?.data?.idempotent === true)) {
         clearCheckinRiskAttempt(acctKey, { statePath: riskStatePath })
-        const amt = Number(json?.data?.reward_amount || 200)
+        const amt = Number(json?.data?.reward_amount || before?.reward || 200)
+        const days = Number(json?.data?.continuous_days || 0)
         return {
           ok: true,
           state: json?.data?.idempotent ? 'already' : 'signed',
           via: 'headless_browser',
+          before,
+          after: { checked: true, reward: amt, days },
           message: json?.data?.idempotent
-            ? '今天已签到（无头浏览器已确认）。'
-            : `签到成功 +${amt} 额度（无头浏览器免客户端完成）。`,
+            ? '今天已签到（无头隐身浏览器已确认）。'
+            : `签到成功 +${amt} 额度${days ? `，连续 ${days} 天` : ''}（免豆包桌面客户端完成）。`,
         }
       }
     }
 
     // 二次读 detail 复核
-    const verify = await fetchCampaignDetail({ cookieHeader, ids }).catch(() => null)
+    const verify = await fetchCampaignDetail({ cookieHeader, ids, fetchImpl }).catch(() => null)
     if (verify?.ok && verify.signin?.checked) {
       clearCheckinRiskAttempt(acctKey, { statePath: riskStatePath })
       return {
         ok: true,
         state: 'signed',
         via: 'headless_browser',
+        before,
         after: verify.signin,
-        message: `签到成功 +${verify.signin.reward || 200} 额度，连续 ${verify.signin.days} 天（无头浏览器免客户端完成）。`,
+        message: `签到成功 +${verify.signin.reward || 200} 额度，连续 ${verify.signin.days} 天（免豆包桌面客户端完成）。`,
       }
     }
     return { ok: false, state: 'failed', via: 'headless_browser', message: '无头浏览器已点击签到按钮，但未能确认签到成功。' }
@@ -778,8 +1090,45 @@ export async function browserCheckinViaHeadless({
     return { ok: false, state: 'error', via: 'headless_browser', message: `无头浏览器签到失败: ${error.message}` }
   } finally {
     try { cdp?.close() } catch {}
-    try { child.kill() } catch {}
-    await sleep(300)
-    try { fs.rmSync(tmpProfile, { recursive: true, force: true }) } catch {}
+    if (typeof closeTab === 'function') {
+      try { await closeTab() } catch {}
+    }
+    try { child?.kill() } catch {}
   }
+}
+
+/**
+ * 智能多通道签到调度器（免客户端优先）：
+ * 1. 有可用 Chrome/Edge 且启用 `preferHeadless` 时，**优先**走隐身无头浏览器通道
+ *    （由官方页面 `bdms.js` + `webmssdk` 现场生成真 `a_bogus` / `msToken`，避免无签名直连先触发 `710010702`）；
+ * 2. 若本机无浏览器（如无 GUI 容器）或显式禁用无头通道，则回退纯 HTTP `performCheckin`。
+ *
+ * @param {object} opts - 传给 `browserCheckinViaHeadless` / `performCheckin` 的选项。
+ * @returns {Promise<object>} 签到结果。
+ */
+export async function smartPerformCheckin(opts = {}) {
+  const {
+    preferHeadless = true,
+    browserPath,
+    headlessCheckinImpl = browserCheckinViaHeadless,
+    performCheckinImpl = performCheckin,
+  } = opts
+
+  const canUseHeadless = preferHeadless !== false
+    && (opts.headlessCheckinImpl || (!process.env.NODE_TEST_CONTEXT && Boolean(browserPath || findBrowser())))
+
+  if (canUseHeadless) {
+    const hRes = await headlessCheckinImpl(opts).catch(err => ({
+      ok: false,
+      state: 'error',
+      via: 'headless_browser',
+      message: err?.message || '无头浏览器通道异常',
+    }))
+    // 成功、已签、未登录、无任务、暂不可领、或已被风控拦截时直接返回，绝不再补打无签名 HTTP 请求加重风控
+    if (hRes && (hRes.ok || ['already', 'unlogged', 'no_task', 'not_ready', 'risk_blocked'].includes(hRes.state))) {
+      return hRes
+    }
+  }
+
+  return performCheckinImpl(opts)
 }

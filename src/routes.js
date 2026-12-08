@@ -49,6 +49,8 @@ export const QUOTA_ROUTE_PATH = '/plugins/dsh-doubao-signin/quota'
 /** 签到执行路由。 */
 export const CHECKIN_ROUTE_PATH = '/plugins/dsh-doubao-signin/checkin/run'
 export const CHECKIN_STATUS_ROUTE_PATH = '/plugins/dsh-doubao-signin/checkin/status'
+/** 清除今日签到 710010702 本地风控计数路由（POST）。 */
+export const CHECKIN_RISK_RESET_ROUTE_PATH = '/plugins/dsh-doubao-signin/checkin/risk/reset'
 /** 只读任务面板（每日签到/做任务领额度等）。 */
 export const TASKS_ROUTE_PATH = '/plugins/dsh-doubao-signin/tasks'
 /** 执行任务操作（领奖/提交工作领域）。 */
@@ -167,9 +169,8 @@ export function originIsLoopback(origin, localAddress) {
 }
 
 /**
- * 判断请求是否通过 loopback 闸门。
+ * 判断请求是否通过 loopback + 跨站防御闸门（Host + Origin + Referer + Sec-Fetch-Site）。
  * @param {object} req - 请求。
- * @param {object} res - 响应。
  * @param {object} res - 响应。
  * @returns {boolean} 通过则 true。
  */
@@ -182,6 +183,18 @@ function passLoopback(req, res) {
   if (!originIsLoopback(req.headers.origin, req.socket?.localAddress)) {
     res.writeHead(403, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ error: 'origin-not-trusted' }))
+    return false
+  }
+  const fetchSite = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase()
+  if (fetchSite === 'cross-site') {
+    res.writeHead(403, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: 'cross-site-blocked' }))
+    return false
+  }
+  const referer = req.headers.referer
+  if (typeof referer === 'string' && referer.trim() !== '' && !originIsLoopback(referer, req.socket?.localAddress)) {
+    res.writeHead(403, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: 'referer-not-trusted' }))
     return false
   }
   return true
@@ -205,6 +218,7 @@ function passLoopback(req, res) {
 export function registerQuotaRoute(ctx, {
   readQuota,
   readCheckinStatus,
+  resetCheckinRisk,
   readTasks,
   claimTask,
   runCheckin,
@@ -299,10 +313,38 @@ export function registerQuotaRoute(ctx, {
           if (req.method !== 'GET') { json(res, 405, { error: 'method not allowed' }); return }
           try {
             const result = await readCheckinStatus()
-            json(res, 200, { ok: result.ok === true, state: result.state, message: result.message })
+            json(res, 200, {
+              ok: result.ok === true,
+              state: result.state,
+              message: result.message,
+              ...(result.risk ? { risk: result.risk } : {}),
+            })
           } catch (error) {
             log.error?.(`checkin status route 失败: ${error.message}`)
             json(res, 500, { ok: false, state: 'error', message: '暂时无法查询签到状态' })
+          }
+        },
+      })
+    }
+
+    // —— 清除今日签到 710010702 风控本地计数（POST）——
+    if (typeof resetCheckinRisk === 'function') {
+      route({
+        kind: 'exact',
+        path: CHECKIN_RISK_RESET_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            const result = await resetCheckinRisk()
+            json(res, 200, {
+              ok: result?.ok !== false,
+              cleared: Number(result?.cleared ?? 0),
+              message: result?.message ?? '已清除今日签到风控本地计数。',
+            })
+          } catch (error) {
+            log.error?.(`checkin risk reset route 失败: ${error.message}`)
+            json(res, 500, { ok: false, message: '清除风控计数失败' })
           }
         },
       })

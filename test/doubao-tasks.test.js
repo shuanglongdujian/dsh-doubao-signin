@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { readTasks, queryTasks, statusLabel } from '../src/doubao-tasks.js'
+import { readTasks, readMilestones, queryTasks, statusLabel } from '../src/doubao-tasks.js'
+import { claimTaskReward } from '../src/doubao-task-actions.js'
 
 test('readTasks 从 detail 提取全部任务', () => {
   const detail = { data: { tasks: [
@@ -58,4 +59,36 @@ test('queryTasks 识别登录失效与 HTTP 错误，不静默吞成空任务列
   assert.equal(r2.ok, false)
   assert.equal(r2.state, 'error')
   assert.match(r2.message, /502/)
+})
+
+test('readMilestones 解析并升序排列累计额度里程碑，且 claimTaskReward 支持里程碑领奖', async () => {
+  const detail = {
+    code: 0,
+    data: {
+      progress: { total_amount: 2800 },
+      tasks: [],
+      milestones: [
+        { campaign_code: 'points_milestone_2000', milestone_threshold: 2000, task_status: 2, title: '累计 2000 点', reward_summaries: [{ reward_amount: 500 }] },
+        { campaign_code: 'points_milestone_500', milestone_threshold: 500, task_status: 2, title: '累计 500 点', reward_summaries: [{ reward_amount: 200 }] },
+      ],
+    },
+  }
+  const ms = readMilestones(detail)
+  assert.equal(ms.length, 2)
+  assert.equal(ms[0].code, 'points_milestone_500')
+  assert.equal(ms[0].claimable, true)
+  assert.equal(ms[1].reward, 500)
+
+  let postedBody = null
+  const claimRes = await claimTaskReward({
+    cookieHeader: 'sessionid=x',
+    taskCode: 'points_milestone_500',
+    fetchImpl: async (_url, init) => {
+      postedBody = JSON.parse(init.body)
+      return { ok: true, status: 200, text: async () => JSON.stringify({ code: 0, data: { reward_amount: 200 } }) }
+    },
+  })
+  assert.equal(claimRes.ok, true)
+  assert.equal(postedBody.campaign_group_code, 'pc_incentive_task_mvp_v3')
+  assert.equal(postedBody.campaign_item_code, 'points_milestone_500')
 })

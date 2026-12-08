@@ -35,8 +35,8 @@
 
 | 入口形态 | 适用对象 | 核心能力 |
 |---|---|---|
-| **ComfyUI 云端节点包**<br>`integrations/comfyui/ComfyUI-Doubao-Muse-Hub` | 正版 ComfyUI 创作者 | 零额外 pip 依赖、零 API Key，在 ComfyUI 画布中直接调用 **Seedream 生图 / 多参考图改图、Seedance 首帧图生视频、Muse 生图/生视频与免费提示词润色** |
-| **标准 OpenAI / Anthropic / MCP 中台**<br>`http://127.0.0.1:8793` + `scripts/mcp-stdio.mjs` | Claude Code、Cursor、Toonflow、ArcReel、Cherry Studio、Cline | 提供 `/v1/images/generations`（支持 Base64 参考图）、`/v1/videos`（异步不重复扣费）、`/v1/chat/completions`、`/v1/messages`、`/v1/hub/status`、HTTP `/mcp` 与零配置 `stdio` MCP；支持 `--host 0.0.0.0 --key` 供 Docker/局域网访问 |
+| **ComfyUI 云端节点包 + 3 套工作流**<br>`npm run install:comfyui` | 正版 ComfyUI 创作者 | 零额外 pip 依赖、零 API Key，附赠 3 套拖入即跑工作流，在 ComfyUI 画布中直接调用 **Seedream 生图 / 多参考图改图、Seedance 首帧图生视频、Muse 生图/生视频与免费提示词润色** |
+| **标准 OpenAI / Anthropic / MCP + `/ui` 独立控制台**<br>`http://127.0.0.1:8793/ui` + `scripts/mcp-stdio.mjs` | Claude Code、Cursor、Toonflow、ArcReel、Cherry Studio、Cline | 内置零依赖 Web 控制台（免 DSH 直接扫码登录、一键隐身签到、里程碑领奖与在线试跑），提供 `/v1/images/generations`（Base64 垫图）、`/v1/videos`、`/v1/chat/completions`、`/v1/messages`、HTTP `/mcp` 与零配置 `stdio` MCP；支持 `--host 0.0.0.0 --key` 供 Docker/局域网访问 |
 | **DSH 原生插件**<br>模型选择器 + 10 个 Agent 工具 + 设置面板 | DeepSeek Harness 桌面版 / Web / CLI | 安装即接入 `doubao-image` / `doubao-video` / `muse-image` / `muse-video` / `muse-spark` 与 15 个豆包对话/工作模型；内置额度看板、创作画廊、多账号池容灾、四重消费保护与防风控签到 |
 
 ### 核心特性
@@ -151,7 +151,7 @@ node scripts/gateway.mjs --port 8793 --key your-local-secret
 - **查看与续查**：打开 **DSH 设置 → 豆包 → 创作**，即可查看今日生图/视频统计与画廊预览；未完成的视频任务可直接点 **「续查进度」** 或 **「取消任务」**。
 
 ### 3. 每日签到与风控恢复
-- **签到**：进入 **设置 → 豆包 → 签到**，点 **「查看今日状态」**（只读查询，无需桌面端）；点 **「执行每日签到」** 需保持本机已安装并登录豆包桌面客户端（仅在真实客户端界面点击，避免网页接口风控）。
+- **签到（已支持完全免豆包桌面客户端）**：进入 **设置 → 豆包 → 签到**，点 **「查看今日状态」** 或 **「执行每日签到」** 均**无需安装豆包桌面客户端**——插件优先通过本机 Edge/Chrome 隐身无头浏览器通道（零 JS 注入、动态对齐 Chromium Client Hints、平滑鼠标轨迹与官方 `bdms.js` 真签名）直接完成每日签到（平日 +200、周一 +400 额度），并在本机装有桌面端时保留桌面端 CDP 兜底。
 - **遇到人机滑块提示**：若提示需要人机验证，在弹出的独立浏览器窗口或网页端完成一次滑块验证后，到 **设置 → 豆包** 点击 **「解除风控冷却」**（或重新「扫码登录」）即可立即恢复，无需干等冷却倒计时。
 
 ---

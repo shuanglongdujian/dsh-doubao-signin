@@ -4,10 +4,14 @@
 
 ## 安装（30 秒）
 
-1. 将本文件夹 `ComfyUI-Doubao-Muse-Hub` 复制（或软链）到你的 `ComfyUI/custom_nodes/` 目录下。
+1. 一键安装：在插件仓库运行 `npm run install:comfyui -- --comfyui "你的ComfyUI路径"`（或直接把本文件夹 `ComfyUI-Doubao-Muse-Hub` 复制到 `ComfyUI/custom_nodes/`）。
 2. 无需安装任何额外 pip 依赖（仅使用 Python 标准库与 ComfyUI 自带的 `torch`/`numpy`/`Pillow`）。
-3. 启动你的算力中台：在 DeepSeek Harness 设置页开启「反代网关」，或在插件仓库运行 `npm run gateway`。
-4. 重启 ComfyUI，右键画布 → **`Doubao & Muse Hub (Free)`** 即可看到 4 个节点：
+3. 启动算力中台：在 DeepSeek Harness 设置页开启「反代网关」，或独立运行 `npm run gateway` 并打开 **`http://127.0.0.1:8793/ui`** 完成扫码登录与免客户端签到（完全无需装 DSH）。
+4. 重启 ComfyUI，直接把 `workflows/` 目录里的 3 套现成工作流拖进画布即可开跑：
+   - `workflows/01-prompt-enhance-and-image.json`（豆包提示词润色 → Seedream/Muse 文生图）
+   - `workflows/02-reference-image-to-image.json`（LoadImage 参考图垫图/风格迁移 → Seedream/Muse）
+   - `workflows/03-first-frame-to-video.json`（LoadImage 首帧 + 运镜提示词润色 → Seedance/Muse 图生视频）
+   也可右键画布 → **`Doubao & Muse Hub (Free)`** 手动添加 4 个节点：
    - **Doubao & Muse Hub Config**：配置网关地址（默认 `http://127.0.0.1:8793`）与可选 API Key（Docker / 局域网部署时填写）。
    - **Doubao / Muse Prompt Director**：用免费豆包 / Muse 大模型把一句话润色成电影级提示词。
    - **Doubao / Muse Image Gen (Seedream)**：文生图 & 多参考图改图（直接连接 ComfyUI `LoadImage` 节点的 `IMAGE` 输出，自动 Base64 传输）。

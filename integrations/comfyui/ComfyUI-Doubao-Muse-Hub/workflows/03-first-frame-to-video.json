@@ -1,0 +1,83 @@
+{
+  "last_node_id": 4,
+  "last_link_id": 3,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "DoubaoMuseHubConfig",
+      "pos": [60, 80],
+      "size": [320, 130],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "outputs": [
+        { "name": "hub_config", "type": "HUB_CONFIG", "links": [1, 2], "slot_index": 0 }
+      ],
+      "properties": { "Node name for S&R": "DoubaoMuseHubConfig" },
+      "widgets_values": ["http://127.0.0.1:8793", "", 360]
+    },
+    {
+      "id": 2,
+      "type": "LoadImage",
+      "pos": [60, 260],
+      "size": [320, 314],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "outputs": [
+        { "name": "IMAGE", "type": "IMAGE", "links": [3], "slot_index": 0 },
+        { "name": "MASK", "type": "MASK", "links": null, "slot_index": 1 }
+      ],
+      "properties": { "Node name for S&R": "LoadImage" },
+      "widgets_values": ["example.png", "image"]
+    },
+    {
+      "id": 3,
+      "type": "DoubaoMusePromptEnhance",
+      "pos": [440, 60],
+      "size": [360, 200],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        { "name": "hub_config", "type": "HUB_CONFIG", "link": 1 }
+      ],
+      "outputs": [
+        { "name": "enhanced_prompt", "type": "STRING", "links": [4], "slot_index": 0 }
+      ],
+      "properties": { "Node name for S&R": "DoubaoMusePromptEnhance" },
+      "widgets_values": ["镜头缓慢推近，人物微风拂发、轻轻抬头微笑，背景光影流动", "video", "doubao"]
+    },
+    {
+      "id": 4,
+      "type": "DoubaoMuseVideoGen",
+      "pos": [860, 120],
+      "size": [380, 280],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        { "name": "prompt", "type": "STRING", "link": 4, "widget": { "name": "prompt" } },
+        { "name": "first_frame", "type": "IMAGE", "link": 3 },
+        { "name": "hub_config", "type": "HUB_CONFIG", "link": 2 }
+      ],
+      "outputs": [
+        { "name": "video_path", "type": "STRING", "links": null, "slot_index": 0 },
+        { "name": "job_id", "type": "STRING", "links": null, "slot_index": 1 },
+        { "name": "video_url", "type": "STRING", "links": null, "slot_index": 2 }
+      ],
+      "properties": { "Node name for S&R": "DoubaoMuseVideoGen" },
+      "widgets_values": ["", "doubao-video", "16:9", 5, 5, 360]
+    }
+  ],
+  "links": [
+    [1, 1, 0, 3, 0, "HUB_CONFIG"],
+    [2, 1, 0, 4, 2, "HUB_CONFIG"],
+    [3, 2, 0, 4, 1, "IMAGE"],
+    [4, 3, 0, 4, 0, "STRING"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}

@@ -13,6 +13,13 @@ import {
   readSigninState,
   querySigninState,
   performCheckin,
+  smartPerformCheckin,
+  buildStealthBrowserArgs,
+  buildMatchedSamanthaOverride,
+  resolveCheckinProfileDir,
+  buildHumanMouseTrail,
+  filterAuthCookiesForProfile,
+  browserCheckinViaHeadless,
   RISK_BLOCKED_CODE,
   DESKTOP_AID,
 } from '../src/doubao-checkin.js'
@@ -212,4 +219,99 @@ test('desktop-identity 缓存持久化往返：保存桌面端 deviceId 后卸�
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
+})
+
+test('隐身无头浏览器参数与 UA/Client Hints 对齐（消除 bdms webdriver/consistent/hook/debugger 标记）', () => {
+  const args = buildStealthBrowserArgs({ port: 9348, profileDir: 'C:/tmp/p', headless: true })
+  assert.ok(args.includes('--headless=new'))
+  assert.ok(args.includes('--disable-blink-features=AutomationControlled'))
+  assert.ok(args.includes('--user-data-dir=C:/tmp/p'))
+  assert.ok(!args.some(a => a.startsWith('--user-agent=')), '不应在 CLI 写死可能与浏览器版本失配的 UA')
+
+  const ov = buildMatchedSamanthaOverride('HeadlessChrome/158.0.7200.12', '2.38.16')
+  assert.match(ov.userAgent, /Chrome\/158\.0\.7200\.12 Safari\/537\.36 SamanthaDoubao\/2\.38\.16$/)
+  assert.equal(ov.userAgentMetadata.fullVersion, '158.0.7200.12')
+  assert.ok(ov.userAgentMetadata.brands.some(b => b.brand === 'Chromium' && b.version === '158'))
+
+  const trail = buildHumanMouseTrail(200, 150, 548, 378, 8)
+  assert.equal(trail.length, 8)
+  assert.equal(trail[trail.length - 1].x, 548)
+  assert.equal(trail[trail.length - 1].y, 378)
+
+  const src = browserCheckinViaHeadless.toString()
+  assert.ok(!src.includes('XMLHttpRequest.prototype'), '禁止注入 XHR Hook，防止触发 bdms t.hook')
+  assert.ok(!src.includes("'Runtime.enable'"), '禁止启用 Runtime.enable，防止触发 bdms t.debugger')
+
+  const filtered = filterAuthCookiesForProfile('sessionid=s1; uid_tt=u1; msToken=stale_ms; ttwid=stale_tt; s_v_web_id=stale_fp; passport_csrf_token=c1')
+  assert.deepEqual(filtered.map(c => c.name), ['sessionid', 'uid_tt', 'passport_csrf_token'])
+})
+
+test('resolveCheckinProfileDir 优先复用已预热的 browser-profile（即使传入 uid_tt 哈希）', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ck-prof-'))
+  try {
+    // 无主 browser-profile 时退到持久化 checkin-profiles
+    const p1 = resolveCheckinProfileDir('acct-alpha', { env: { DSH_HOME: tmp } })
+    const p2 = resolveCheckinProfileDir('acct-alpha', { env: { DSH_HOME: tmp } })
+    assert.equal(p1, p2)
+    assert.ok(fs.existsSync(p1))
+    assert.ok(p1.includes('checkin-profiles'))
+
+    // 一旦存在已扫码登录的主 browser-profile，即使传入 uid_tt 哈希也必须复用它
+    const shared = path.join(tmp, 'doubao-signin', 'browser-profile')
+    fs.mkdirSync(shared, { recursive: true })
+    assert.equal(resolveCheckinProfileDir('085dc93fcb425261841082643c71216b', { env: { DSH_HOME: tmp } }), shared)
+
+    // 多账号池存在专属 browser-profile 时优先用该账号自己的
+    const acctProf = path.join(tmp, 'doubao-signin', 'accounts', 'acct-beta', 'browser-profile')
+    fs.mkdirSync(acctProf, { recursive: true })
+    assert.equal(resolveCheckinProfileDir('acct-beta', { env: { DSH_HOME: tmp } }), acctProf)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('smartPerformCheckin：优先走隐身无头浏览器通道；成功或风控时绝不补打无签名 HTTP 请求', async () => {
+  let httpCalls = 0
+  let headlessCalls = 0
+  const okRes = await smartPerformCheckin({
+    cookieHeader: 'sessionid=x',
+    preferHeadless: true,
+    headlessCheckinImpl: async () => {
+      headlessCalls++
+      return { ok: true, state: 'signed', via: 'headless_browser', message: '签到成功 +400 额度' }
+    },
+    performCheckinImpl: async () => {
+      httpCalls++
+      return { ok: false, state: 'risk_blocked' }
+    },
+  })
+  assert.equal(okRes.ok, true)
+  assert.equal(headlessCalls, 1)
+  assert.equal(httpCalls, 0, '无头通道成功时不触碰无签名 HTTP 接口')
+
+  // 无头通道明确收到 710010702 时也绝不再补打无签名 HTTP 加重风控
+  const riskRes = await smartPerformCheckin({
+    cookieHeader: 'sessionid=x',
+    preferHeadless: true,
+    headlessCheckinImpl: async () => ({ ok: false, state: 'risk_blocked', code: RISK_BLOCKED_CODE }),
+    performCheckinImpl: async () => {
+      httpCalls++
+      return { ok: false, state: 'risk_blocked' }
+    },
+  })
+  assert.equal(riskRes.state, 'risk_blocked')
+  assert.equal(httpCalls, 0)
+
+  // 无头通道不可用（如无 GUI 服务器返回 no_browser/error）时自动回退 HTTP
+  const fbRes = await smartPerformCheckin({
+    cookieHeader: 'sessionid=x',
+    preferHeadless: true,
+    headlessCheckinImpl: async () => ({ ok: false, state: 'no_browser' }),
+    performCheckinImpl: async () => {
+      httpCalls++
+      return { ok: true, state: 'signed', message: 'http fallback' }
+    },
+  })
+  assert.equal(fbRes.ok, true)
+  assert.equal(httpCalls, 1)
 })

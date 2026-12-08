@@ -163,12 +163,154 @@ test('Free Media Hub：/v1/hub/status、Base64 参考图生图/生视频、allow
     })
 
     assert.equal(lines.length, 3)
-    assert.equal(lines[0].result.serverInfo.version, '1.3.0')
+    assert.equal(lines[0].result.serverInfo.version, '1.4.0')
     assert.ok(lines[1].result.tools.some(t => t.name === 'doubao_hub_status'))
     assert.equal(lines[2].result.structuredContent.role, 'free-media-hub')
   } finally {
     server.close()
     server.closeAllConnections?.()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('Free Media Hub：GET /ui 独立 Web 控制台与 /v1/hub/* 控制接口（同源放行、跨站拒绝）', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-hub-ui-'))
+  const server = createOpenAIGateway({
+    engine: stubEngine(),
+    mediaOutputDir: tmp,
+    hubActions: {
+      readQuota: async () => ({ ok: true, total: 2800, windows: [] }),
+      readCheckinStatus: async () => ({ ok: true, state: 'claimable', message: '今日可签到 +200' }),
+      runCheckin: async () => ({ ok: true, state: 'signed', message: '签到成功 +200' }),
+      resetCheckinRisk: () => ({ ok: true, cleared: 2, message: '已清除 2 次' }),
+      readTasks: async () => ({ ok: true, tasks: [], milestones: [{ code: 'points_milestone_500', claimable: true, reward: 200 }], progress: { total_amount: 2800 } }),
+      claimTask: async body => ({ ok: true, taskCode: body.taskCode, message: '里程碑领取成功 +200' }),
+    },
+  })
+  await new Promise(resolveListen => server.listen(0, '127.0.0.1', resolveListen))
+  const { port } = server.address()
+  const base = `http://127.0.0.1:${port}`
+  try {
+    const uiRes = await fetch(`${base}/ui`)
+    assert.equal(uiRes.status, 200)
+    const html = await uiRes.text()
+    assert.match(html, /Doubao \+ Muse Free Media Hub/)
+    assert.match(html, /\/v1\/hub\/checkin/)
+
+    // 同源浏览器 POST 放行，跨站 Origin / Sec-Fetch-Site 严格拒绝 403
+    const sameOriginOk = await fetch(`${base}/v1/hub/checkin`, {
+      method: 'POST',
+      headers: { origin: base, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal(sameOriginOk.status, 200)
+    assert.equal((await sameOriginOk.json()).state, 'signed')
+
+    const crossOrigin = await fetch(`${base}/v1/hub/checkin`, {
+      method: 'POST',
+      headers: { origin: 'https://evil.example', 'content-type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal(crossOrigin.status, 403)
+
+    const crossSite = await fetch(`${base}/v1/hub/quota`, {
+      headers: { 'sec-fetch-site': 'cross-site' },
+    })
+    assert.equal(crossSite.status, 403)
+
+    const quota = await (await fetch(`${base}/v1/hub/quota`)).json()
+    assert.equal(quota.total, 2800)
+
+    const tasks = await (await fetch(`${base}/v1/hub/tasks`)).json()
+    assert.equal(tasks.milestones[0].code, 'points_milestone_500')
+
+    const claim = await (await fetch(`${base}/v1/hub/tasks/claim`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ taskCode: 'points_milestone_500' }),
+    })).json()
+    assert.equal(claim.ok, true)
+
+    const reset = await (await fetch(`${base}/v1/hub/checkin/reset-risk`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    })).json()
+    assert.equal(reset.cleared, 2)
+  } finally {
+    server.close()
+    server.closeAllConnections?.()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('ComfyUI 预设工作流 JSON 合法且 install-comfyui.mjs 可一键安装/卸载', async () => {
+  const { runComfyInstaller, SOURCE_PACK_DIR, NODE_PACK_NAME } = await import('../scripts/install-comfyui.mjs')
+  const wfDir = path.join(SOURCE_PACK_DIR, 'workflows')
+  const wfFiles = fs.readdirSync(wfDir).filter(f => f.endsWith('.json'))
+  assert.equal(wfFiles.length, 3)
+  for (const f of wfFiles) {
+    const parsed = JSON.parse(fs.readFileSync(path.join(wfDir, f), 'utf8'))
+    assert.ok(Array.isArray(parsed.nodes) && parsed.nodes.length >= 4, `${f} 应含有效节点`)
+    assert.ok(parsed.nodes.some(n => n.type === 'DoubaoMuseHubConfig'), `${f} 应含 DoubaoMuseHubConfig`)
+  }
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-comfy-inst-'))
+  try {
+    fs.mkdirSync(path.join(tmp, 'custom_nodes'), { recursive: true })
+    const res = runComfyInstaller({ comfyui: tmp, uninstall: false, dryRun: false })
+    assert.equal(res.action, 'install')
+    assert.ok(fs.existsSync(path.join(tmp, 'custom_nodes', NODE_PACK_NAME, 'nodes.py')))
+    assert.ok(fs.existsSync(path.join(tmp, 'custom_nodes', NODE_PACK_NAME, 'workflows', '01-prompt-enhance-and-image.json')))
+
+    const un = runComfyInstaller({ comfyui: tmp, uninstall: true, dryRun: false })
+    assert.equal(un.action, 'uninstall')
+    assert.equal(fs.existsSync(path.join(tmp, 'custom_nodes', NODE_PACK_NAME)), false)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('auto-checkin：遇 710010702 安排冷却后静默补签 1 次，且限制单日最多补签 1 次', async () => {
+  const { runAutoCheckin, alreadyRanToday, loadAutoCheckinState } = await import('../src/auto-checkin.js')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-autock-retry-'))
+  const prevHome = process.env.DSH_HOME
+  process.env.DSH_HOME = tmp
+  try {
+    const t0 = Date.UTC(2026, 11, 8, 2, 0, 0) // 北京时间 10:00
+    let calls = 0
+    const r1 = await runAutoCheckin({
+      delayMs: 0,
+      staggerMs: 0,
+      riskRetryDelayMs: 4 * 3600_000,
+      nowMs: t0,
+      accounts: () => [{ id: 'a1' }, { id: 'a2' }],
+      runOne: async acct => {
+        calls++
+        return acct.id === 'a1'
+          ? { ok: false, state: 'risk_blocked', message: '710010702' }
+          : { ok: true, state: 'signed', message: '+200' }
+      },
+    })
+    assert.equal(r1.ran, true)
+    assert.equal(calls, 2)
+    assert.equal(r1.nextRetryAt, t0 + 4 * 3600_000)
+    assert.equal(alreadyRanToday(loadAutoCheckinState(), t0 + 2 * 3600_000), true, '冷却未满不提前重跑')
+    assert.equal(alreadyRanToday(loadAutoCheckinState(), t0 + 4 * 3600_000 + 1000), false, '冷却满后允许补签 1 次')
+
+    const r2 = await runAutoCheckin({
+      delayMs: 0,
+      staggerMs: 0,
+      riskRetryDelayMs: 4 * 3600_000,
+      nowMs: t0 + 4 * 3600_000 + 1000,
+      accounts: () => [{ id: 'a1' }],
+      runOne: async () => ({ ok: false, state: 'risk_blocked', message: '710010702' }),
+    })
+    assert.equal(r2.ran, true)
+    assert.equal(r2.nextRetryAt, null, '单日补签达到上限后不再继续排程')
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })

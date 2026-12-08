@@ -18,6 +18,7 @@ import { resolveChatUsage } from './tokens.js'
 import { isRefusal } from './hardening.js'
 import { defaultMediaDir, formatMediaMarkdown } from './media.js'
 import { createMediaStudio } from './media-jobs.js'
+import { renderHubDashboardHtml } from './hub-dashboard.js'
 
 const MAX_BODY_BYTES = 24 * 1024 * 1024
 const MAX_UPLOAD_IMAGE_BYTES = 15 * 1024 * 1024
@@ -866,7 +867,7 @@ async function handleMcpRpc(response, body, studio, signal, hubInfo) {
     return replyResult({
       protocolVersion: '2024-11-05',
       capabilities: { tools: {} },
-      serverInfo: { name: 'dsh-doubao-signin', version: '1.3.0' },
+      serverInfo: { name: 'dsh-doubao-signin', version: '1.4.0' },
     })
   }
   if (method === 'notifications/initialized') {
@@ -935,6 +936,7 @@ export function createOpenAIGateway({
   includeLocalModels = true,
   timeoutMs = 180_000,
   keepaliveMs = 15_000,
+  hubActions = {},
 } = {}) {
   if (!engine || typeof engine.streamChat !== 'function' || typeof engine.chatOnce !== 'function') {
     throw new Error('createOpenAIGateway 需要有效的 DoubaoEngine 实例')
@@ -964,13 +966,14 @@ export function createOpenAIGateway({
       ok: true,
       service: 'dsh-doubao-signin',
       role: 'free-media-hub',
-      version: '1.3.0',
+      version: '1.4.0',
       totalModels: models.size,
       creativeModels,
       museAvailable: Boolean(museEngine),
       authRequired: Boolean(trimmedKey),
       allowRemote: Boolean(allowRemote),
       endpoints: {
+        dashboard: '/ui',
         openai: '/v1/chat/completions',
         anthropic: '/v1/messages',
         images: '/v1/images/generations',
@@ -998,12 +1001,25 @@ export function createOpenAIGateway({
           '127.0.0.1:' + port, 'localhost:' + port, '[::1]:' + port,
           '127.0.0.1', 'localhost', '[::1]',
         ])
-        if (!validHosts.has(request.headers.host) || request.headers.origin) {
-          throw new RequestError(403, 'invalid_origin', '此接口只允许本机 API 客户端访问。')
+        const hostOk = validHosts.has(request.headers.host)
+        const origin = request.headers.origin
+        const sameOrigin = !origin || origin === 'http://' + request.headers.host
+        const crossSite = String(request.headers['sec-fetch-site'] ?? '').trim().toLowerCase() === 'cross-site'
+        if (!hostOk || !sameOrigin || crossSite) {
+          throw new RequestError(403, 'invalid_origin', '此接口只允许本机 API 客户端或同源 /ui 控制台访问。')
         }
       }
 
       const pathname = request.url?.split('?', 1)[0]
+      if ((pathname === '/' || pathname === '/ui') && request.method === 'GET') {
+        const html = renderHubDashboardHtml({ version: '1.4.0', port, authRequired: Boolean(trimmedKey) })
+        response.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'no-store',
+        })
+        response.end(html)
+        return
+      }
       if (pathname === '/health' && request.method === 'GET') {
         sendJson(response, 200, {
           ok: true,
@@ -1028,6 +1044,55 @@ export function createOpenAIGateway({
 
       if (pathname === '/v1/hub/status' && request.method === 'GET') {
         sendJson(response, 200, buildHubStatus())
+      } else if (pathname === '/v1/hub/quota' && request.method === 'GET') {
+        if (typeof hubActions.readQuota !== 'function') {
+          sendJson(response, 200, { ok: false, summary: '当前网关实例未挂载额度查询处理器' })
+        } else {
+          sendJson(response, 200, await hubActions.readQuota(signal))
+        }
+      } else if (pathname === '/v1/hub/checkin/status' && request.method === 'GET') {
+        if (typeof hubActions.readCheckinStatus !== 'function') {
+          sendJson(response, 200, { ok: false, state: 'unsupported', message: '当前网关实例未挂载签到状态查询' })
+        } else {
+          sendJson(response, 200, await hubActions.readCheckinStatus())
+        }
+      } else if (pathname === '/v1/hub/checkin' && request.method === 'POST') {
+        if (typeof hubActions.runCheckin !== 'function') {
+          sendJson(response, 200, { ok: false, state: 'unsupported', message: '当前网关实例未挂载签到处理器' })
+        } else {
+          const body = await readJsonBody(request)
+          sendJson(response, 200, await hubActions.runCheckin(body ?? {}))
+        }
+      } else if (pathname === '/v1/hub/checkin/reset-risk' && request.method === 'POST') {
+        if (typeof hubActions.resetCheckinRisk !== 'function') {
+          sendJson(response, 200, { ok: false, message: '当前网关实例未挂载风控计数清理器' })
+        } else {
+          sendJson(response, 200, await hubActions.resetCheckinRisk())
+        }
+      } else if (pathname === '/v1/hub/tasks' && request.method === 'GET') {
+        if (typeof hubActions.readTasks !== 'function') {
+          sendJson(response, 200, { ok: false, tasks: [], milestones: [], message: '当前网关实例未挂载任务查询' })
+        } else {
+          sendJson(response, 200, await hubActions.readTasks())
+        }
+      } else if (pathname === '/v1/hub/tasks/claim' && request.method === 'POST') {
+        if (typeof hubActions.claimTask !== 'function') {
+          sendJson(response, 200, { ok: false, message: '当前网关实例未挂载任务领奖处理器' })
+        } else {
+          const body = await readJsonBody(request)
+          sendJson(response, 200, await hubActions.claimTask(body ?? {}))
+        }
+      } else if (pathname === '/v1/hub/login/start' && request.method === 'POST') {
+        if (typeof hubActions.startLogin !== 'function') {
+          sendJson(response, 200, { ok: false, phase: 'unsupported', message: '当前网关实例未挂载扫码登录处理器' })
+        } else {
+          sendJson(response, 200, await hubActions.startLogin())
+        }
+      } else if (pathname === '/v1/hub/login/poll' && request.method === 'GET') {
+        sendJson(response, 200, typeof hubActions.pollLogin === 'function' ? hubActions.pollLogin() : { phase: 'idle', message: '' })
+      } else if (pathname === '/v1/hub/login/cancel' && request.method === 'POST') {
+        if (typeof hubActions.cancelLogin === 'function') hubActions.cancelLogin()
+        sendJson(response, 200, { ok: true, phase: 'idle' })
       } else if (pathname === '/v1/models' && request.method === 'GET') {
         sendJson(response, 200, {
           object: 'list',

@@ -18,8 +18,8 @@
  *
  * @module src/doubao-task-actions.js
  */
-import { LOGIN_INVALID } from './signin-status.js'
-import { campaignUrl, campaignHeaders, performCheckin, readJsonPayload } from './doubao-checkin.js'
+import { LOGIN_INVALID, CAMPAIGN_SCENE } from './signin-status.js'
+import { campaignUrl, campaignHeaders, smartPerformCheckin, readJsonPayload } from './doubao-checkin.js'
 import { queryTasks, statusLabel } from './doubao-tasks.js'
 
 /** event/report 接口。 */
@@ -89,11 +89,22 @@ export async function claimTaskReward({ cookieHeader, taskId, taskCode, fields, 
   if (!cookieHeader) return { ok: false, state: 'no_cookie', message: '没有登录凭据' }
 
   if (taskCode === 'daily_signin') {
-    return performCheckin({ cookieHeader, ids, fetchImpl })
+    return smartPerformCheckin({ cookieHeader, ids, fetchImpl, preferHeadless: fetchImpl === fetch })
+  }
+
+  // 里程碑奖励（points_milestone_500 / 2000 / 5000）：官方走 campaign_group_code + campaign_item_code 领取，无需 task_id
+  const isMilestone = typeof taskCode === 'string' && taskCode.startsWith('points_milestone')
+  let claimPayload = null
+  if (isMilestone) {
+    claimPayload = {
+      campaign_group_code: CAMPAIGN_SCENE,
+      campaign_item_code: taskCode,
+      ...(taskId ? { task_id: String(taskId) } : {}),
+    }
   }
 
   let id = taskId ? String(taskId) : ''
-  if (taskCode === 'select_work_fields') {
+  if (!isMilestone && taskCode === 'select_work_fields') {
     if (Array.isArray(fields) && fields.length > 0) {
       const submitted = await submitWorkFields({ cookieHeader, fields, ids, fetchImpl })
       if (!submitted.ok) return submitted
@@ -106,7 +117,7 @@ export async function claimTaskReward({ cookieHeader, taskId, taskCode, fields, 
     }
   }
 
-  if (!id && taskCode) {
+  if (!isMilestone && !id && taskCode) {
     const live = await queryTasks({ cookieHeader, ids, fetchImpl })
     if (!live.ok) return live
     const match = live.tasks.find(t => t.code === taskCode)
@@ -127,13 +138,16 @@ export async function claimTaskReward({ cookieHeader, taskId, taskCode, fields, 
     }
   }
 
-  if (!id) return { ok: false, message: '缺少 task_id；工作领域任务请传 fields，或其它任务传 taskId。' }
+  if (!claimPayload) {
+    if (!id) return { ok: false, message: '缺少 task_id；工作领域任务请传 fields，或其它任务传 taskId。' }
+    claimPayload = { task_id: String(id) }
+  }
 
   try {
     const res = await fetchImpl(campaignUrl(REWARD_CLAIM_PATH, ids), {
       method: 'POST',
       headers: campaignHeaders(cookieHeader, ids),
-      body: JSON.stringify({ task_id: String(id) }),
+      body: JSON.stringify(claimPayload),
       signal: AbortSignal.timeout(20_000),
     })
     const { json, text } = await readJsonPayload(res)
