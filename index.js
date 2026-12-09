@@ -33,12 +33,15 @@ import { registerQuotaRoute } from './src/routes.js'
 import { createDoubaoAdapter, PROVIDER } from './src/doubao-adapter.js'
 import { createOpenAIGateway } from './src/openai-gateway.js'
 import { createMediaStudio, defaultJobsPath } from './src/media-jobs.js'
+import { analyzeVision } from './src/doubao-vision.js'
 import { createMuseStore, parseMuseCookieInput } from './src/muse-store.js'
 import { createMuseEngine, loginMuseWithBrowser } from './src/muse-engine.js'
+import { createGptImageEngine } from './src/gpt-image-engine.js'
+import { runDoctor } from './src/doctor.js'
 import { downloadMediaToLocal, extractMediaFromMessageList, LATEST_MESSAGELIST_PATH, mediaKindForPath, defaultMediaDir } from './src/media.js'
 import { createRecipeStore, enhanceMediaPrompt, fillRecipePrompt } from './src/recipes.js'
 import { probeFfmpeg, runMontage } from './src/montage.js'
-import { notifyMediaEvent } from './src/notify.js'
+import { notifyMediaEvent, notifyDailyDigest } from './src/notify.js'
 import {
   accountCookieHeader,
   addAccount,
@@ -458,10 +461,17 @@ export async function apply(ctx, rawConfig = {}) {
     ctx.effect(() => () => void museEngine.close(), 'doubao: muse engine')
   }
 
+  // —— 第三生图引擎（gpt-image：OpenAI 兼容生图 API / 本机已登录 ChatGPT 浏览器标签页） ——
+  const gptEngine = createGptImageEngine({
+    initialConfig: config,
+    mediaOutputDir: config.mediaOutputDir || undefined,
+  })
+
   // —— 专业生图 / 生视频媒体工作室（工具、MCP、画廊与反代网关共享） ——
   const mediaStudio = createMediaStudio({
     engine,
     museEngine,
+    gptEngine,
     checkQuota: () => fetchQuotaSummary(AbortSignal.timeout(15_000)),
     resolveCookie: () => cookieSource(),
     checkConversationMedia: async cid => {
@@ -487,11 +497,14 @@ export async function apply(ctx, rawConfig = {}) {
   })
   const recipeStore = createRecipeStore()
 
-  // —— LLM provider：让豆包与 Muse 模型进入 DSH 选择器 ——
+  // —— LLM provider：让豆包模型（及已配置的扩展模型）进入 DSH 选择器 ——
   const adapter = createDoubaoAdapter({
     config,
     engine,
     museEngine,
+    gptEngine,
+    isMuseReady: () => museStore.listAccounts().some(a => a.enabled && a.essentialOk),
+    isGptReady: () => gptEngine.isReady(),
     mediaStudio,
     downloadMedia: async (url, dlOpts) => {
       const cookie = await cookieSource().catch(() => ({ header: '' }))
@@ -527,6 +540,7 @@ export async function apply(ctx, rawConfig = {}) {
         server = createOpenAIGateway({
           engine,
           museEngine,
+          gptEngine,
           mediaStudio,
           mediaOutputDir: config.mediaOutputDir || undefined,
           key,
@@ -536,6 +550,27 @@ export async function apply(ctx, rawConfig = {}) {
           timeoutMs: config.timeoutMs,
           hubActions: {
             readQuota: sig => readQuota(sig),
+            readDoctor: () => runDoctor({
+              cookieSource,
+              listAccounts: listEnabledAccounts,
+              resolveIdentity,
+              readCheckinStatus,
+              readCheckinRisk: () => readCheckinRiskSummary(),
+              readCircuit: () => ({
+                open: engine.circuit.open,
+                remainingSec: engine.circuit.open ? Math.ceil(engine.circuit.remainingMs / 1000) : 0,
+              }),
+              readMuseStatus: () => {
+                const list = museStore.listAccounts()
+                return { usableCount: list.filter(a => a.enabled && a.essentialOk).length }
+              },
+              readGatewayStatus: () => ({
+                gatewayEnabled: config.openaiGatewayEnabled === true,
+                gatewayPort: config.openaiGatewayPort,
+                gatewayListening,
+              }),
+              readGptStatus: () => gptEngine.getStatus(),
+            }),
             readCheckinStatus,
             runCheckin: () => executePluginCheckin({ dryRun: false }),
             resetCheckinRisk: () => clearAllCheckinRiskAttempts(),
@@ -1031,6 +1066,33 @@ export async function apply(ctx, rawConfig = {}) {
         parts.push(`签到状态: [${checkin.state}] ${checkin.message}（CDP 探测）`)
       }
 
+      const doctor = await runDoctor({
+        cookieSource: async () => cookie,
+        listAccounts: listEnabledAccounts,
+        resolveIdentity,
+        readCheckinStatus: async () => checkin,
+        readCheckinRisk: () => readCheckinRiskSummary(),
+        readCircuit: () => ({
+          open: engine.circuit.open,
+          remainingSec: engine.circuit.open ? Math.ceil(engine.circuit.remainingMs / 1000) : 0,
+        }),
+        readMuseStatus: () => ({ usableCount: museStore.listAccounts().filter(a => a.enabled && a.essentialOk).length }),
+        readGatewayStatus: () => ({
+          gatewayEnabled: config.openaiGatewayEnabled === true,
+          gatewayPort: config.openaiGatewayPort,
+          gatewayListening,
+        }),
+        readGptStatus: () => gptEngine.getStatus(),
+      }).catch(() => null)
+      if (doctor?.checks?.length) {
+        parts.push('')
+        parts.push(`一键体检: ${doctor.summary}`)
+        for (const c of doctor.checks) {
+          const mark = c.status === 'ok' ? '✔' : c.status === 'fail' ? '✖' : c.status === 'warn' ? '▲' : 'ℹ'
+          parts.push(`  ${mark} ${c.title}: ${c.summary}`)
+        }
+      }
+
       return {
         clientFound,
         ...(clientPath ? { clientPath } : {}),
@@ -1097,6 +1159,8 @@ export async function apply(ctx, rawConfig = {}) {
         model: { type: 'string', description: '可选模型 id（默认 doubao；传 muse-image 走 Muse 生图）。' },
         aspectRatio: { type: 'string', description: '画面比例，例如 1:1、16:9、9:16、4:3、3:4。' },
         style: { type: 'string', description: '可选风格说明（如水彩、写实、赛博朋克）。' },
+        count: { type: 'integer', description: '可选批量生成张数（1~4，默认 1）。' },
+        compare: { type: 'boolean', description: 'true 时并发调用豆包 Seedream 与 Muse 同屏 A/B 对比。' },
         referenceImagePath: { type: 'string', description: '可选本地参考图片路径或 URL（图生图）。' },
         outputDir: { type: 'string', description: '可选输出目录（默认写入 ~/.dsh/doubao-signin/media）。' },
         download: { type: 'boolean', description: '是否下载落盘到本地，默认 true。' },
@@ -1132,18 +1196,23 @@ export async function apply(ctx, rawConfig = {}) {
       }
     },
     async execute(args, exec) {
-      return mediaStudio.generateImage({
+      const opts = {
         prompt: args.prompt,
         model: args.model,
         aspectRatio: args.aspectRatio,
         style: args.style,
+        count: Math.max(1, Math.min(4, Number(args.count ?? 1) || 1)),
         referenceImages: args.referenceImagePath ? [args.referenceImagePath] : [],
         outputDir: args.outputDir,
         download: args.download !== false,
         dryRun: args.dryRun === true,
         timeoutMs: args.timeoutMs ?? config.timeoutMs,
         signal: exec?.signal,
-      })
+      }
+      if (args.compare === true || String(args.model || '').trim().toLowerCase() === 'compare') {
+        return mediaStudio.compareDualEngineImage(opts)
+      }
+      return mediaStudio.generateImage(opts)
     },
   })
 
@@ -1160,6 +1229,7 @@ export async function apply(ctx, rawConfig = {}) {
         prompt: { type: 'string', description: '视频画面/动作描述（新建任务时必填）。' },
         model: { type: 'string', description: '可选模型 id（默认 doubao；传 muse-video 走 Muse 生视频）。' },
         imagePath: { type: 'string', description: '可选首帧参考图片本地路径或 URL（图生视频）。' },
+        endImagePath: { type: 'string', description: '可选尾帧参考图片本地路径或 URL（首尾帧过渡视频）。' },
         aspectRatio: { type: 'string', description: '画面比例，例如 16:9、9:16、1:1。' },
         duration: { type: 'integer', description: '可选目标秒数（如 5 / 10）。' },
         wait: { type: 'string', enum: ['grace', 'until_done', 'none'], description: '等待策略：grace（默认等待宽限时间）、until_done（等到完成）、none（立即返回 jobId）。' },
@@ -1216,6 +1286,7 @@ export async function apply(ctx, rawConfig = {}) {
         prompt: args.prompt,
         model: args.model,
         imagePath: args.imagePath,
+        endImagePath: args.endImagePath,
         aspectRatio: args.aspectRatio,
         duration: args.duration,
         wait: args.wait ?? 'grace',
@@ -1291,7 +1362,71 @@ export async function apply(ctx, rawConfig = {}) {
     },
   })
 
-  log(`已注册 doubao_chat / doubao_image / doubao_video / doubao_show_media / doubao_login / doubao_checkin / doubao_status / doubao_quota / doubao_accounts（共 9 个工具，CDP ${config.cdpPort}，默认模型 ${config.defaultModel}）`)
+  // —— doubao_vision：零成本免费视觉识图（豆包之眼，让纯文本模型免费看图/OCR/UI/报错） ——
+  ctx.tools.register({
+    name: 'doubao_vision',
+    description:
+      '零成本免费视觉识图（豆包之眼）：把单张或多张本地图片/截图发给豆包（或传 model: "muse-spark" 走 Muse）进行视觉理解，'
+      + '让纯文本 DeepSeek 模型无需任何视觉 API Key 即可看图、OCR 提取文字表格、审查 UI 布局、诊断报错截图或做多图差异对比。默认无痕运行。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        imagePath: { type: 'string', description: '单张图片绝对路径、data:image Base64 或 http(s) URL。' },
+        images: { type: 'array', items: { type: 'string' }, description: '多张图片路径/Base64/URL 列表（最多 8 张）。' },
+        prompt: { type: 'string', description: '想针对图片提问的内容或关注重点。' },
+        mode: { type: 'string', enum: ['general', 'ocr', 'ui', 'debug', 'diff', 'reverse_prompt'], description: '预设分析模式：general(通用) / ocr(文字表格) / ui(界面审查) / debug(报错诊断) / diff(多图对比) / reverse_prompt(反推提示词)。' },
+        model: { type: 'string', description: '可选模型（默认 doubao，可传 muse-spark）。' },
+        noCache: { type: 'boolean', description: 'true 时跳过 SHA-256 本地缓存强制重新分析。' },
+        dryRun: { type: 'boolean', description: 'true 时仅校验图片与模式，不发请求。' },
+        timeoutMs: { type: 'integer', description: '可选超时毫秒数。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: true,
+        properties: {
+          ok: { type: 'boolean' },
+          mode: { type: 'string' },
+          via: { type: 'string' },
+          imageCount: { type: 'integer' },
+          text: { type: 'string' },
+          summary: { type: 'string' },
+        },
+        required: ['ok', 'summary'],
+      },
+      render(_args, value) {
+        return [{ type: 'text', text: value.summary || value.text || '' }]
+      },
+    },
+    timeoutMs: config.timeoutMs + 15_000,
+    isConcurrencySafe: () => true,
+    presentCall(args) {
+      const cnt = Array.isArray(args?.images) && args.images.length ? args.images.length : (args?.imagePath ? 1 : 0)
+      return {
+        card: 'generic',
+        title: `豆包识图 (${args?.mode || 'general'}${cnt > 1 ? ` · ${cnt}图` : ''})`,
+        kind: 'other',
+        rawInput: { mode: args?.mode || 'general', imageCount: cnt, prompt: String(args?.prompt ?? '').slice(0, 120) },
+      }
+    },
+    async execute(args, exec) {
+      return analyzeVision({ engine, museEngine, defaultModel: config.defaultModel || 'doubao' }, {
+        imagePath: args.imagePath,
+        images: args.images,
+        prompt: args.prompt,
+        mode: args.mode,
+        model: args.model,
+        noCache: args.noCache === true,
+        dryRun: args.dryRun === true,
+        timeoutMs: args.timeoutMs ?? config.timeoutMs,
+        signal: exec?.signal,
+      })
+    },
+  })
+
+  log(`已注册 doubao_chat / doubao_vision / doubao_image / doubao_video / doubao_show_media / doubao_login / doubao_checkin / doubao_task / doubao_status / doubao_quota / doubao_accounts（共 11 个工具，CDP ${config.cdpPort}，默认模型 ${config.defaultModel}）`)
 
   // —— 卡片数据源：loopback 路由 ——
   const registerRoutesOn = (scoped, server) => {
@@ -1362,6 +1497,29 @@ export async function apply(ctx, rawConfig = {}) {
         circuitOpen: engine.circuit.open,
         circuitRemainingSec: engine.circuit.open ? Math.ceil(engine.circuit.remainingMs / 1000) : 0,
       }),
+      readDoctor: () => runDoctor({
+        cookieSource,
+        listAccounts: listEnabledAccounts,
+        resolveIdentity,
+        readCheckinStatus,
+        readCheckinRisk: () => readCheckinRiskSummary(),
+        readCircuit: () => ({
+          open: engine.circuit.open,
+          remainingSec: engine.circuit.open ? Math.ceil(engine.circuit.remainingMs / 1000) : 0,
+        }),
+        readMuseStatus: () => {
+          const list = museStore.listAccounts()
+          return { usableCount: list.filter(a => a.enabled && a.essentialOk).length }
+        },
+        readGatewayStatus: () => ({
+          gatewayEnabled: config.openaiGatewayEnabled === true,
+          gatewayPort: config.openaiGatewayPort,
+          gatewayListening,
+        }),
+        readGptStatus: () => gptEngine.getStatus(),
+      }),
+      readGptConfig: () => gptEngine.getStatus(),
+      saveGptConfig: body => gptEngine.saveConfig(body ?? {}),
       resetCircuit: () => {
         engine.circuit.reset()
         log('用户手动解除了风控熔断冷却')
@@ -1390,6 +1548,7 @@ export async function apply(ctx, rawConfig = {}) {
             prompt,
             model,
             imagePath: refs[0],
+            ...(body?.endImagePath || body?.endFrame ? { endImagePath: body.endImagePath || body.endFrame } : {}),
             ...(refs.length ? { referenceImages: refs } : {}),
             aspectRatio: body?.aspectRatio || undefined,
             duration: body?.duration ? Number(body.duration) : undefined,
@@ -1399,6 +1558,17 @@ export async function apply(ctx, rawConfig = {}) {
             outputDir,
           })
           return { ok: true, job }
+        }
+        if (body?.compare === true || model.toLowerCase() === 'compare') {
+          const cmp = await mediaStudio.compareDualEngineImage({
+            prompt,
+            aspectRatio: body?.aspectRatio || undefined,
+            style: body?.style || undefined,
+            negativePrompt: body?.negativePrompt || undefined,
+            referenceImages: refs,
+            outputDir,
+          })
+          return { ok: cmp.ok, compare: true, doubao: cmp.doubao, muse: cmp.muse, items: cmp.items, summary: cmp.summary }
         }
         const res = await mediaStudio.generateImage({
           prompt,
@@ -1588,6 +1758,20 @@ export async function apply(ctx, rawConfig = {}) {
       },
       pollMuseLogin: () => museLoginState,
       cancelMuseLogin: () => { museLoginState = { phase: 'idle' } },
+      analyzeVisionRoute: async body => analyzeVision(
+        { engine, museEngine, defaultModel: config.defaultModel || 'doubao' },
+        {
+          imagePath: body?.imagePath || body?.path,
+          images: body?.images,
+          image: body?.image,
+          prompt: body?.prompt ?? body?.question,
+          mode: body?.mode || 'reverse_prompt',
+          model: body?.model,
+          noCache: body?.noCache === true,
+          dryRun: body?.dryRun === true,
+          timeoutMs: config.timeoutMs,
+        },
+      ),
       startVerify: async () => {
         if (verifyTask) return verifyState
         verifyState = { phase: 'starting', message: '正在打开独立验证窗口…' }
@@ -1679,10 +1863,16 @@ export async function apply(ctx, rawConfig = {}) {
     }
   }
 
-  // —— 每日自动签到（隐身无头浏览器免客户端优先，多账号错峰，遇 710010702 自动 4 小时退避补签 1 次）——
+  // —— 每日自动签到（隐身无头浏览器免客户端优先，多账号错峰，遇 710010702/里程碑待补领自动退避重试，插件卸载自动清理定时器）——
   if (config.autoCheckin !== false) {
+    let activeCheckinTimer = null
+    let disposed = false
     const scheduleAutoCheckin = delayMs => {
-      const timer = setTimeout(() => {
+      if (disposed) return
+      if (activeCheckinTimer) clearTimeout(activeCheckinTimer)
+      activeCheckinTimer = setTimeout(() => {
+        activeCheckinTimer = null
+        if (disposed) return
         runAutoCheckin({
           delayMs: 0,
           log: m => log('自动签到: ' + m),
@@ -1696,17 +1886,76 @@ export async function apply(ctx, rawConfig = {}) {
               ? { header: accountCookieHeader(account), account }
               : await cookieSource().catch(() => ({ header: '' }))
             const r = await executePluginCheckin({ cookie, dryRun: false })
-            return { ok: r.ok === true, state: r.state ?? 'unknown', message: r.message }
+            let claimedMilestones = 0
+            let extraReward = 0
+            let pendingMilestones = Boolean(r.pendingMilestones)
+            // 签到成功/已签时顺带扫描并尝试补领已达标里程碑（若遇桌面设备限制则静默记录，不中断主签到）
+            if (r.ok && cookie?.header) {
+              try {
+                const { claimAllPendingRewards } = await import('./src/doubao-task-actions.js')
+                const batch = await claimAllPendingRewards({
+                  cookieHeader: cookie.header,
+                  ids: resolveIdentity(),
+                  includeCheckin: false,
+                })
+                claimedMilestones = Number(batch?.claimed?.length || 0)
+                extraReward = Number(batch?.totalReward || 0)
+                if (batch?.pendingMilestones && !batch.failed?.some(f => f.state === 'desktop_device_required')) {
+                  pendingMilestones = true
+                }
+              } catch { /* 里程碑补领异常不影响签到结果 */ }
+            }
+            return {
+              ok: r.ok === true,
+              state: r.state ?? 'unknown',
+              rewardAdded: Number(r.after?.reward || 0) + extraReward,
+              milestonesClaimed: claimedMilestones,
+              message: claimedMilestones
+                ? `${r.message}（顺带补领 ${claimedMilestones} 项任务/里程碑 +${extraReward} 额度）`
+                : r.message,
+              ...(pendingMilestones ? { pendingMilestones: true } : {}),
+            }
           },
-        }).then(outcome => {
-          if (outcome?.nextRetryAt && outcome.nextRetryAt > Date.now()) {
+        }).then(async outcome => {
+          if (outcome?.ran && Array.isArray(outcome.results) && outcome.results.length > 0 && !process.env.NODE_TEST_CONTEXT) {
+            const rewardAdded = outcome.results.reduce((s, x) => s + Number(x.rewardAdded || 0), 0)
+            const milestonesClaimed = outcome.results.reduce((s, x) => s + Number(x.milestonesClaimed || 0), 0)
+            const quotaSnap = await fetchQuotaSummary(AbortSignal.timeout(12_000)).catch(() => null)
+            const museUsableCount = museStore.listAccounts().filter(a => a.enabled && a.essentialOk).length
+            await notifyDailyDigest({
+              date: new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10),
+              checkinSummary: outcome.results.map(x => x.message).filter(Boolean).join('；'),
+              rewardAdded,
+              milestonesClaimed,
+              quotaTotal: quotaSnap?.ok ? quotaSnap.total : undefined,
+              museUsableCount,
+              pendingMilestones: Boolean(outcome.partialPending),
+            }, {
+              desktop: config.notifyDesktop !== false,
+              webhookUrl: config.notifyWebhookUrl,
+            }).catch(() => {})
+          }
+          if (!disposed && outcome?.nextRetryAt && outcome.nextRetryAt > Date.now()) {
             const waitMs = Math.min(Math.max(outcome.nextRetryAt - Date.now(), 60_000), 6 * 3600_000)
             scheduleAutoCheckin(waitMs)
           }
         }).catch(error => log('自动签到失败: ' + error.message))
       }, delayMs)
-      timer.unref?.()
+      activeCheckinTimer.unref?.()
     }
-    scheduleAutoCheckin(config.autoCheckinDelayMs ?? 30_000)
+    if (typeof ctx.effect === 'function') {
+      ctx.effect(() => {
+        scheduleAutoCheckin(config.autoCheckinDelayMs ?? 30_000)
+        return () => {
+          disposed = true
+          if (activeCheckinTimer) {
+            clearTimeout(activeCheckinTimer)
+            activeCheckinTimer = null
+          }
+        }
+      }, 'doubao: auto-checkin scheduler')
+    } else {
+      scheduleAutoCheckin(config.autoCheckinDelayMs ?? 30_000)
+    }
   }
 }

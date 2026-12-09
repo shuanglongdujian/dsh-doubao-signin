@@ -11,7 +11,7 @@ import { createServer } from 'node:http'
 import { timingSafeEqual, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { basename, extname, resolve, sep } from 'node:path'
-import { CREATIVE_MODELS, MODELS, isMuseModel } from './protocol.js'
+import { CREATIVE_MODELS, MODELS, isGptImageModel, isMuseModel } from './protocol.js'
 import { parseModelMode } from './doubao-engine.js'
 import { getEffectiveModels } from './discovery.js'
 import { resolveChatUsage } from './tokens.js'
@@ -19,6 +19,7 @@ import { isRefusal } from './hardening.js'
 import { defaultMediaDir, formatMediaMarkdown } from './media.js'
 import { createMediaStudio } from './media-jobs.js'
 import { renderHubDashboardHtml } from './hub-dashboard.js'
+import { analyzeVision } from './doubao-vision.js'
 
 const MAX_BODY_BYTES = 24 * 1024 * 1024
 const MAX_UPLOAD_IMAGE_BYTES = 15 * 1024 * 1024
@@ -368,6 +369,28 @@ function buildMuseChatAdapter(parsed, museEngine, studio, originHost) {
     }
   }
   return museEngine
+}
+
+function buildGptImageChatAdapter(parsed, gptEngine, studio, originHost) {
+  if (!gptEngine && !studio?.generateImage) {
+    throw new RequestError(503, 'gpt_image_not_ready', 'gpt-image 第三引擎尚未就绪，请先在设置页或 /ui 控制台配置端点。')
+  }
+  const prompt = gatewayFullUserPrompt(parsed)
+  const runImage = async opts => {
+    const res = await studio.generateImage({ model: 'gpt-image', prompt, signal: opts.signal })
+    const items = (res.items ?? []).map(it => ({ ...it, url: resolveHttpMediaUrl(originHost, it) || it.url }))
+    return { text: formatMediaMarkdown(items, { hasLeadingText: false }), media: items, notes: [] }
+  }
+  return {
+    async chatOnce(opts) {
+      return runImage(opts)
+    },
+    async *streamChat(opts) {
+      const out = await runImage(opts)
+      if (out.text) yield { type: 'text', text: out.text }
+      yield { type: 'finish', reason: 'stop', text: out.text }
+    },
+  }
 }
 
 async function handleOpenAIChat(response, parsed, engine, studio, signal, keepaliveMs = 15_000) {
@@ -748,15 +771,27 @@ async function handleImageGenerations(response, body, studio, signal, hostHeader
   }
   const refs = rawRefs.map(item => materializeReferenceInput(item, mediaRoot)).filter(Boolean)
 
-  const res = await studio.generateImage({
-    prompt,
-    ...(parsed ? { model: parsed } : {}),
-    ...(aspectRatio ? { aspectRatio } : {}),
-    ...(body.style ? { style: String(body.style) } : {}),
-    referenceImages: refs,
-    download: body.download !== false || body.response_format === 'b64_json',
-    signal,
-  })
+  const isCompare = body.compare === true || String(body?.model || '').trim().toLowerCase() === 'compare'
+  const count = Math.max(1, Math.min(4, Number(body.n ?? body.count ?? 1) || 1))
+  const res = isCompare && typeof studio.compareDualEngineImage === 'function'
+    ? await studio.compareDualEngineImage({
+        prompt,
+        ...(aspectRatio ? { aspectRatio } : {}),
+        ...(body.style ? { style: String(body.style) } : {}),
+        referenceImages: refs,
+        download: body.download !== false || body.response_format === 'b64_json',
+        signal,
+      })
+    : await studio.generateImage({
+        prompt,
+        ...(parsed ? { model: parsed } : {}),
+        ...(aspectRatio ? { aspectRatio } : {}),
+        ...(body.style ? { style: String(body.style) } : {}),
+        count,
+        referenceImages: refs,
+        download: body.download !== false || body.response_format === 'b64_json',
+        signal,
+      })
   if (!res.ok || !res.items?.length) {
     throw new RequestError(502, 'image_generation_empty', res.summary || '上游未返回生成图片。')
   }
@@ -769,6 +804,8 @@ async function handleImageGenerations(response, body, studio, signal, hostHeader
     return {
       url: resolveHttpMediaUrl(hostHeader, item),
       ...(item.localPath ? { local_path: item.localPath } : {}),
+      ...(item.engine ? { engine: item.engine } : {}),
+      ...(item.model ? { model: item.model } : {}),
       ...(b64 ? { b64_json: b64 } : {}),
       revised_prompt: prompt,
     }
@@ -791,12 +828,19 @@ async function handleVideoCreate(response, body, studio, signal, hostHeader, med
     if (s) rawImage = s.startsWith('data:image/') ? s : `data:image/png;base64,${s}`
   }
   const imagePath = rawImage ? materializeReferenceInput(rawImage, mediaRoot) : ''
+  let rawEndImage = body.end_image_url || body.end_image_path || body.end_image || body.end_frame || body.last_frame || ''
+  if (!rawEndImage && body.end_image_base64) {
+    const s = String(body.end_image_base64).trim()
+    if (s) rawEndImage = s.startsWith('data:image/') ? s : `data:image/png;base64,${s}`
+  }
+  const endImagePath = rawEndImage ? materializeReferenceInput(rawEndImage, mediaRoot) : ''
   const aspectRatio = body.aspect_ratio || aspectRatioFromSize(body.size)
   const wait = body.wait ?? (body.sync === true ? 'until_done' : body.async === true ? 'none' : 'grace')
   const job = await studio.startVideoJob({
     prompt,
     ...(parsed ? { model: parsed } : {}),
     ...(imagePath ? { imagePath } : {}),
+    ...(endImagePath ? { endImagePath } : {}),
     ...(aspectRatio ? { aspectRatio } : {}),
     ...(body.duration !== undefined ? { duration: body.duration } : {}),
     wait,
@@ -819,9 +863,11 @@ const MCP_TOOLS = [
       type: 'object',
       properties: {
         prompt: { type: 'string', description: '画面描述词。' },
-        model: { type: 'string', description: '可选模型 ID（默认豆包，可填 muse-image 走 Muse 生图）。' },
+        model: { type: 'string', description: '可选模型 ID（默认豆包，可填 muse-image 走 Muse 生图，或 gpt-image 走第三引擎生图）。' },
         aspectRatio: { type: 'string', description: '比例，如 1:1、16:9、9:16。' },
         style: { type: 'string', description: '可选风格说明。' },
+        count: { type: 'integer', description: '批量生图张数（1~4，默认 1）。' },
+        compare: { type: 'boolean', description: 'true 时并发调用 Seedream 与 Muse 双引擎同屏 A/B 对比。' },
         referenceImagePath: { type: 'string', description: '可选参考图本地路径或 URL。' },
         dryRun: { type: 'boolean', description: '预检不扣费。' },
       },
@@ -838,10 +884,27 @@ const MCP_TOOLS = [
         model: { type: 'string', description: '可选模型 ID（默认豆包，可填 muse-video 走 Muse 生视频）。' },
         jobId: { type: 'string', description: '查询或取消已有任务时的 jobId。' },
         imagePath: { type: 'string', description: '可选首帧参考图路径或 URL。' },
+        endImagePath: { type: 'string', description: '可选尾帧参考图路径或 URL（首尾帧过渡）。' },
         aspectRatio: { type: 'string', description: '比例，如 16:9、9:16、1:1。' },
         duration: { type: 'integer', description: '目标时长（秒）。' },
         wait: { type: 'string', enum: ['grace', 'until_done', 'none'] },
         cancel: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'doubao_vision',
+    description: '零成本免费视觉识图（豆包之眼）：支持单图/多图本地路径、Base64 或 URL，内置通用识图(general)、OCR文字表格提取(ocr)、UI界面审查(ui)、报错截图诊断(debug)与多图差异对比(diff)。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        imagePath: { type: 'string', description: '单张图片路径 / Base64 / URL。' },
+        images: { type: 'array', items: { type: 'string' }, description: '多张图片路径 / Base64 / URL 列表（最多 8 张）。' },
+        prompt: { type: 'string', description: '你想针对图片提问的内容。' },
+        mode: { type: 'string', enum: ['general', 'ocr', 'ui', 'debug', 'diff', 'reverse_prompt'], description: '识图预设模式（含 reverse_prompt 反推生图提示词）。' },
+        model: { type: 'string', description: '可选模型（默认 doubao，可传 muse-spark）。' },
+        noCache: { type: 'boolean', description: 'true 时跳过 SHA-256 本地缓存强制重新分析。' },
+        dryRun: { type: 'boolean', description: '预检不发请求。' },
       },
     },
   },
@@ -857,7 +920,7 @@ const MCP_TOOLS = [
   },
 ]
 
-async function handleMcpRpc(response, body, studio, signal, hubInfo) {
+async function handleMcpRpc(response, body, studio, signal, hubInfo, visionDeps) {
   const id = body?.id ?? null
   const method = body?.method
   const replyResult = result => sendJson(response, 200, { jsonrpc: '2.0', id, result })
@@ -867,7 +930,7 @@ async function handleMcpRpc(response, body, studio, signal, hubInfo) {
     return replyResult({
       protocolVersion: '2024-11-05',
       capabilities: { tools: {} },
-      serverInfo: { name: 'dsh-doubao-signin', version: '1.4.0' },
+      serverInfo: { name: 'dsh-doubao-signin', version: '1.5.0' },
     })
   }
   if (method === 'notifications/initialized') {
@@ -883,15 +946,19 @@ async function handleMcpRpc(response, body, studio, signal, hubInfo) {
     const args = body?.params?.arguments ?? {}
     let data
     if (name === 'doubao_image') {
-      data = await studio.generateImage({
+      const opts = {
         prompt: args.prompt,
         ...(args.model ? { model: args.model } : {}),
         aspectRatio: args.aspectRatio,
         style: args.style,
+        count: Math.max(1, Math.min(4, Number(args.count ?? 1) || 1)),
         referenceImages: args.referenceImagePath ? [args.referenceImagePath] : [],
         dryRun: args.dryRun === true,
         signal,
-      })
+      }
+      data = (args.compare === true || String(args.model || '').toLowerCase() === 'compare') && typeof studio.compareDualEngineImage === 'function'
+        ? await studio.compareDualEngineImage(opts)
+        : await studio.generateImage(opts)
     } else if (name === 'doubao_video') {
       if (args.cancel && args.jobId) data = studio.cancelJob(args.jobId)
       else if (args.jobId && !args.prompt) data = (await studio.resumeJob?.(args.jobId)) ?? studio.getJob(args.jobId) ?? { status: 'not_found' }
@@ -899,9 +966,21 @@ async function handleMcpRpc(response, body, studio, signal, hubInfo) {
         prompt: args.prompt,
         ...(args.model ? { model: args.model } : {}),
         imagePath: args.imagePath,
+        ...(args.endImagePath ? { endImagePath: args.endImagePath } : {}),
         aspectRatio: args.aspectRatio,
         duration: args.duration,
         wait: args.wait ?? 'grace',
+        signal,
+      })
+    } else if (name === 'doubao_vision') {
+      data = await analyzeVision(visionDeps ?? {}, {
+        imagePath: args.imagePath,
+        images: args.images,
+        prompt: args.prompt ?? args.question,
+        mode: args.mode,
+        model: args.model,
+        noCache: args.noCache === true,
+        dryRun: args.dryRun === true,
         signal,
       })
     } else if (name === 'doubao_media_jobs') {
@@ -927,6 +1006,7 @@ async function handleMcpRpc(response, body, studio, signal, hubInfo) {
 export function createOpenAIGateway({
   engine,
   museEngine,
+  gptEngine,
   mediaStudio,
   mediaOutputDir,
   key = '',
@@ -941,7 +1021,7 @@ export function createOpenAIGateway({
   if (!engine || typeof engine.streamChat !== 'function' || typeof engine.chatOnce !== 'function') {
     throw new Error('createOpenAIGateway 需要有效的 DoubaoEngine 实例')
   }
-  const studio = mediaStudio ?? createMediaStudio({ engine, museEngine })
+  const studio = mediaStudio ?? createMediaStudio({ engine, museEngine, gptEngine })
   const mediaRoot = resolve(mediaOutputDir || defaultMediaDir())
   if (!Array.isArray(modelIds) || modelIds.some(id => typeof id !== 'string' || !id.trim())) {
     throw new Error('openaiGatewayModelIds 必须是模型 ID 数组')
@@ -961,15 +1041,16 @@ export function createOpenAIGateway({
   })
   const buildHubStatus = () => {
     const models = getGatewayModels()
-    const creativeModels = [...models.keys()].filter(id => id === 'doubao-image' || id === 'doubao-video' || isMuseModel(id))
+    const creativeModels = [...models.keys()].filter(id => id === 'doubao-image' || id === 'doubao-video' || isMuseModel(id) || isGptImageModel(id))
     return {
       ok: true,
       service: 'dsh-doubao-signin',
       role: 'free-media-hub',
-      version: '1.4.0',
+      version: '1.5.0',
       totalModels: models.size,
       creativeModels,
       museAvailable: Boolean(museEngine),
+      gptImageAvailable: Boolean(gptEngine?.isReady?.()),
       authRequired: Boolean(trimmedKey),
       allowRemote: Boolean(allowRemote),
       endpoints: {
@@ -978,9 +1059,12 @@ export function createOpenAIGateway({
         anthropic: '/v1/messages',
         images: '/v1/images/generations',
         videos: '/v1/videos',
+        vision: '/v1/vision/analyze',
         media: '/v1/media/:name',
         mcp: '/mcp',
         hubStatus: '/v1/hub/status',
+        doctor: '/v1/hub/doctor',
+        gptConfig: '/v1/hub/gpt/config',
       },
       daily: studio.getDailyStats?.() ?? null,
     }
@@ -1003,8 +1087,9 @@ export function createOpenAIGateway({
         ])
         const hostOk = validHosts.has(request.headers.host)
         const origin = request.headers.origin
-        const sameOrigin = !origin || origin === 'http://' + request.headers.host
-        const crossSite = String(request.headers['sec-fetch-site'] ?? '').trim().toLowerCase() === 'cross-site'
+        const sameOrigin = !origin || (origin !== 'null' && origin === 'http://' + request.headers.host)
+        const fetchSite = String(request.headers['sec-fetch-site'] ?? '').trim().toLowerCase()
+        const crossSite = fetchSite === 'cross-site' || fetchSite === 'same-site'
         if (!hostOk || !sameOrigin || crossSite) {
           throw new RequestError(403, 'invalid_origin', '此接口只允许本机 API 客户端或同源 /ui 控制台访问。')
         }
@@ -1012,7 +1097,7 @@ export function createOpenAIGateway({
 
       const pathname = request.url?.split('?', 1)[0]
       if ((pathname === '/' || pathname === '/ui') && request.method === 'GET') {
-        const html = renderHubDashboardHtml({ version: '1.4.0', port, authRequired: Boolean(trimmedKey) })
+        const html = renderHubDashboardHtml({ version: '1.5.0', port, authRequired: Boolean(trimmedKey) })
         response.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
           'cache-control': 'no-store',
@@ -1044,6 +1129,12 @@ export function createOpenAIGateway({
 
       if (pathname === '/v1/hub/status' && request.method === 'GET') {
         sendJson(response, 200, buildHubStatus())
+      } else if (pathname === '/v1/hub/doctor' && request.method === 'GET') {
+        if (typeof hubActions.readDoctor !== 'function') {
+          sendJson(response, 200, { ok: true, summary: '当前网关实例未挂载体检处理器', checks: [] })
+        } else {
+          sendJson(response, 200, await hubActions.readDoctor())
+        }
       } else if (pathname === '/v1/hub/quota' && request.method === 'GET') {
         if (typeof hubActions.readQuota !== 'function') {
           sendJson(response, 200, { ok: false, summary: '当前网关实例未挂载额度查询处理器' })
@@ -1093,6 +1184,15 @@ export function createOpenAIGateway({
       } else if (pathname === '/v1/hub/login/cancel' && request.method === 'POST') {
         if (typeof hubActions.cancelLogin === 'function') hubActions.cancelLogin()
         sendJson(response, 200, { ok: true, phase: 'idle' })
+      } else if (pathname === '/v1/hub/gpt/config' && request.method === 'GET') {
+        sendJson(response, 200, gptEngine ? gptEngine.getStatus() : { ok: true, ready: false, enabled: false, mode: 'api', baseUrl: '', hasApiKey: false, model: 'gpt-image-1', cdpPort: 9222 })
+      } else if (pathname === '/v1/hub/gpt/config' && request.method === 'POST') {
+        if (!gptEngine) {
+          sendJson(response, 200, { ok: false, error: '当前网关实例未挂载 gpt-image 第三引擎' })
+        } else {
+          const body = await readJsonBody(request)
+          sendJson(response, 200, gptEngine.saveConfig(body ?? {}))
+        }
       } else if (pathname === '/v1/models' && request.method === 'GET') {
         sendJson(response, 200, {
           object: 'list',
@@ -1100,7 +1200,7 @@ export function createOpenAIGateway({
             id,
             object: 'model',
             created: 0,
-            owned_by: isMuseModel(id) ? 'muse' : 'doubao',
+            owned_by: isGptImageModel(id) ? 'gpt-image' : (isMuseModel(id) ? 'muse' : 'doubao'),
             name: profile.name,
             mode: profile.mode ?? 'cloud',
             context_window: profile.contextWindow,
@@ -1109,16 +1209,20 @@ export function createOpenAIGateway({
       } else if (pathname === '/v1/chat/completions' && request.method === 'POST') {
         const body = await readJsonBody(request)
         const parsed = parseOpenAIChatBody(body, allowedIds)
-        const targetEngine = isMuseModel(parsed.canonicalModel)
-          ? buildMuseChatAdapter(parsed, museEngine, studio, request.headers.host)
-          : engine
+        const targetEngine = isGptImageModel(parsed.canonicalModel)
+          ? buildGptImageChatAdapter(parsed, gptEngine, studio, request.headers.host)
+          : isMuseModel(parsed.canonicalModel)
+            ? buildMuseChatAdapter(parsed, museEngine, studio, request.headers.host)
+            : engine
         await handleOpenAIChat(response, parsed, targetEngine, studio, signal, keepaliveMs)
       } else if (pathname === '/v1/messages' && request.method === 'POST') {
         const body = await readJsonBody(request)
         const parsed = parseAnthropicBody(body, allowedIds)
-        const targetEngine = isMuseModel(parsed.canonicalModel)
-          ? buildMuseChatAdapter(parsed, museEngine, studio, request.headers.host)
-          : engine
+        const targetEngine = isGptImageModel(parsed.canonicalModel)
+          ? buildGptImageChatAdapter(parsed, gptEngine, studio, request.headers.host)
+          : isMuseModel(parsed.canonicalModel)
+            ? buildMuseChatAdapter(parsed, museEngine, studio, request.headers.host)
+            : engine
         await handleAnthropicMessages(response, parsed, targetEngine, studio, signal, keepaliveMs)
       } else if ((pathname === '/v1/images/generations' || pathname === '/v1/images/edits') && request.method === 'POST') {
         const body = await readJsonBody(request)
@@ -1158,11 +1262,37 @@ export function createOpenAIGateway({
           'cache-control': 'public, max-age=3600',
         })
         response.end(buf)
+      } else if (pathname === '/v1/vision/analyze' && request.method === 'POST') {
+        const body = await readJsonBody(request)
+        const rawList = []
+        if (Array.isArray(body?.images)) rawList.push(...body.images)
+        if (body?.image) rawList.push(body.image)
+        if (body?.image_path) rawList.push(body.image_path)
+        if (body?.image_url) rawList.push(body.image_url)
+        if (body?.image_base64) {
+          const s = String(body.image_base64).trim()
+          if (s) rawList.push(s.startsWith('data:image/') ? s : `data:image/png;base64,${s}`)
+        }
+        const materialized = rawList.map(item => (
+          typeof item === 'string' && item.startsWith('data:image/')
+            ? materializeReferenceInput(item, mediaRoot)
+            : item
+        ))
+        const result = await analyzeVision({ engine, museEngine }, {
+          images: materialized,
+          prompt: body?.prompt ?? body?.question,
+          mode: body?.mode,
+          model: body?.model,
+          noCache: body?.no_cache === true || body?.noCache === true,
+          dryRun: body?.dry_run === true || body?.dryRun === true,
+          signal,
+        })
+        sendJson(response, 200, result)
       } else if (pathname === '/mcp' && request.method === 'POST') {
         const body = await readJsonBody(request)
-        await handleMcpRpc(response, body, studio, signal, buildHubStatus)
+        await handleMcpRpc(response, body, studio, signal, buildHubStatus, { engine, museEngine })
       } else {
-        throw new RequestError(404, 'not_found', '没有这个接口。可用接口：GET /health、GET /v1/hub/status、GET /v1/models、POST /v1/chat/completions、POST /v1/messages、POST /v1/images/generations、POST /v1/videos、GET /v1/media/:name、POST /mcp。')
+        throw new RequestError(404, 'not_found', '没有这个接口。可用接口：GET /health、GET /v1/hub/status、GET /v1/models、POST /v1/chat/completions、POST /v1/messages、POST /v1/images/generations、POST /v1/videos、POST /v1/vision/analyze、GET /v1/media/:name、POST /mcp。')
       }
     } catch (error) {
       if (response.destroyed || cancel.signal.aborted) return

@@ -149,14 +149,16 @@ export function buildMuseImagePrompt({ prompt, aspectRatio, size, style, negativ
 }
 
 /**
- * 构造 Muse 文生视频 / 首帧图生视频提示词（用户指令前置，不加无用废话）。
- * @param {object} opts - `{ prompt, aspectRatio, size, duration, resolution, style, negativePrompt, hasReference }`。
+ * 构造 Muse 文生视频 / 首帧图生视频 / 首尾帧过渡视频提示词（用户指令前置，不加无用废话）。
+ * @param {object} opts - `{ prompt, aspectRatio, size, duration, resolution, style, negativePrompt, hasReference, hasEndFrame }`。
  * @returns {string} 提示词文本。
  */
-export function buildMuseVideoPrompt({ prompt, aspectRatio, size, duration, resolution, style, negativePrompt, hasReference = false } = {}) {
+export function buildMuseVideoPrompt({ prompt, aspectRatio, size, duration, resolution, style, negativePrompt, hasReference = false, hasEndFrame = false } = {}) {
   const clean = String(prompt ?? '').trim()
   const parts = [clean]
-  if (hasReference) {
+  if (hasReference && hasEndFrame) {
+    parts.push('以第一张上传参考图作为视频首帧、第二张上传参考图作为视频尾帧，丝滑过渡并保持主体一致')
+  } else if (hasReference) {
     parts.push('以上传的参考图片作为视频首帧画面延续动态动作')
   }
   const ar = String(aspectRatio ?? '').trim().toLowerCase()
@@ -627,11 +629,39 @@ export function createMuseEngine(opts = {}) {
     return { ok: false, state: lastState }
   }
 
+  /**
+   * 仅对确认属于 `muse.ai` 域名的卡死页面执行有预算的自愈刷新（绝不触碰外部页面）。
+   * 对应社区反馈的「Muse 页面无输入框 / 假死」问题，在生成前主动清理并恢复 composer。
+   */
+  async function recoverWedgedMusePage(page, budgetMs, signal) {
+    const started = Date.now()
+    const maxBudget = Math.max(4_000, Math.min(Number(budgetMs) || 18_000, 25_000))
+    const info = await page.evaluate(`(() => {
+      const href = String(window.location?.href || '');
+      const isMuse = /^https?:\\/\\/([^/]*\\.)?muse\\.ai(?:\\/|$)/i.test(href);
+      const hasTa = Boolean(document.querySelector('textarea'));
+      const txt = document.body ? (document.body.innerText || '') : '';
+      const wedged = !hasTa || txt.includes('Connecting...') || txt.includes('Still sending') || document.readyState !== 'complete';
+      return { href, isMuse, hasTa, wedged };
+    })()`, 5000).catch(() => ({ href: '', isMuse: false, hasTa: false, wedged: true }))
+
+    if (!info.isMuse) return { ok: false, skippedForeign: true }
+    if (!info.wedged) return { ok: true, recovered: false }
+
+    const navBudget = Math.max(3_000, maxBudget - (Date.now() - started))
+    await page.call('Page.navigate', { url: MUSE_THREAD_URL }, navBudget).catch(() => {})
+    const remain = Math.max(2_000, maxBudget - (Date.now() - started))
+    const ws = await waitWsReady(page, remain, signal)
+    return { ok: ws.ok, recovered: ws.ok, state: ws.state }
+  }
+
   async function ensureAccountPage(acc, signal) {
     if (pageCdp && currentAccId === acc.id) {
-      const ok = await pageCdp.evaluate('Boolean(document.querySelector("textarea"))', 5000).catch(() => false)
-      const ws = ok ? await waitWsReady(pageCdp, 8000, signal) : { ok: false }
+      const ws = await waitWsReady(pageCdp, 5000, signal)
       if (ws.ok) return pageCdp
+      // 页面假死（无 textarea 或 Connecting...）时先在预算内原地恢复，避免整页重连
+      const rec = await recoverWedgedMusePage(pageCdp, 14_000, signal).catch(() => ({ ok: false }))
+      if (rec.ok) return pageCdp
     }
     await closePage()
 
@@ -709,19 +739,22 @@ export function createMuseEngine(opts = {}) {
       return window.location.pathname !== '/thread/new' || bubbleCount > 0;
     })()`, 8000).catch(() => true)
 
-    if (needsNav) {
-      await page.call('Page.navigate', { url: MUSE_THREAD_URL }, 20_000)
-      const deadline = Date.now() + 10_000
-      while (Date.now() < deadline) {
-        const clean = await page.evaluate(
-          'document.readyState === "complete" && !!document.querySelector("textarea") && document.querySelectorAll(\'div[class*="hatch-chat-groupable-bubble"]\').length === 0',
-          5000,
-        ).catch(() => false)
-        if (clean) break
-        await sleep(100, signal)
+      if (needsNav) {
+        await page.call('Page.navigate', { url: MUSE_THREAD_URL }, 20_000)
+        const deadline = Date.now() + 10_000
+        while (Date.now() < deadline) {
+          const clean = await page.evaluate(
+            'document.readyState === "complete" && !!document.querySelector("textarea") && document.querySelectorAll(\'div[class*="hatch-chat-groupable-bubble"]\').length === 0',
+            5000,
+          ).catch(() => false)
+          if (clean) break
+          await sleep(100, signal)
+        }
+        const ready = await waitWsReady(page, 12_000, signal)
+        if (!ready.ok) {
+          await recoverWedgedMusePage(page, 12_000, signal)
+        }
       }
-      await waitWsReady(page, 12_000, signal)
-    }
   }
 
   async function scrollBottom(page) {
@@ -752,17 +785,17 @@ export function createMuseEngine(opts = {}) {
     await sleep(250, signal)
   }
 
-  async function attachReferenceImage(page, imageInput, signal) {
-    const { b64, mime } = await normalizeReferenceImage(imageInput, signal)
+  async function attachReferenceImages(page, imageInputs, signal) {
+    const list = (Array.isArray(imageInputs) ? imageInputs : [imageInputs]).filter(Boolean)
+    if (!list.length) return
     await clearAttachments(page, signal)
-    const injected = await page.evaluate(`((b64, mime) => {
+    const encoded = []
+    for (let i = 0; i < list.length; i += 1) {
+      const { b64, mime } = await normalizeReferenceImage(list[i], signal)
+      encoded.push({ b64, mime, idx: i })
+    }
+    const injected = await page.evaluate(`((items) => {
       try {
-        const bin = atob(b64);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        const blob = new Blob([bytes], { type: mime });
-        let ext = (mime.split('/')[1] || 'png').replace('jpeg', 'jpg');
-        const file = new File([blob], 'reference_image.' + ext, { type: mime });
         const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
         if (!inputs.length) return { ok: false, err: 'no-file-input' };
         const ov = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
@@ -771,15 +804,22 @@ export function createMuseEngine(opts = {}) {
         if (!input) input = inputs.find(x => !x.closest('[class*=chat-user-bubble], [class*="group/msg"]')) || inputs[0];
         if (!input.getAttribute('accept')) input.setAttribute('accept', 'image/*');
         const dt = new DataTransfer();
-        dt.items.add(file);
+        for (const it of items) {
+          const bin = atob(it.b64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          const blob = new Blob([bytes], { type: it.mime });
+          const ext = (it.mime.split('/')[1] || 'png').replace('jpeg', 'jpg');
+          dt.items.add(new File([blob], 'reference_image_' + (it.idx + 1) + '.' + ext, { type: it.mime }));
+        }
         input.files = dt.files;
         input.dispatchEvent(new Event('change', { bubbles: true }));
         input.dispatchEvent(new Event('input', { bubbles: true }));
-        return { ok: true };
+        return { ok: true, count: items.length };
       } catch (e) {
         return { ok: false, err: String(e) };
       }
-    })(${JSON.stringify(b64)}, ${JSON.stringify(mime)})`, 15_000)
+    })(${JSON.stringify(encoded)})`, 15_000)
 
     if (!injected?.ok) {
       throw new Error(`Muse 附加参考图失败（${injected?.err ?? 'unknown'}）`)
@@ -980,6 +1020,7 @@ export function createMuseEngine(opts = {}) {
           resolution,
           referenceImage,
           referenceImages,
+          hasEndFrame = false,
           outputDir,
           onProgress,
           signal,
@@ -988,7 +1029,7 @@ export function createMuseEngine(opts = {}) {
         const expect = kind === 'video' ? 'video' : 'image'
         const hasRef = Boolean(referenceImage || referenceImages?.length)
         const wirePrompt = expect === 'video'
-          ? buildMuseVideoPrompt({ prompt, aspectRatio, size, duration, resolution, style, negativePrompt, hasReference: hasRef })
+          ? buildMuseVideoPrompt({ prompt, aspectRatio, size, duration, resolution, style, negativePrompt, hasReference: hasRef, hasEndFrame: Boolean(hasEndFrame) })
           : buildMuseImagePrompt({ prompt, aspectRatio, size, style, negativePrompt, hasReference: hasRef })
         return hatchClient.generateMedia({
           kind: expect,
@@ -1012,6 +1053,8 @@ export function createMuseEngine(opts = {}) {
           negativePrompt,
           resolution,
           referenceImage,
+          referenceImages,
+          hasEndFrame = false,
           outputDir,
           onProgress,
           signal,
@@ -1021,15 +1064,18 @@ export function createMuseEngine(opts = {}) {
         const expect = kind === 'video' ? 'video' : 'image'
         const budget = timeoutMs ?? (expect === 'video' ? videoTimeoutMs : imageTimeoutMs)
         const deadline = Date.now() + budget
+        const refs = Array.isArray(referenceImages) && referenceImages.length
+          ? referenceImages.filter(Boolean)
+          : (referenceImage ? [referenceImage] : [])
         const wirePrompt = expect === 'video'
-          ? buildMuseVideoPrompt({ prompt, aspectRatio, size, duration, resolution, style, negativePrompt, hasReference: Boolean(referenceImage) })
-          : buildMuseImagePrompt({ prompt, aspectRatio, size, style, negativePrompt, hasReference: Boolean(referenceImage) })
+          ? buildMuseVideoPrompt({ prompt, aspectRatio, size, duration, resolution, style, negativePrompt, hasReference: refs.length > 0, hasEndFrame: Boolean(hasEndFrame && refs.length >= 2) })
+          : buildMuseImagePrompt({ prompt, aspectRatio, size, style, negativePrompt, hasReference: refs.length > 0 })
 
         const page = await ensureAccountPage(acc, signal)
         await resetThread(page, { forChat: false }, signal)
         await scrollBottom(page)
-        if (referenceImage) {
-          await attachReferenceImage(page, referenceImage, signal)
+        if (refs.length) {
+          await attachReferenceImages(page, refs, signal)
         } else {
           await clearAttachments(page, signal)
         }

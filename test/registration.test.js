@@ -147,13 +147,13 @@ describe('插件装载', () => {
     assert.ok(resolved.context?.contextWindow > 0)
   })
 
-  test('注册十个工具，schema 全部通过核心校验', async () => {
+  test('注册十一个工具，schema 全部通过核心校验', async () => {
     const tools = await load()
     const names = tools.map(t => t.definition.name)
     assert.deepEqual(names.sort(), [
       'doubao_accounts', 'doubao_chat', 'doubao_checkin',
       'doubao_image', 'doubao_login', 'doubao_quota',
-      'doubao_show_media', 'doubao_status', 'doubao_task', 'doubao_video',
+      'doubao_show_media', 'doubao_status', 'doubao_task', 'doubao_video', 'doubao_vision',
     ])
   })
 

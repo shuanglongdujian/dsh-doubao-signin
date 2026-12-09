@@ -31,6 +31,7 @@ import { DETAIL_PATH, CAMPAIGN_SCENE, SIGNIN_TASK, LOGIN_INVALID, COMMON_PARAMS 
 import { CdpClient, listTargets } from './checkin.js'
 import { installSystemCaCertificates } from './direct.js'
 import { browserProfileDir, findBrowser } from './login.js'
+import { sanitizeUpstreamSnippet } from './hardening.js'
 
 /** 签到接口。 */
 export const CHECKIN_PATH = '/alice/ug/campaign/landing/checkin'
@@ -46,6 +47,8 @@ export const DEFAULT_SAMANTHA_VERSION = '2.38.16'
 
 /** 默认活动页 Referer。 */
 export const CAMPAIGN_REFERER = 'https://www.doubao.com/pc/agent-explore?enter_method=fixed_entry'
+export const REWARD_CLAIM_ENDPOINT = '/alice/ug/campaign/item/reward/claim/'
+export const EVENT_REPORT_ENDPOINT = '/alice/ug/event/report'
 
 /** 单账号每日触发 710010702 的最大尝试次数（超过后本地拦截，防止加重风控）。 */
 export const MAX_RISK_ATTEMPTS_PER_DAY = 2
@@ -388,7 +391,7 @@ export async function fetchCampaignDetail({ cookieHeader, ids = {}, fetchImpl = 
     || Array.isArray(json?.data?.campaign_group?.tasks)
     || Array.isArray(json?.tasks)
   if (!json || (hasCode ? code !== 0 : !hasTaskArray)) {
-    const extra = json?.msg ? ` ${json.msg}` : (text ? ` ${text.slice(0, 100)}` : '')
+    const extra = json?.msg ? ` ${sanitizeUpstreamSnippet(json.msg, 100)}` : (text ? ` ${sanitizeUpstreamSnippet(text, 100)}` : '')
     return { ok: false, state: 'error', message: `查询签到状态失败（code=${json?.code ?? '?'}）${extra}` }
   }
   return { ok: true, json, signin: readSigninState(json) }
@@ -547,8 +550,8 @@ export async function performCheckin({
         return { ok: true, state: 'already', before, message: '今天已签到（服务端已发放）。' }
       }
       const detail = bizError
-        ? `业务错误 ${bizError.code ?? '?'}: ${bizError.message ?? ''}`
-        : `HTTP ${r?.status ?? '?'} code=${json?.code ?? '?'}: ${String(json?.msg ?? text).slice(0, 160)}`
+        ? `业务错误 ${bizError.code ?? '?'}: ${sanitizeUpstreamSnippet(bizError.message ?? '', 160)}`
+        : `HTTP ${r?.status ?? '?'} code=${json?.code ?? '?'}: ${sanitizeUpstreamSnippet(json?.msg ?? text, 160)}`
       return { ok: false, state: 'failed', before, message: `签到失败（${detail}）` }
     }
     claim = json?.data ?? {}
@@ -1131,4 +1134,416 @@ export async function smartPerformCheckin(opts = {}) {
   }
 
   return performCheckinImpl(opts)
+}
+
+/**
+ * 通过与隐身签到完全一致的无头 Edge/Chrome 官方 `bdms.js` 真签名通道，领取任务或里程碑奖励（支持单领或一次批量领完）。
+ *
+ * 实证说明：豆包 `/alice/ug/campaign/item/reward/claim/` 与签到接口同样受 `bdms.js` + `SamanthaDoubao` 签名约束；
+ * 活动页上所有里程碑（`<button data-reward-code="points_milestone_*">`）与任务卡片（`<div data-reward-code="...">`）
+ * 均可通过真实鼠标轨迹点击触发官方签名请求，零 XHR 劫持、零 `Runtime.enable`。
+ *
+ * @param {object} opts - `{ cookieHeader, ids, taskCodes, fields, fieldLabels, browserPath, port, timeoutMs, accountKey, profileDir }`。
+ * @returns {Promise<object>} `{ ok, via, claimed, skipped, failed, totalReward, pendingMilestones, message }`。
+ */
+export async function browserClaimRewardsViaHeadless({
+  cookieHeader,
+  ids = {},
+  taskCodes,
+  fields = [],
+  fieldLabels = [],
+  browserPath,
+  port = 9350,
+  timeoutMs = 45_000,
+  accountKey,
+  profileDir,
+} = {}) {
+  if (!cookieHeader) {
+    return { ok: false, state: 'no_cookie', via: 'headless_browser', claimed: [], skipped: [], failed: [], totalReward: 0, message: '没有豆包登录凭据，先扫码登录。' }
+  }
+  const exe = browserPath || findBrowser()
+  if (!exe) {
+    return { ok: false, state: 'no_browser', via: 'headless_browser', claimed: [], skipped: [], failed: [], totalReward: 0, message: '本机未找到 Chrome 或 Edge，无法启动无头浏览器领奖。' }
+  }
+
+  const uid = extractCookieValue(cookieHeader, 'uid_tt') || extractCookieValue(cookieHeader, 'uid_tt_ss')
+  const acctKey = normalizeRiskAccountKey(accountKey, uid)
+  const primaryProfile = profileDir || resolveCheckinProfileDir(acctKey, { preferSharedDefault: true })
+
+  let launched = await launchStealthCdp(exe, port, primaryProfile, Math.min(timeoutMs, 10_000))
+  if (!launched && !profileDir) {
+    launched = await tryAttachRunningRelayTab(9334)
+  }
+  if (!launched && !profileDir) {
+    const dedicated = resolveCheckinProfileDir(acctKey, { preferSharedDefault: false })
+    if (dedicated !== primaryProfile) {
+      launched = await launchStealthCdp(exe, port + 1, dedicated, Math.min(timeoutMs, 12_000))
+    }
+  }
+  if (!launched) {
+    return { ok: false, state: 'error', via: 'headless_browser', claimed: [], skipped: [], failed: [], totalReward: 0, message: '无头浏览器启动超时，未能建立调试连接。' }
+  }
+
+  const { child, target, closeTab } = launched
+  let cdp = null
+  try {
+    cdp = new CdpClient(target.webSocketDebuggerUrl)
+    await cdp.connect()
+
+    const ver = await cdp.call('Browser.getVersion').catch(() => ({}))
+    const uaOverride = buildMatchedSamanthaOverride(ver?.userAgent, ids?.clientVersion)
+
+    await cdp.call('Network.enable')
+    await cdp.call('Page.enable')
+    await cdp.call('Emulation.setUserAgentOverride', uaOverride)
+
+    const pendingReqs = new Map()
+    const capturedClaims = []
+    const capturedReports = []
+    cdp.onEvent('Network.requestWillBeSent', params => {
+      const url = String(params?.request?.url || '')
+      if (url.includes(REWARD_CLAIM_ENDPOINT)) {
+        pendingReqs.set(params.requestId, { kind: 'claim', url, status: 0 })
+      } else if (url.includes(EVENT_REPORT_ENDPOINT)) {
+        pendingReqs.set(params.requestId, { kind: 'report', url, status: 0 })
+      }
+    })
+    cdp.onEvent('Network.responseReceived', params => {
+      const rec = pendingReqs.get(params.requestId)
+      if (rec) rec.status = Number(params?.response?.status || 0)
+    })
+    cdp.onEvent('Network.loadingFinished', async params => {
+      const rec = pendingReqs.get(params.requestId)
+      if (!rec) return
+      try {
+        const body = await cdp.call('Network.getResponseBody', { requestId: params.requestId }, 5_000)
+        const text = body?.base64Encoded
+          ? Buffer.from(body.body, 'base64').toString('utf8')
+          : String(body?.body || '')
+        const entry = { status: rec.status, text: text.slice(0, 2500), at: Date.now() }
+        if (rec.kind === 'claim') capturedClaims.push(entry)
+        else capturedReports.push(entry)
+      } catch { /* ignore */ }
+    })
+
+    for (const { name, value } of filterAuthCookiesForProfile(cookieHeader)) {
+      await cdp.call('Network.setCookie', {
+        name,
+        value,
+        domain: '.doubao.com',
+        path: '/',
+        secure: true,
+      }).catch(() => {})
+    }
+
+    // 若存在已缓存/已探测到的豆包桌面端注册 deviceId，提前写入 localStorage 供官方 uniParamsManager 读取
+    if (ids?.deviceId) {
+      await cdp.call('Page.addScriptToEvaluateOnNewDocument', {
+        source: `try { localStorage.setItem('client_device_info', JSON.stringify({ deviceId: ${JSON.stringify(String(ids.deviceId))}, ugUtmSource: '' })); } catch {}`,
+      }).catch(() => {})
+    }
+
+    await cdp.call('Page.navigate', { url: CAMPAIGN_REFERER })
+    const readyDeadline = Date.now() + Math.min(20_000, Math.max(12_000, timeoutMs - 10_000))
+    let pageReady = false
+    let moveStep = 0
+    while (Date.now() < readyDeadline) {
+      await sleep(650)
+      moveStep++
+      await cdp.call('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: 210 + (moveStep * 43) % 520,
+        y: 165 + (moveStep * 29) % 320,
+      }).catch(() => {})
+      const res = await cdp.call('Runtime.evaluate', {
+        returnByValue: true,
+        expression: `(() => {
+          const text = (document.body?.innerText || '').trim();
+          const nodes = document.querySelectorAll('[data-reward-code]');
+          if (nodes.length > 0) return JSON.stringify({ ready: true, count: nodes.length });
+          return JSON.stringify({
+            ready: false,
+            regionBan: location.pathname.includes('region-ban'),
+            clientOnly: text.includes('仅支持在豆包电脑版参与'),
+          });
+        })()`,
+      }).catch(() => null)
+      const parsed = res?.result?.value ? JSON.parse(res.result.value) : null
+      if (parsed?.ready) { pageReady = true; break }
+      if (parsed?.regionBan) {
+        return { ok: false, state: 'error', via: 'headless_browser', claimed: [], skipped: [], failed: [], totalReward: 0, message: '无头浏览器被豆包地区限制拦截（请关闭全局海外代理后重试）。' }
+      }
+      if (parsed?.clientOnly) {
+        return { ok: false, state: 'client_only', via: 'headless_browser', claimed: [], skipped: [], failed: [], totalReward: 0, message: '活动页提示仅支持在豆包电脑版参与。' }
+      }
+    }
+
+    if (!pageReady) {
+      return { ok: false, state: 'error', via: 'headless_browser', claimed: [], skipped: [], failed: [], totalReward: 0, message: '无头浏览器等待任务活动页加载超时。' }
+    }
+
+    await sleep(650)
+
+    const clickAt = async (fromX, fromY, toX, toY) => {
+      const trail = buildHumanMouseTrail(fromX, fromY, toX, toY, 7)
+      for (const pt of trail) {
+        await cdp.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y })
+        await sleep(45)
+      }
+      await sleep(100)
+      await cdp.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: toX, y: toY, button: 'left', clickCount: 1 })
+      await sleep(70)
+      await cdp.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: toX, y: toY, button: 'left', clickCount: 1 })
+    }
+
+    let targets = Array.isArray(taskCodes) && taskCodes.length
+      ? taskCodes.map(c => String(c || '').trim()).filter(Boolean)
+      : []
+
+    if (!targets.length) {
+      const scanRes = await cdp.call('Runtime.evaluate', {
+        returnByValue: true,
+        expression: `(() => {
+          const out = [];
+          for (const el of document.querySelectorAll('[data-reward-code]')) {
+            const code = el.getAttribute('data-reward-code') || '';
+            if (!code || code === 'daily_signin' || code === 'c2b_guide') continue;
+            if (el.tagName === 'BUTTON') {
+              const cls = String(el.className || '');
+              const disabled = el.disabled || el.getAttribute('aria-disabled') === 'true';
+              if (!disabled && /available/i.test(cls)) out.push(code);
+              continue;
+            }
+            const btn = [...el.querySelectorAll('button, [role="button"]')].find(b =>
+              /领奖励|领取/.test(b.innerText || '') && !b.disabled && b.getAttribute('aria-disabled') !== 'true'
+            );
+            if (btn) out.push(code);
+          }
+          return JSON.stringify(out);
+        })()`,
+      }).catch(() => null)
+      targets = scanRes?.result?.value ? JSON.parse(scanRes.result.value) : []
+    }
+
+    if (!targets.length) {
+      return {
+        ok: true,
+        state: 'nothing_to_claim',
+        via: 'headless_browser',
+        claimed: [],
+        skipped: [],
+        failed: [],
+        totalReward: 0,
+        pendingMilestones: false,
+        message: '当前活动页没有待领取的任务或里程碑奖励。',
+      }
+    }
+
+    const claimed = []
+    const skipped = []
+    const failed = []
+    let totalReward = 0
+    let cursorX = 260
+    let cursorY = 195
+
+    for (const code of targets) {
+      if (code === 'c2b_guide') {
+        skipped.push({ code, state: 'external_guide', message: '企业微信认证引导任务需在活动页手动完成' })
+        continue
+      }
+
+      const inspectTarget = async () => {
+        const res = await cdp.call('Runtime.evaluate', {
+          returnByValue: true,
+          expression: `((targetCode) => {
+            const el = document.querySelector('[data-reward-code="' + targetCode.replace(/"/g, '') + '"]');
+            if (!el) return JSON.stringify({ found: false });
+            el.scrollIntoView({ block: 'center', inline: 'center' });
+            if (el.tagName === 'BUTTON') {
+              const cls = String(el.className || '');
+              const disabled = el.disabled || el.getAttribute('aria-disabled') === 'true';
+              const r = el.getBoundingClientRect();
+              return JSON.stringify({
+                found: true,
+                isMilestone: true,
+                available: !disabled && /available/i.test(cls),
+                claimed: /claimed|rewarded|done/i.test(cls),
+                disabled,
+                cls,
+                x: r.left + r.width / 2,
+                y: r.top + r.height / 2,
+                label: (el.innerText || targetCode).trim(),
+              });
+            }
+            const btns = [...el.querySelectorAll('button, [role="button"]')];
+            const btn = btns.find(b => !b.disabled && b.getAttribute('aria-disabled') !== 'true') || btns[0] || null;
+            const rewarded = Boolean(el.querySelector('[class*="rewarded"], [class*="claimed"]')) || (!btn && /已领|已完成/.test(el.innerText || ''));
+            if (!btn) {
+              return JSON.stringify({ found: true, isMilestone: false, available: false, claimed: rewarded, label: '' });
+            }
+            btn.scrollIntoView({ block: 'center', inline: 'center' });
+            const r = btn.getBoundingClientRect();
+            const label = (btn.innerText || '').trim();
+            return JSON.stringify({
+              found: true,
+              isMilestone: false,
+              available: /领奖励|领取/.test(label) && !btn.disabled,
+              needsAction: /去完成|去选择|选择/.test(label) && !btn.disabled,
+              claimed: rewarded || /已领|已完成/.test(label),
+              disabled: Boolean(btn.disabled || btn.getAttribute('aria-disabled') === 'true'),
+              x: r.left + r.width / 2,
+              y: r.top + r.height / 2,
+              label,
+            });
+          })(${JSON.stringify(code)})`,
+        }).catch(() => null)
+        return res?.result?.value ? JSON.parse(res.result.value) : { found: false }
+      }
+
+      let info = await inspectTarget()
+      if (!info.found) {
+        skipped.push({ code, state: 'not_found', message: `活动页未找到任务卡片 ${code}` })
+        continue
+      }
+      if (info.claimed) {
+        skipped.push({ code, state: 'already_claimed', message: `${code} 奖励已领取` })
+        continue
+      }
+
+      if (code === 'select_work_fields' && info.needsAction && !info.available) {
+        const prevRepLen = capturedReports.length
+        await clickAt(cursorX, cursorY, info.x, info.y)
+        cursorX = info.x
+        cursorY = info.y
+        await sleep(900)
+        const wantedLabels = fieldLabels.length
+          ? fieldLabels
+          : (fields.length ? fields : ['办公', '研发运维'])
+        await cdp.call('Runtime.evaluate', {
+          returnByValue: true,
+          expression: `((wanted) => {
+            const modal = document.querySelector('[role="dialog"], [class*="modal" i], [class*="Modal"]');
+            if (!modal) return JSON.stringify({ ok: false, reason: 'no-modal' });
+            const opts = [...modal.querySelectorAll('button, [role="button"], [class*="item"], [class*="tag"], label, div')]
+              .filter(el => {
+                const t = (el.innerText || '').trim();
+                return t && t.length <= 12 && el.children.length === 0;
+              });
+            let clicked = 0;
+            for (const el of opts) {
+              const t = (el.innerText || '').trim();
+              if (wanted.some(w => t === w || t.includes(w))) {
+                el.click();
+                clicked++;
+              }
+            }
+            if (clicked === 0 && opts[0]) { opts[0].click(); clicked = 1; }
+            const confirmBtn = [...modal.querySelectorAll('button, [role="button"]')].find(b =>
+              /确认|确定|提交|保存|完成/.test((b.innerText || '').trim()) && !b.disabled
+            );
+            if (confirmBtn) confirmBtn.click();
+            return JSON.stringify({ ok: Boolean(confirmBtn), clicked });
+          })(${JSON.stringify(wantedLabels)})`,
+        }).catch(() => null)
+        const repDeadline = Date.now() + 6_000
+        while (Date.now() < repDeadline && capturedReports.length === prevRepLen) {
+          await sleep(300)
+        }
+        await sleep(800)
+        info = await inspectTarget()
+      }
+
+      if (!info.available) {
+        skipped.push({ code, state: 'not_ready', message: `${code} 当前暂不可领取（${info.label || '未达条件'}）` })
+        continue
+      }
+
+      const prevClaimLen = capturedClaims.length
+      await clickAt(cursorX, cursorY, info.x, info.y)
+      cursorX = info.x
+      cursorY = info.y
+
+      const claimDeadline = Date.now() + 7_500
+      while (Date.now() < claimDeadline && capturedClaims.length === prevClaimLen) {
+        await sleep(300)
+      }
+
+      const respEntry = capturedClaims.length > prevClaimLen ? capturedClaims[capturedClaims.length - 1] : null
+      let json = null
+      if (respEntry?.text) {
+        try { json = JSON.parse(respEntry.text) } catch {}
+      }
+      const respCode = Number(json?.code)
+      const bizError = json?.data?.biz_error
+
+      if (respCode === RISK_BLOCKED_CODE) {
+        failed.push({ code, state: 'risk_blocked', codeNum: RISK_BLOCKED_CODE, message: `${code} 触发风控拦截（710010702）` })
+      } else if (respCode === LOGIN_INVALID) {
+        failed.push({ code, state: 'unlogged', message: '豆包登录已过期（Cookie 失效）' })
+        break
+      } else if (json && respCode === 0 && !bizError) {
+        const reward = Number(json?.data?.reward_amount ?? json?.data?.amount ?? 0)
+        totalReward += reward
+        claimed.push({ code, ok: true, reward, message: `已领取 ${code}${reward ? ` +${reward} 额度` : ''}` })
+      } else if (bizError) {
+        const isDesktopGated = Number(bizError.code) === 2 && !ids?.desktopRegistered
+        const hint = isDesktopGated
+          ? '（豆包后端对任务/里程碑领奖接口校验已注册桌面端 device_id，与免客户端每日签到不同；曾登录过豆包电脑版并缓存设备指纹后即可免客户端直领）'
+          : ''
+        failed.push({
+          code,
+          state: isDesktopGated ? 'desktop_device_required' : 'biz_error',
+          bizErrorCode: bizError.code,
+          message: `${code} 领奖被拒（${bizError.code ?? '?'}: ${bizError.message ?? ''}）${hint}`,
+        })
+      } else {
+        await sleep(600)
+        const afterInfo = await inspectTarget()
+        if (afterInfo.claimed || !afterInfo.available) {
+          claimed.push({ code, ok: true, reward: 0, message: `已领取 ${code}（页面已确认）` })
+        } else {
+          failed.push({ code, state: 'unconfirmed', message: `${code} 已点击但未收到领奖确认` })
+        }
+      }
+
+      await sleep(850)
+    }
+
+    const pendingMilestones = failed.some(f => f.code.startsWith('points_milestone'))
+      || skipped.some(s => s.code.startsWith('points_milestone') && s.state === 'not_ready')
+    const ok = claimed.length > 0 || (failed.length === 0 && skipped.every(s => s.state === 'already_claimed'))
+    const summaryParts = []
+    if (claimed.length) summaryParts.push(`成功领取 ${claimed.length} 项${totalReward ? `（共 +${totalReward} 额度）` : ''}`)
+    if (skipped.length) summaryParts.push(`跳过 ${skipped.length} 项`)
+    if (failed.length) summaryParts.push(`失败 ${failed.length} 项（${failed.map(f => f.message).join('；')}）`)
+
+    return {
+      ok,
+      state: claimed.length ? 'claimed' : (failed.length ? failed[0].state : (skipped[0]?.state || 'skipped')),
+      via: 'headless_browser',
+      claimed,
+      skipped,
+      failed,
+      totalReward,
+      pendingMilestones,
+      message: summaryParts.join('，') || '未执行任何领奖操作。',
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      state: 'error',
+      via: 'headless_browser',
+      claimed: [],
+      skipped: [],
+      failed: [],
+      totalReward: 0,
+      message: `无头浏览器领奖失败: ${error.message}`,
+    }
+  } finally {
+    try { cdp?.close() } catch {}
+    if (typeof closeTab === 'function') {
+      try { await closeTab() } catch {}
+    }
+    try { child?.kill() } catch {}
+  }
 }

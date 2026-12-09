@@ -40,8 +40,9 @@
 ```
 
 暴露工具清单：
-- `doubao_image`：Seedream / `muse-image` 文生图、参考图改图、自动无水印落盘
-- `doubao_video`：Seedance / `muse-video` 文生视频、首帧图生视频、按 `jobId` 续查/取消（绝不重复扣费）
+- `doubao_vision`：零成本「豆包之眼」免费识图（OCR / UI 审查 / 报错诊断 / 多图对比 / 反推提示词，带 SHA-256 缓存）
+- `doubao_image`：Seedream / `muse-image` / `gpt-image` 文生图、参考图改图、批量与多引擎对比、自动无水印落盘
+- `doubao_video`：Seedance / `muse-video` 文生视频、首帧/首尾帧图生视频、无水印直链落盘、按 `jobId` 续查/取消
 - `doubao_media_jobs`：查看任务队列与今日生图/生视频统计
 - `doubao_hub_status`：检查中台就绪状态与可用创作模型
 
@@ -49,6 +50,7 @@
 
 - Endpoint：`http://127.0.0.1:8793/mcp`（POST JSON-RPC 2.0）
 - 状态自检：`GET http://127.0.0.1:8793/v1/hub/status`
+- 一键体检：`GET http://127.0.0.1:8793/v1/hub/doctor`（或终端执行 `npm run doctor`）
 
 ---
 

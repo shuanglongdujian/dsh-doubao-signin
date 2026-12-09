@@ -110,3 +110,85 @@ export async function notifyMediaEvent(event, opts = {}) {
 
   return { desktopSent, webhookSent }
 }
+
+/**
+ * 按 Webhook URL 自动构造适配飞书 / 钉钉 / 企业微信 / Telegram / 通用 JSON 的日报消息载荷。
+ * @param {string} webhookUrl - 目标 Webhook URL。
+ * @param {string} title - 日报标题。
+ * @param {string} body - 日报正文。
+ * @param {object} meta - 结构化字段。
+ * @returns {object} 请求体 JSON。
+ */
+export function buildWebhookPayload(webhookUrl, title, body, meta = {}) {
+  const url = String(webhookUrl || '').toLowerCase()
+  const text = `${title}\n${body}`
+  if (url.includes('open.feishu.cn') || url.includes('open.larksuite.com')) {
+    return { msg_type: 'text', content: { text } }
+  }
+  if (url.includes('oapi.dingtalk.com')) {
+    return { msgtype: 'text', text: { content: text } }
+  }
+  if (url.includes('qyapi.weixin.qq.com')) {
+    return { msgtype: 'text', text: { content: text } }
+  }
+  if (url.includes('api.telegram.org')) {
+    return { text }
+  }
+  return {
+    event: meta.event || 'doubao_daily_digest',
+    title,
+    text,
+    ...meta,
+  }
+}
+
+/**
+ * 发送每日签到 + 里程碑领取 + 剩余额度日报通知（本机桌面弹窗 + 自动识别飞书/钉钉/企业微信/Telegram/通用 Webhook）。
+ * @param {object} digest - `{ date, checkinSummary, rewardAdded, milestonesClaimed, quotaTotal, museUsableCount, pendingMilestones }`。
+ * @param {object} [opts] - `{ desktop, webhookUrl, fetchImpl, spawnImpl, platform }`。
+ * @returns {Promise<{desktopSent: boolean, webhookSent: boolean, title: string, body: string}>} 发送状态。
+ */
+export async function notifyDailyDigest(digest = {}, opts = {}) {
+  const parts = []
+  if (digest.checkinSummary) parts.push(String(digest.checkinSummary))
+  if (Number(digest.rewardAdded) > 0) parts.push(`今日实得 +${Number(digest.rewardAdded)} 额度`)
+  if (Number(digest.milestonesClaimed) > 0) parts.push(`已自动补领 ${Number(digest.milestonesClaimed)} 项任务/里程碑`)
+  if (Number.isFinite(Number(digest.quotaTotal))) parts.push(`当前豆包余量 ${Number(digest.quotaTotal).toLocaleString('en-US')}`)
+  if (Number(digest.museUsableCount) > 0) parts.push(`Muse 可用 ${Number(digest.museUsableCount)} 号`)
+  if (digest.pendingMilestones) parts.push('尚有未领里程碑，稍后自动补领')
+
+  const title = `豆包每日签到与额度日报${digest.date ? ` (${digest.date})` : ''}`
+  const body = parts.join(' · ') || '已完成今日自动签到检查'
+
+  const desktopSent = opts.desktop === true
+    ? sendDesktopToast(title, body, { platform: opts.platform, spawnImpl: opts.spawnImpl })
+    : false
+
+  let webhookSent = false
+  const webhookUrl = String(opts.webhookUrl ?? '').trim()
+  if (/^https?:\/\//i.test(webhookUrl)) {
+    try {
+      const fetchImpl = opts.fetchImpl ?? fetch
+      const payload = buildWebhookPayload(webhookUrl, title, body, {
+        event: 'doubao_daily_digest',
+        date: digest.date,
+        rewardAdded: Number(digest.rewardAdded || 0),
+        milestonesClaimed: Number(digest.milestonesClaimed || 0),
+        quotaTotal: Number.isFinite(Number(digest.quotaTotal)) ? Number(digest.quotaTotal) : undefined,
+        museUsableCount: Number(digest.museUsableCount || 0),
+        pendingMilestones: Boolean(digest.pendingMilestones),
+      })
+      const res = await fetchImpl(webhookUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(8_000),
+      })
+      webhookSent = Boolean(res?.ok)
+    } catch {
+      webhookSent = false
+    }
+  }
+
+  return { desktopSent, webhookSent, title, body }
+}

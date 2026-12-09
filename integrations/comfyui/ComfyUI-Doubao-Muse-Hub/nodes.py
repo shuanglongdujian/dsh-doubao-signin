@@ -145,7 +145,7 @@ class DoubaoMuseImageGen:
         return {
             "required": {
                 "prompt": ("STRING", {"default": "", "multiline": True}),
-                "model": (["doubao-image", "muse-image"], {"default": "doubao-image"}),
+                "model": (["doubao-image", "muse-image", "gpt-image", "compare"], {"default": "doubao-image"}),
                 "aspect_ratio": (["1:1", "16:9", "9:16", "4:3", "3:4"], {"default": "16:9"}),
             },
             "optional": {
@@ -238,6 +238,7 @@ class DoubaoMuseVideoGen:
             },
             "optional": {
                 "first_frame": ("IMAGE",),
+                "end_frame": ("IMAGE",),
                 "hub_config": ("HUB_CONFIG",),
             },
         }
@@ -256,6 +257,7 @@ class DoubaoMuseVideoGen:
         poll_interval_sec: int,
         max_wait_sec: int,
         first_frame: Optional[torch.Tensor] = None,
+        end_frame: Optional[torch.Tensor] = None,
         hub_config: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, str, str]:
         base_url, api_key, timeout_sec = _normalize_hub_config(hub_config)
@@ -268,6 +270,8 @@ class DoubaoMuseVideoGen:
         }
         if first_frame is not None:
             body["image"] = _tensor_to_data_uri(first_frame)
+        if end_frame is not None:
+            body["end_image"] = _tensor_to_data_uri(end_frame)
 
         _, job = _http_json(
             f"{base_url}/v1/videos",
@@ -360,11 +364,64 @@ class DoubaoMusePromptEnhance:
         return (text or rough_prompt,)
 
 
+class DoubaoMuseVisionAnalyze:
+    """Zero-cost image understanding / OCR / reverse-prompt via Doubao Vision or Muse."""
+
+    @classmethod
+    def INPUT_TYPES(cls) -> Dict[str, Any]:
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "mode": (["general", "ocr", "ui", "debug", "diff"], {"default": "general"}),
+                "prompt": ("STRING", {"default": "请详细描述这张图片的主体、构图、光线与风格，并给出一句可直接用于复刻生图的中文提示词。", "multiline": True}),
+                "model": (["doubao", "doubao-2.1-pro", "muse-spark"], {"default": "doubao"}),
+            },
+            "optional": {
+                "image_2": ("IMAGE",),
+                "hub_config": ("HUB_CONFIG",),
+            },
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("analysis_text",)
+    FUNCTION = "analyze"
+    CATEGORY = CATEGORY
+
+    def analyze(
+        self,
+        image: torch.Tensor,
+        mode: str,
+        prompt: str,
+        model: str,
+        image_2: Optional[torch.Tensor] = None,
+        hub_config: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[str]:
+        base_url, api_key, timeout_sec = _normalize_hub_config(hub_config)
+        imgs = [_tensor_to_data_uri(image)]
+        if image_2 is not None:
+            imgs.append(_tensor_to_data_uri(image_2))
+        _, resp = _http_json(
+            f"{base_url}/v1/vision/analyze",
+            method="POST",
+            payload={
+                "images": imgs,
+                "mode": mode,
+                "prompt": prompt,
+                "model": model,
+            },
+            api_key=api_key,
+            timeout_sec=timeout_sec,
+        )
+        text = str(resp.get("text") or resp.get("summary") or "").strip()
+        return (text,)
+
+
 NODE_CLASS_MAPPINGS = {
     "DoubaoMuseHubConfig": DoubaoMuseHubConfig,
     "DoubaoMuseImageGen": DoubaoMuseImageGen,
     "DoubaoMuseVideoGen": DoubaoMuseVideoGen,
     "DoubaoMusePromptEnhance": DoubaoMusePromptEnhance,
+    "DoubaoMuseVisionAnalyze": DoubaoMuseVisionAnalyze,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -372,4 +429,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "DoubaoMuseImageGen": "Doubao / Muse Image Gen (Seedream)",
     "DoubaoMuseVideoGen": "Doubao / Muse Video Gen (Seedance)",
     "DoubaoMusePromptEnhance": "Doubao / Muse Prompt Director",
+    "DoubaoMuseVisionAnalyze": "Doubao / Muse Vision & Reverse Prompt",
 }

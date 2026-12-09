@@ -20,8 +20,11 @@ export function readTasks(detail) {
     : (Array.isArray(data?.campaign_group?.tasks) ? data.campaign_group.tasks : [])
   return tasks.map(t => {
     const dc = t?.daily_checkin ?? {}
+    const wf = t?.campaign_task_data?.work_field_selection ?? {}
+    const code = t?.campaign_code ?? t?.task_kind ?? ''
     return {
-      code: t?.campaign_code ?? t?.task_kind ?? '',
+      code,
+      campaignGroupCode: t?.campaign_group_code ?? 'pc_incentive_task_mvp_v3',
       title: t?.title ?? '',
       subtitle: t?.subtitle ?? '',
       kind: t?.task_kind ?? '',
@@ -31,7 +34,9 @@ export function readTasks(detail) {
       days: Number(dc.continuous_days ?? 0),
       reward: Number(dc.reward?.reward_amount ?? t?.reward_summaries?.[0]?.reward_amount ?? 0),
       taskId: t?.task_id ? String(t.task_id) : '',
-      options: t?.campaign_task_data?.work_field_selection?.options ?? [],
+      options: wf.options ?? [],
+      selectedIds: Array.isArray(wf.selected_ids) ? wf.selected_ids : [],
+      externalOnly: code === 'c2b_guide',
     }
   })
 }

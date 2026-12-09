@@ -16,8 +16,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path'
-import { isMuseModel } from './protocol.js'
-import { defaultMediaDir, detectMediaExtension, downloadMediaToLocal, mediaKindForPath } from './media.js'
+import { isGptImageModel, isMuseModel } from './protocol.js'
+import { defaultMediaDir, detectMediaExtension, downloadMediaToLocal, fetchVideoNoWatermarkUrl, mediaKindForPath } from './media.js'
 
 const MAX_JOBS = 2000
 const MAX_ASSETS = 100
@@ -57,14 +57,18 @@ export function buildImagePromptText({ prompt, aspectRatio, style, negativePromp
 }
 
 /**
- * 构造豆包视频生成提示词（兼容文生视频与首帧图生视频）。
- * @param {object} opts - `{ prompt, aspectRatio, duration, hasReferenceImage, style, negativePrompt }`。
+ * 构造豆包视频生成提示词（兼容文生视频、首帧图生视频与首尾帧过渡视频）。
+ * @param {object} opts - `{ prompt, aspectRatio, duration, hasReferenceImage, hasEndFrame, style, negativePrompt }`。
  * @returns {string} 规范化视频生成文本。
  */
-export function buildVideoPromptText({ prompt, aspectRatio, duration, hasReferenceImage, style, negativePrompt } = {}) {
+export function buildVideoPromptText({ prompt, aspectRatio, duration, hasReferenceImage, hasEndFrame = false, style, negativePrompt } = {}) {
   const base = String(prompt ?? '').trim()
   const extras = []
-  if (hasReferenceImage) extras.push('以上传参考图片作为首帧画面并保持主体外观与场景一致')
+  if (hasReferenceImage && hasEndFrame) {
+    extras.push('以第一张上传参考图作为视频首帧、第二张上传参考图作为视频尾帧，平滑自然完成首尾帧过渡并保持主体与场景连贯一致')
+  } else if (hasReferenceImage) {
+    extras.push('以上传参考图片作为首帧画面并保持主体外观与场景一致')
+  }
   if (aspectRatio) extras.push(`画面比例 ${aspectRatio}`)
   if (Number.isFinite(Number(duration)) && Number(duration) > 0) extras.push(`时长约 ${Number(duration)} 秒`)
   if (style) extras.push(`风格：${style}`)
@@ -96,7 +100,9 @@ export function createMediaStudio(deps = {}) {
   const {
     engine,
     museEngine,
+    gptEngine,
     downloadMedia = downloadMediaToLocal,
+    resolveVideoNoWatermark = fetchVideoNoWatermarkUrl,
     checkQuota,
     checkConversationMedia,
     resolveCookie = async () => ({ header: '' }),
@@ -281,6 +287,7 @@ export function createMediaStudio(deps = {}) {
     ...(job.aspectRatio ? { aspect_ratio: job.aspectRatio } : {}),
     ...(job.duration ? { duration: job.duration } : {}),
     ...(job.hasReferenceImage ? { has_reference_image: true, reference_count: job.referenceCount ?? 1 } : {}),
+    ...(job.hasEndFrame ? { has_end_frame: true } : {}),
     ...(job.via ? { via: job.via } : {}),
     ...(job.conversationId ? { conversation_id: job.conversationId } : {}),
     created_at: Math.floor(job.createdAt / 1000),
@@ -315,9 +322,23 @@ export function createMediaStudio(deps = {}) {
     const out = []
     for (const item of rawItems) {
       const targetKind = item.kind || expectedKind
+      let targetUrl = item.url
+      let watermarkRemoved = false
+      // 豆包视频默认尝试走 /creativity/resource/get_without_watermark ({ vid: [vid] }) 换取真正无水印直链
+      if (targetKind === 'video' && config.removeVideoWatermark !== false && item.vid && cookieRes?.header) {
+        const nowm = await resolveVideoNoWatermark(item.vid, {
+          cookieHeader: cookieRes.header,
+          fetchImpl,
+          signal,
+        }).catch(() => null)
+        if (nowm?.url) {
+          targetUrl = nowm.url
+          watermarkRemoved = true
+        }
+      }
       let saved = null
       try {
-        saved = await downloadMedia(item.url, {
+        saved = await downloadMedia(targetUrl, {
           outputDir: outputDir || config.mediaOutputDir || defaultMediaDir(),
           prefix: prefix || (targetKind === 'video' ? 'doubao-video' : 'doubao-image'),
           expectedKind: targetKind,
@@ -325,11 +346,26 @@ export function createMediaStudio(deps = {}) {
           signal,
         })
       } catch {
-        // 远端下载失败时仍保留远端 URL，不丢失产物
+        // 无水印直链下载失败时回退原流一次，确保不丢失已出片产物
+        if (watermarkRemoved && targetUrl !== item.url) {
+          watermarkRemoved = false
+          targetUrl = item.url
+          try {
+            saved = await downloadMedia(targetUrl, {
+              outputDir: outputDir || config.mediaOutputDir || defaultMediaDir(),
+              prefix: prefix || 'doubao-video',
+              expectedKind: targetKind,
+              cookieHeader: cookieRes?.header || '',
+              signal,
+            })
+          } catch { /* ignore */ }
+        }
       }
       out.push({
         ...item,
+        url: targetUrl,
         kind: saved?.kind ?? targetKind,
+        ...(targetKind === 'video' ? { watermarkRemoved } : {}),
         ...(saved?.path ? { localPath: saved.path, bytes: saved.bytes, ext: saved.ext } : {}),
       })
     }
@@ -363,11 +399,15 @@ export function createMediaStudio(deps = {}) {
       signal,
       timeoutMs,
     } = params
-    const useMuse = isMuseModel(model)
+    const useGpt = isGptImageModel(model)
+    const useMuse = !useGpt && isMuseModel(model)
+    if (useGpt && (!gptEngine || typeof gptEngine.generateImage !== 'function')) {
+      throw new Error('gpt-image 第三引擎尚未就绪，请在设置页或 /ui 控制台配置 OpenAI 兼容生图端点或登录本机 ChatGPT 浏览器标签页')
+    }
     if (useMuse && (!museEngine || typeof museEngine.generateMedia !== 'function')) {
       throw new Error('Muse 引擎尚未就绪，请检查配置或先在设置页登录 Muse 账号')
     }
-    if (!useMuse && (!engine || typeof engine.chatOnce !== 'function')) {
+    if (!useMuse && !useGpt && (!engine || typeof engine.chatOnce !== 'function')) {
       throw new Error('媒体引擎尚未就绪')
     }
 
@@ -378,6 +418,57 @@ export function createMediaStudio(deps = {}) {
     await enforceSpendGate({ isVideo: false, dryRun })
 
     const wirePrompt = buildImagePromptText({ prompt: cleanPrompt, aspectRatio, style, negativePrompt: cleanNeg })
+
+    if (useGpt) {
+      if (dryRun) {
+        return gptEngine.generateImage({ prompt: cleanPrompt, aspectRatio, style, count: params.count, dryRun: true })
+      }
+      const startedAt = Date.now()
+      const gptRes = await gptEngine.generateImage({
+        prompt: cleanPrompt,
+        aspectRatio,
+        style,
+        count: Math.max(1, Math.min(4, Number(params.count ?? 1) || 1)),
+        outputDir: outputDir || config.mediaOutputDir || defaultMediaDir(),
+        download,
+        signal,
+        timeoutMs,
+      })
+      const elapsedMs = Date.now() - startedAt
+      const gItems = Array.isArray(gptRes?.items) ? gptRes.items : []
+      const id = `img_${randomUUID().replaceAll('-', '').slice(0, 12)}`
+      const imgJob = {
+        id,
+        kind: 'image',
+        status: gItems.length > 0 ? 'completed' : 'failed',
+        stage: gItems.length > 0 ? 'completed' : 'failed',
+        progress: gItems.length > 0 ? 100 : 0,
+        model: gptRes?.model || 'gpt-image',
+        prompt: cleanPrompt,
+        ...(aspectRatio ? { aspectRatio } : {}),
+        via: gptRes?.via || 'gpt-api',
+        createdAt: startedAt,
+        updatedAt: Date.now(),
+        items: gItems,
+        url: gItems[0]?.url,
+        localPath: gItems[0]?.localPath,
+        summary: gptRes?.summary || summarizeMedia('image', gItems, ''),
+      }
+      pruneJobs()
+      jobs.set(id, imgJob)
+      recordDaily({ kind: 'image', ok: gItems.length > 0, via: imgJob.via, latencyMs: elapsedMs })
+      persistState()
+      return {
+        ok: gItems.length > 0,
+        jobId: id,
+        via: imgJob.via,
+        model: imgJob.model,
+        items: gItems,
+        localPaths: gItems.map(i => i.localPath).filter(Boolean),
+        urls: gItems.map(i => i.url).filter(Boolean),
+        summary: imgJob.summary,
+      }
+    }
 
     if (dryRun) {
       return {
@@ -466,8 +557,9 @@ export function createMediaStudio(deps = {}) {
     persistState()
 
     try {
-      for (let round = 0; round < (useMuse ? wantedCount : 1); round += 1) {
+      for (let round = 0; round < wantedCount; round += 1) {
         if (ctrl.signal.aborted) throw ctrl.signal.reason || new Error('生图任务已取消')
+        if (items.length >= wantedCount) break
         if (useMuse) {
           res = await museEngine.generateMedia({
             kind: 'image',
@@ -602,6 +694,7 @@ export function createMediaStudio(deps = {}) {
       prompt,
       model = config.defaultVideoModel || 'doubao',
       imagePath,
+      endImagePath,
       aspectRatio,
       duration,
       style,
@@ -621,10 +714,17 @@ export function createMediaStudio(deps = {}) {
       throw new Error('媒体引擎尚未就绪')
     }
 
-    const refs = Array.isArray(params.referenceImages) && params.referenceImages.length
+    const tailFrame = endImagePath || params.endFrame || params.lastFrame || ''
+    const baseRefs = Array.isArray(params.referenceImages) && params.referenceImages.length
       ? params.referenceImages.filter(Boolean)
       : (imagePath ? [imagePath] : [])
-    const cleanPrompt = String(prompt ?? '').trim() || (refs.length ? '基于上传参考图片作为首帧，生成自然流畅的动态视频' : '')
+    const refs = tailFrame && !baseRefs.includes(tailFrame)
+      ? [...baseRefs, tailFrame]
+      : baseRefs
+    const hasEndFrame = Boolean(tailFrame) && refs.length >= 2
+    const cleanPrompt = String(prompt ?? '').trim() || (hasEndFrame
+      ? '以第一张参考图作为首帧、第二张参考图作为尾帧，生成自然流畅的首尾帧过渡视频'
+      : (refs.length ? '基于上传参考图片作为首帧，生成自然流畅的动态视频' : ''))
     const cleanNeg = String(negativePrompt ?? '').trim()
     if (!cleanPrompt) throw new Error('生视频提示词 prompt 不能为空')
     await enforceSpendGate({ isVideo: true, dryRun })
@@ -636,6 +736,7 @@ export function createMediaStudio(deps = {}) {
       style,
       negativePrompt: cleanNeg,
       hasReferenceImage: refs.length > 0,
+      hasEndFrame,
     })
 
     if (dryRun) {
@@ -649,8 +750,9 @@ export function createMediaStudio(deps = {}) {
         prompt: cleanPrompt,
         wirePrompt,
         referenceCount: refs.length,
+        ...(hasEndFrame ? { hasEndFrame: true } : {}),
         items: [],
-        summary: `[dryRun 预检] 将以模型 "${model}" 调用${useMuse ? ' Muse 视频引擎' : '豆包视频技能'}：${wirePrompt}${refs.length ? `（首帧参考图: ${refs[0]}）` : ''}`,
+        summary: `[dryRun 预检] 将以模型 "${model}" 调用${useMuse ? ' Muse 视频引擎' : '豆包视频技能'}：${wirePrompt}${refs.length ? `（首帧参考图: ${refs[0]}${hasEndFrame ? `，尾帧参考图: ${refs[1]}` : ''}）` : ''}`,
       }
     }
 
@@ -668,6 +770,7 @@ export function createMediaStudio(deps = {}) {
       ...(aspectRatio ? { aspectRatio } : {}),
       ...(duration ? { duration } : {}),
       ...(refs.length ? { hasReferenceImage: true, referenceCount: refs.length } : {}),
+      ...(hasEndFrame ? { hasEndFrame: true } : {}),
       via: useMuse ? 'muse' : 'doubao',
       conversationId: undefined,
       createdAt: now,
@@ -708,6 +811,7 @@ export function createMediaStudio(deps = {}) {
             ...(cleanNeg ? { negativePrompt: cleanNeg } : {}),
             referenceImage: refs[0],
             ...(refs.length ? { referenceImages: refs } : {}),
+            ...(hasEndFrame ? { hasEndFrame: true } : {}),
             outputDir: outputDir || config.mediaOutputDir || defaultMediaDir(),
             download,
             onProgress: (p, stageText) => {
@@ -1225,8 +1329,70 @@ export function createMediaStudio(deps = {}) {
     return [primaryMediaDir(), ...extraScanDirs]
   }
 
+  /**
+   * 多引擎同屏 A/B(/C) 对比生图：并发调用豆包 Seedream、Muse，以及（若已就绪且启用时）ChatGPT `gpt-image`，
+   * 汇总各引擎产物供并排对比选图。
+   * @param {object} params - 同 `generateImage` 参数（可选 `includeGpt`）。
+   * @returns {Promise<object>} `{ ok, compare: true, doubao, muse, gpt?, items, localPaths, urls, summary }`。
+   */
+  async function compareDualEngineImage(params = {}) {
+    const baseOpts = {
+      prompt: params.prompt,
+      aspectRatio: params.aspectRatio,
+      style: params.style,
+      negativePrompt: params.negativePrompt,
+      referenceImages: params.referenceImages ?? (params.referenceImage ? [params.referenceImage] : []),
+      outputDir: params.outputDir,
+      download: params.download !== false,
+      dryRun: params.dryRun === true,
+      signal: params.signal,
+      timeoutMs: params.timeoutMs,
+      count: 1,
+    }
+    const wantGpt = Boolean(params.includeGpt !== false && gptEngine && typeof gptEngine.isReady === 'function' && gptEngine.isReady())
+    const tasks = [
+      generateImage({ ...baseOpts, model: 'doubao-image' }),
+      generateImage({ ...baseOpts, model: 'muse-image' }),
+      ...(wantGpt ? [generateImage({ ...baseOpts, model: 'gpt-image' })] : []),
+    ]
+    const settled = await Promise.allSettled(tasks)
+    const unpack = s => (s?.status === 'fulfilled'
+      ? s.value
+      : { ok: false, error: s?.reason?.message || String(s?.reason ?? '失败'), items: [] })
+    const dbRes = unpack(settled[0])
+    const museRes = unpack(settled[1])
+    const gptRes = wantGpt ? unpack(settled[2]) : null
+
+    const items = [
+      ...(dbRes.items ?? []).map(it => ({ ...it, engine: 'doubao-image', model: dbRes.model || 'doubao-image' })),
+      ...(museRes.items ?? []).map(it => ({ ...it, engine: 'muse-image', model: museRes.model || 'muse-image' })),
+      ...(gptRes?.items ?? []).map(it => ({ ...it, engine: 'gpt-image', model: gptRes.model || 'gpt-image' })),
+    ]
+    const localPaths = items.map(i => i.localPath).filter(Boolean)
+    const urls = items.map(i => i.url).filter(Boolean)
+    const ok = Boolean(dbRes.ok || museRes.ok || gptRes?.ok)
+    const parts = [
+      `豆包 Seedream: ${dbRes.ok ? `成功 (${dbRes.items?.length ?? 0} 张)` : `失败 (${dbRes.error || dbRes.summary || '未知'})`}`,
+      `Muse: ${museRes.ok ? `成功 (${museRes.items?.length ?? 0} 张)` : `失败 (${museRes.error || museRes.summary || '未知'})`}`,
+      ...(gptRes ? [`GPT Image: ${gptRes.ok ? `成功 (${gptRes.items?.length ?? 0} 张)` : `失败 (${gptRes.error || gptRes.summary || '未知'})`}`] : []),
+    ]
+    return {
+      ok,
+      compare: true,
+      dryRun: params.dryRun === true,
+      doubao: dbRes,
+      muse: museRes,
+      ...(gptRes ? { gpt: gptRes } : {}),
+      items,
+      localPaths,
+      urls,
+      summary: `[${gptRes ? '三引擎 A/B/C' : '双引擎 A/B'} 对比] ${parts.join(' | ')}`,
+    }
+  }
+
   return {
     generateImage,
+    compareDualEngineImage,
     startVideoJob,
     resumeJob,
     recordStreamMedia,

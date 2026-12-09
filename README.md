@@ -31,29 +31,30 @@
 
 ---
 
-## 二、核心功能概览
+## 二、能力分层（主力核心 vs 可选扩展）
 
-| 入口形态 | 适用对象 | 核心能力 |
-|---|---|---|
-| **ComfyUI 云端节点包 + 3 套工作流**<br>`npm run install:comfyui` | 正版 ComfyUI 创作者 | 零额外 pip 依赖、零 API Key，附赠 3 套拖入即跑工作流，在 ComfyUI 画布中直接调用 **Seedream 生图 / 多参考图改图、Seedance 首帧图生视频、Muse 生图/生视频与免费提示词润色** |
-| **标准 OpenAI / Anthropic / MCP + `/ui` 独立控制台**<br>`http://127.0.0.1:8793/ui` + `scripts/mcp-stdio.mjs` | Claude Code、Cursor、Toonflow、ArcReel、Cherry Studio、Cline | 内置零依赖 Web 控制台（免 DSH 直接扫码登录、一键隐身签到、里程碑领奖与在线试跑），提供 `/v1/images/generations`（Base64 垫图）、`/v1/videos`、`/v1/chat/completions`、`/v1/messages`、HTTP `/mcp` 与零配置 `stdio` MCP；支持 `--host 0.0.0.0 --key` 供 Docker/局域网访问 |
-| **DSH 原生插件**<br>模型选择器 + 10 个 Agent 工具 + 设置面板 | DeepSeek Harness 桌面版 / Web / CLI | 安装即接入 `doubao-image` / `doubao-video` / `muse-image` / `muse-video` / `muse-spark` 与 15 个豆包对话/工作模型；内置额度看板、创作画廊、多账号池容灾、四重消费保护与防风控签到 |
+> 为保持 DeepSeek Harness 轻量克制，本项目将能力清晰分为**默认即用的主力核心**与**按需开启的可选扩展**——未配置的扩展模型不会刷屏污染模型选择器，也不再强插侧边栏重型创意工坊。
 
-### 核心特性
-1. **Seedream 生图 & Seedance 生视频直达**：
-   - 聊天选择器选中 `doubao-image` / `doubao-video` 或调用工具 `doubao_image` / `doubao_video`，即可文生图、参考图改图、文生视频、首帧图生视频。
-   - 自动识别媒体字节类型并下载无水印原图与 MP4 到本机 `~/.dsh/doubao-signin/media/`，在 DSH 聊天窗内联预览和播放。
-   - 长耗时视频支持宽限期异步返还 `jobId`、中断后只读续查云端渲染状态（绝不重复扣费），并在完结或失败时发送桌面系统通知（可选 Webhook）。
-2. **「创作」统计与持久化画廊**：
-   - 无论通过 **DSH 聊天模型选择器**、**Agent 工具** 还是 **本机网关** 生成的图片/视频，都会统一记录到 `~/.dsh/doubao-signin/media-jobs.json` 并按北京时间统计当日创作次数。
-   - 在设置页「创作」标签中可直接查看成片预览、进度、取消任务或一键复制路径。
-3. **四重消费防护与备用生图降级**：
-   - 支持 `dryRun` 预检、`allowSpend` / `allowVideoSpend` 总开关、`minCreditsToKeep` 余额保护底线；
-   - 支持配置任意 OpenAI 兼容 `/images/generations` 服务作为备用生图通道（如本机 Magpie）。
-4. **默认无痕零留痕体验**：
-   - 默认优先启用无痕对话与完结自动清理策略，避免测试与工具调用在账号历史中留存大量记录，并在本地直接拦截处理标题生成等辅助请求（可在设置中关闭无痕以使用服务端连续多轮）。
-5. **真逐字流式 + 独立网页中转 + 多账号池**：
-   - 支持直连流式与独立浏览器网页中转容灾（不依赖也不强行拉起豆包桌面软件）；支持登记多账号标签、查看各自额度并在异常或限流时自动切换。
+### 主力核心（装完即用）
+
+| 能力模块 | 核心体验 |
+|---|---|
+| **豆包多模型对话 + 无痕零留痕** | 接入 15 个豆包对话/工作模型与 `doubao-image` / `doubao-video`；默认无痕不污染豆包历史、本地拦截标题生成、支持多账号池容灾与风控熔断保护 |
+| **「豆包之眼」免费视觉识图（`doubao_vision`）** | 让纯文本模型无需视觉 API Key 即可看图、OCR 提取、UI 审查、报错截图诊断、多图对比与提示词反推，内置 SHA-256 内容哈希缓存 |
+| **Seedream 生图 & Seedance 2.0 生视频** | 支持文生图、参考图改图、批量 `1~4` 张、文生视频、双消息图生视频与首尾帧过渡；自动换取豆包无水印视频直链（`get_without_watermark`）并落盘在对话内直接播放 |
+| **隐身每日签到、任务领奖与日报** | 免豆包桌面客户端，通过隐身无头浏览器真 `bdms.js` 签名自动完成每日签到、工作领域任务与累计里程碑（500 / 2000 / 5000 点）一键领奖，可选飞书/钉钉/企微/Telegram 日报推送 |
+| **一键体检（Doctor）+ 轻量额度胶囊** | DSH 设置页内置「体检」标签（一屏诊断 Cookie、设备指纹、本机浏览器、风控/熔断、今日签到与可选扩展并支持一键修复）；对话输入框旁常驻轻量只读额度/签到胶囊 |
+
+### 可选扩展（按需配置，默认静默隐藏）
+
+| 扩展能力 | 启用方式与适用场景 |
+|---|---|
+| **Muse 备用引擎**（`muse-image` / `muse-video` / `muse-spark`） | 在设置页「Muse 引擎」登录或导入 Cookie 后自动解锁进入模型选择器，并支持与 Seedream 同屏 A/B 对比 |
+| **第三生图引擎 `gpt-image`** | 支持 OpenAI 兼容 `/images/generations` 端点（推荐）或本机已登录浏览器标签页（遇人机验证立即停止提示手动完成，绝不绕过），配置就绪后自动解锁 |
+| **本机开放网关 + `/ui` + MCP** | 按需开启 `openaiGatewayEnabled` 或独立运行 `npm run gateway` / `scripts/mcp-stdio.mjs`，向 Cursor、Claude Code、Cherry Studio、Toonflow 提供 OpenAI / Anthropic / Vision / HTTP & stdio MCP 与独立 `/ui` 控制台 |
+| **ComfyUI 零依赖自定义节点** | 按需执行 `npm run install:comfyui`，把 Seedream / Seedance / Muse / 豆包之眼接入正版 ComfyUI 画布 |
+
+> **诚实说明（关于稳定性与上游协议）**：豆包对话、生图、生视频与签到均基于网页端私有协议，无商业 SLA 承诺；如遇上游风控（如 `710010702` / `710022004`）或协议变动，请先打开设置页「**体检（Doctor）**」一键排查根因。前端设置卡已拆分为 `client/src/*.js` 七个模块，修改源码后运行 `npm run build:client` 即可零依赖组装 `client/doubao-card.js`（CI 通过 `npm run check:client` 校验同步）。
 
 ---
 
@@ -183,7 +184,15 @@ curl -s http://127.0.0.1:8793/v1/videos \
 
 curl -s http://127.0.0.1:8793/v1/videos/<jobId>
 
-# 3) 本机 HTTP MCP 工具清单（POST /mcp）
+# 3) 豆包之眼免费识图（POST /v1/vision/analyze，支持 OCR / UI 审查 / 报错诊断 / 反推提示词）
+curl -s http://127.0.0.1:8793/v1/vision/analyze \
+  -H "Content-Type: application/json" \
+  -d '{"imagePath":"/path/to/screenshot.png","mode":"debug","prompt":"找出图里的报错根因"}'
+
+# 4) 一键只读健康体检（GET /v1/hub/doctor）
+curl -s http://127.0.0.1:8793/v1/hub/doctor
+
+# 5) 本机 HTTP MCP 工具清单（POST /mcp）
 curl -s http://127.0.0.1:8793/mcp \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
@@ -215,56 +224,69 @@ curl -s http://127.0.0.1:8793/mcp \
 
 ---
 
-## 七、Agent 工具列表（9 个）
+## 七、Agent 工具列表（11 个）
 
 | 工具名称 | 功能说明 |
 |---|---|
-| `doubao_image` | 调用 Seedream 生图 / 参考图生图，自动提取原图落盘并在聊天内联预览，支持 `aspectRatio`、`style` 与 `dryRun` |
-| `doubao_video` | 调用 Seedance 生成视频 / 首帧图生视频，支持异步 `jobId` 跟踪、只读续查与随时取消，支持 MP4 落盘与内联播放 |
+| `doubao_vision` | 零成本「豆包之眼」免费视觉理解（`general` / `ocr` / `ui` / `debug` / `diff` / `reverse_prompt` 6 种模式 + SHA-256 缓存） |
+| `doubao_image` | 调用 Seedream / Muse / GPT 生图或参考图改图，支持 `count`（1~4）与多引擎 A/B/C 对比，自动落盘内联预览 |
+| `doubao_video` | 调用 Seedance / Muse 生成视频、双消息图生视频与首尾帧过渡视频，自动换无水印直链、支持异步 `jobId` 续查与取消 |
 | `doubao_show_media` | 在聊天窗口直接内联展示或播放本机已有图片、视频或音频文件（不消耗云端额度） |
 | `doubao_login` | 唤起独立浏览器扫码登录（支持通过 `label` 命名存入多账号池），凭证仅落盘于本机 `~/.dsh/doubao-signin/` |
 | `doubao_chat` | 调用统一引擎发起对话（默认无痕、支持全部模型与结构化工具调用适配） |
-| `doubao_checkin` | 桌面端日常签到（支持 `dryRun: true` 只读检查今日是否已签，不盲调网页高风险接口） |
-| `doubao_status` | 只读环境自检（客户端检测、调试端口连通性、无痕/网关运行状态与今日签到状态） |
+| `doubao_checkin` | 免客户端隐身每日签到（支持 `dryRun: true` 只读检查今日是否已签，自动走隐身无头浏览器真 `bdms.js` 签名 + 桌面兜底） |
+| `doubao_task` | 查询并领取豆包活动任务、工作领域奖励与累计额度里程碑（`500 / 2000 / 5000` 点），支持 `all` 一键领完 |
+| `doubao_status` | 只读环境自检与一键体检（包含 7 项 Doctor 健康报告、客户端/端口/无痕/网关与今日签到状态） |
 | `doubao_quota` | 只读额度概览（套餐积分、活动赠送额度及重置倒计时） |
 | `doubao_accounts` | 多账号池管理（查看各账号状态/余额，支持启用、停用与调度选择） |
 
 ---
 
-## 八、支持模型清单（2 个创作直达 + 15 个对话/工作模型）
+## 八、支持模型清单（默认克制展示，扩展按需解锁）
 
-- **创作直达模型（2 个）**：`doubao-image`（Seedream 文生图/图生图）、`doubao-video`（Seedance 文生视频/图生视频）
+- **核心创作直达（默认展示）**：`doubao-image`（Seedream 文生图/图生图）、`doubao-video`（Seedance 文生视频/图生视频/首尾帧）
 - **对话模式（2 个，原生无痕优先）**：`doubao`、`doubao-expert`
 - **工作模式（13 个，支持完结自动清理）**：`doubao-auto`、`doubao-2.1-lite`、`doubao-2.1-pro`、`deepseek-v4.1-flash`、`qwen4-max`、`kimi-k3.1-pro`、`kimi-k3.1-pro-highspeed`、`kimi-k3`、`glm-5.3`、`glm-5.3-flash`、`deepseek-v4-pro`、`qwen3.8-max`、`qwen3.8-flash`
+- **可选扩展模型（配置后自动解锁）**：`muse-image`、`muse-video`、`muse-spark`（登录 Muse 后解锁）；`gpt-image`（配置第三方 OpenAI 兼容生图端点或本机浏览器后解锁）
 
 ---
 
 ## 九、开发调试、校验与模块概览
 
 ```bash
+npm run doctor           # 终端一键体检（支持 --json 输出，快速排查 Cookie/指纹/浏览器/风控）
 npm test                 # 离线单元测试与集成校验
+npm run check:client     # 校验 client/doubao-card.js 与 client/src/*.js 字节级同步
+npm run build:client     # 零依赖从 client/src/*.js 重新组装 client/doubao-card.js
 npm run mount            # Cordis 上下文、工具 Schema、路由与模型挂载实测
 npm run check:manifest   # 发布前文件白名单、行尾 LF 与无 BOM 检查
 npm run install:dsh      # 一键安装并注册到本机 DSH desktop profile
-npm run gateway          # 独立启动豆包 + Muse 免费多模态算力中台（127.0.0.1:8793）
+npm run gateway          # 独立启动多模态算力中台（127.0.0.1:8793，内置 /ui 控制台）
 npm run mcp              # 启动标准 stdio MCP 服务（供 Claude Code / Cursor 零配置接入）
 ```
 
 公开模块概览（底层细节实现已按需收敛）：
 ```text
-index.js                  DSH 插件主入口（模型注册、9 工具、设置页路由与内嵌网关）
-scripts/gateway.mjs       独立本机 OpenAI / Anthropic / MCP 兼容网关 CLI
+index.js                  DSH 插件主入口（模型注册、11 工具、设置页路由与内嵌网关）
+scripts/doctor.mjs        终端一键体检 CLI（doubao-doctor / npm run doctor）
+scripts/build-client.mjs  零依赖前端模块组装与同步校验脚本
+scripts/gateway.mjs       独立本机 OpenAI / Anthropic / Vision / MCP 兼容网关 CLI
 scripts/build-index.mjs   生成并校验 DSH 插件市场索引（market-index.json）
+src/doctor.js             一键体检核心引擎（7 维只读健康诊断 + 修复动作建议）
+src/doubao-vision.js      零成本「豆包之眼」免费视觉理解（6 模式 + SHA-256 缓存）
 src/doubao-engine.js      核心调度引擎（双通道流式调度、无痕分流、容灾与工具适配）
-src/openai-gateway.js     OpenAI / Anthropic / 媒体接口与本机 POST /mcp 协议网关
-src/media-jobs.js         生图/生视频任务台账、消费防护开关、备用生图降级与每日统计
-src/media.js              媒体提取、字节魔数识别与自动下载落盘
-src/notify.js             长耗时创作完结桌面系统通知与可选 Webhook 推送
-src/doubao-adapter.js     DSH LLM Provider 适配器
-src/protocol.js           模型档案定义、流式帧解析与结构化工具调用状态机
-src/hardening.js          请求限流、预算裁剪、熔断器与安全过滤
-src/routes.js             DSH 本机设置卡片与媒体/画廊 loopback API 路由
-client/doubao-card.js     DSH Web 设置面板与「创作」统计画廊组件
+src/openai-gateway.js     OpenAI / Anthropic / Vision / 媒体接口与本机 POST /mcp 网关
+src/hub-dashboard.js      独立 /ui Web 控制台（扫码/签到/体检/识图/试跑/gpt-image 配置）
+src/media-jobs.js         生图/生视频任务台账、消费防护开关、多引擎对比与每日统计
+src/gpt-image-engine.js   可选第三生图引擎（OpenAI 兼容 API + 本机已登录浏览器模式）
+src/media.js              媒体提取、无水印视频换链、字节魔数识别与自动下载落盘
+src/notify.js             长耗时创作通知与多平台每日汇总 Webhook（飞书/钉钉/企微/TG）
+src/doubao-adapter.js     DSH LLM Provider 适配器（默认克制，扩展模型按需解锁）
+src/protocol.js           模型档案定义、双消息图生视频、流式帧解析与工具调用状态机
+src/hardening.js          请求限流、预算裁剪、熔断器与错误行级脱敏
+src/routes.js             DSH 本机设置卡片、体检、gpt-image 与媒体 loopback API 路由
+client/src/               前端 7 个模块化源码（constants/styles/copy/settings-card/media-ui/capsule/entry）
+client/doubao-card.js     自动组装的 DSH classic-script 前端包（设置卡/体检/内联媒体/输入框胶囊）
 docs/screenshots/         README 展示截图（全部使用脱敏示例数据渲染）
 ```
 

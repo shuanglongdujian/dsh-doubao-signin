@@ -9,8 +9,28 @@
  * @module src/upload.js
  */
 import { createHash, createHmac } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { basename, extname } from 'node:path'
+
+/** 单次参考图/文件上传体积上限（20 MiB，先 stat 再读盘，防大文件撑爆内存）。 */
+export const MAX_UPLOAD_MEDIA_BYTES = 20 * 1024 * 1024
+
+/**
+ * 通过文件头字节魔数校验真实图片格式（不信文件扩展名，防止把私钥/.env 等文本文件上传至云端）。
+ * @param {Buffer} buf - 字节流。
+ * @returns {string} 命中的图片格式（png/jpg/gif/webp/bmp/avif）或空串。
+ */
+export function sniffImageMagic(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return ''
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47
+    && buf[4] === 0x0D && buf[5] === 0x0A && buf[6] === 0x1A && buf[7] === 0x0A) return 'png'
+  if (buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) return 'jpg'
+  if (buf.length >= 6 && (buf.subarray(0, 6).toString('ascii') === 'GIF87a' || buf.subarray(0, 6).toString('ascii') === 'GIF89a')) return 'gif'
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'webp'
+  if (buf[0] === 0x42 && buf[1] === 0x4D) return 'bmp'
+  if (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp' && /(?:avif|avis|heic|mif1)/.test(buf.subarray(8, 12).toString('ascii'))) return 'avif'
+  return ''
+}
 import { crc32 } from 'node:zlib'
 import { buildDirectHeaders, buildDirectQuery, installSystemCaCertificates } from './direct.js'
 
@@ -164,17 +184,31 @@ export function awsSignV4({
  * @returns {Promise<{bytes: Buffer, filename: string, format: string}>} 规范化字节结果。
  */
 export async function resolveMediaSourceBytes(source, opts = {}) {
-  const { fetchImpl = fetch, signal } = opts
+  const { fetchImpl = fetch, signal, maxBytes = MAX_UPLOAD_MEDIA_BYTES, requireImage = false } = opts
   const raw = String(source ?? '').trim()
   if (!raw) throw new Error('媒体来源不能为空')
+
+  const enforceImageMagic = (buf, label) => {
+    if (buf.length === 0) throw new Error(`媒体文件为空: ${label}`)
+    if (buf.length > maxBytes) {
+      throw new Error(`媒体文件体积 (${Math.round(buf.length / 1024 / 1024 * 10) / 10} MiB) 超过上限 ${Math.round(maxBytes / 1024 / 1024)} MiB`)
+    }
+    const detected = sniffImageMagic(buf)
+    if (requireImage && !detected) {
+      throw new Error(`安全拦截：${label} 不是受支持的真实图片文件（魔数校验未通过，仅允许 PNG/JPEG/WEBP/GIF/BMP/AVIF）`)
+    }
+    return detected
+  }
 
   if (raw.startsWith('data:')) {
     const m = /^data:([^;,]+)?(?:;base64)?,([\s\S]+)$/i.exec(raw)
     if (!m) throw new Error('无效的 data: URL')
     const mime = (m[1] ?? 'image/png').toLowerCase()
-    const ext = mime.split('/')[1]?.replace('jpeg', 'jpg') || 'png'
+    const bytes = Buffer.from(m[2], 'base64')
+    const detected = enforceImageMagic(bytes, 'data URL')
+    const ext = detected || mime.split('/')[1]?.replace('jpeg', 'jpg') || 'png'
     return {
-      bytes: Buffer.from(m[2], 'base64'),
+      bytes,
       filename: `image.${ext}`,
       format: ext,
     }
@@ -184,15 +218,22 @@ export async function resolveMediaSourceBytes(source, opts = {}) {
     const res = await fetchImpl(raw, { signal })
     if (!res.ok) throw new Error(`下载参考文件失败（HTTP ${res.status}）`)
     const bytes = Buffer.from(await res.arrayBuffer())
+    const detected = enforceImageMagic(bytes, raw)
     let cleanName = 'media.png'
     try { cleanName = basename(new URL(raw).pathname) || cleanName } catch { /* ignore */ }
-    const ext = extname(cleanName).replace(/^\./, '').toLowerCase() || 'png'
+    const ext = detected || extname(cleanName).replace(/^\./, '').toLowerCase() || 'png'
     return { bytes, filename: cleanName, format: ext }
   }
 
+  const st = statSync(raw)
+  if (!st.isFile()) throw new Error(`参考路径不是普通文件: ${raw}`)
+  if (st.size > maxBytes) {
+    throw new Error(`参考文件体积 (${Math.round(st.size / 1024 / 1024 * 10) / 10} MiB) 超过上限 ${Math.round(maxBytes / 1024 / 1024)} MiB`)
+  }
   const bytes = readFileSync(raw)
+  const detected = enforceImageMagic(bytes, basename(raw))
   const name = basename(raw)
-  const ext = extname(name).replace(/^\./, '').toLowerCase() || 'bin'
+  const ext = detected || extname(name).replace(/^\./, '').toLowerCase() || 'bin'
   return { bytes, filename: name, format: ext }
 }
 

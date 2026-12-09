@@ -37,6 +37,9 @@ export const DEFAULT_STAGGER_MS = 18_000
 /** 遇到 710010702 临时风控后的同日冷却退避时间（默认 4 小时）。 */
 export const DEFAULT_RISK_RETRY_DELAY_MS = 4 * 3600_000
 
+/** 连签里程碑或部分账号 skipped/未完全领完时的同日补领退避时间（默认 2 小时）。 */
+export const DEFAULT_PARTIAL_RETRY_DELAY_MS = 2 * 3600_000
+
 /**
  * 状态文档路径（独立文件，不与其它文档混写）。
  * @returns {string} 路径。
@@ -47,20 +50,19 @@ export function autoCheckinStatePath() {
 
 /**
  * 读状态文档。
+ * @param {number} [nowMs] - 当前时间戳（供测试注入）。
  * @returns {{schema: string, enabled: boolean, lastDate: string|null, lastResults: Array<object>, nextRetryAt: number|null, retryCountToday: number}} 状态。
  */
 export function loadAutoCheckinState() {
   try {
     const parsed = JSON.parse(fs.readFileSync(autoCheckinStatePath(), 'utf8'))
-    const today = beijingDayKey()
-    const sameDay = parsed?.lastDate === today
     return {
       schema: AUTO_CHECKIN_SCHEMA,
       enabled: parsed?.enabled !== false,
       lastDate: parsed?.lastDate ?? null,
       lastResults: Array.isArray(parsed?.lastResults) ? parsed.lastResults : [],
-      nextRetryAt: sameDay && Number.isFinite(parsed?.nextRetryAt) ? parsed.nextRetryAt : null,
-      retryCountToday: sameDay && Number.isInteger(parsed?.retryCountToday) ? parsed.retryCountToday : 0,
+      nextRetryAt: Number.isFinite(parsed?.nextRetryAt) ? parsed.nextRetryAt : null,
+      retryCountToday: Number.isInteger(parsed?.retryCountToday) ? parsed.retryCountToday : 0,
     }
   } catch {
     return { schema: AUTO_CHECKIN_SCHEMA, enabled: true, lastDate: null, lastResults: [], nextRetryAt: null, retryCountToday: 0 }
@@ -96,9 +98,10 @@ export function beijingDayKey(now = new Date()) {
  * @param {number} [nowMs] - 当前时间戳（毫秒，供测试注入）。
  * @returns {boolean} 已处理完为 true。
  */
-export function alreadyRanToday(state = loadAutoCheckinState(), nowMs = Date.now()) {
-  if (state.lastDate !== beijingDayKey(new Date(nowMs))) return false
-  if (Number.isFinite(state.nextRetryAt) && state.nextRetryAt > 0 && nowMs >= state.nextRetryAt) {
+export function alreadyRanToday(state, nowMs = Date.now()) {
+  const effective = state ?? loadAutoCheckinState(nowMs)
+  if (effective.lastDate !== beijingDayKey(new Date(nowMs))) return false
+  if (Number.isFinite(effective.nextRetryAt) && effective.nextRetryAt > 0 && nowMs >= effective.nextRetryAt) {
     return false
   }
   return true
@@ -125,13 +128,14 @@ export async function runAutoCheckin({
   delayMs = DEFAULT_DELAY_MS,
   staggerMs = process.env.NODE_TEST_CONTEXT ? 0 : DEFAULT_STAGGER_MS,
   riskRetryDelayMs = DEFAULT_RISK_RETRY_DELAY_MS,
+  partialRetryDelayMs = DEFAULT_PARTIAL_RETRY_DELAY_MS,
   maxRetriesPerDay = 1,
   nowMs,
   log = () => {},
   enabled,
 } = {}) {
   const now = () => (typeof nowMs === 'number' ? nowMs : Date.now())
-  const state = loadAutoCheckinState()
+  const state = loadAutoCheckinState(now())
   const on = enabled === undefined ? state.enabled : enabled !== false
   if (!on) return { ran: false, message: '自动签到开关已关闭' }
   if (alreadyRanToday(state, now())) return { ran: false, message: '今天已经签过了' }
@@ -168,13 +172,22 @@ export async function runAutoCheckin({
     }
   }
 
-  // 若存在 710010702 临时风控拦截且尚未超过今日自动补签上限，安排 4 小时后静默补签 1 次
+  // 若存在 710010702 临时风控拦截，或连签/里程碑出现 skipped/部分待补领，不锁死当日状态，按退避周期自动补签/补领
   const hasRiskBlocked = results.some(r => r.state === 'risk_blocked' && !r.ok)
-  const nextRetryAt = hasRiskBlocked && retryCountToday < maxRetriesPerDay && riskRetryDelayMs > 0
-    ? now() + riskRetryDelayMs
-    : null
-  if (nextRetryAt) {
-    log(`检测到 710010702 临时风控，已安排 ${Math.round(riskRetryDelayMs / 3600_000)} 小时后自动静默补签 1 次`)
+  const hasPartialPending = results.some(r =>
+    r.pendingMilestones === true
+    || r.state === 'partial_pending'
+    || r.state === 'skipped'
+  )
+  let nextRetryAt = null
+  if (retryCountToday < maxRetriesPerDay) {
+    if (hasRiskBlocked && riskRetryDelayMs > 0) {
+      nextRetryAt = now() + riskRetryDelayMs
+      log(`检测到 710010702 临时风控，已安排 ${Math.round(riskRetryDelayMs / 3600_000)} 小时后自动静默补签 1 次`)
+    } else if (hasPartialPending && partialRetryDelayMs > 0) {
+      nextRetryAt = now() + partialRetryDelayMs
+      log(`检测到连签里程碑/部分项 skipped 待补领，未锁死当日状态，将在 ${Math.round(partialRetryDelayMs / 3600_000)} 小时后自动补领`)
+    }
   }
 
   saveAutoCheckinState({
@@ -183,8 +196,9 @@ export async function runAutoCheckin({
     lastResults: results,
     nextRetryAt,
     retryCountToday,
+    ...(hasPartialPending ? { partialPending: true } : { partialPending: false }),
   })
-  return { ran: true, results, nextRetryAt }
+  return { ran: true, results, nextRetryAt, partialPending: hasPartialPending }
 }
 
 /**

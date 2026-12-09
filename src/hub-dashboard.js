@@ -17,8 +17,8 @@
  * @param {object} [opts] - `{ version, port, authRequired }`。
  * @returns {string} 完整 HTML 文档。
  */
-export function renderHubDashboardHtml({ version = '1.4.0', port = 8793, authRequired = false } = {}) {
-  const safeVer = String(version || '1.4.0').replace(/[<>&"]/g, '')
+export function renderHubDashboardHtml({ version = '1.5.0', port = 8793, authRequired = false } = {}) {
+  const safeVer = String(version || '1.5.0').replace(/[<>&"]/g, '')
   const safePort = Number(port) || 8793
   return `<!doctype html>
 <html lang="zh-CN">
@@ -54,6 +54,11 @@ export function renderHubDashboardHtml({ version = '1.4.0', port = 8793, authReq
     .list{display:flex;flex-direction:column;gap:8px}
     .item{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:#0e1524;font-size:13px}
     .media-out img,.media-out video{max-width:100%;border-radius:10px;border:1px solid var(--line);margin-top:8px}
+    .ab-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-top:8px}
+    .ab-cell{border:1px solid var(--line);border-radius:10px;padding:8px;background:#0e1524}
+    .ab-cell img{margin-top:6px}
+    .dropzone{border:1px dashed var(--line);border-radius:10px;padding:12px;text-align:center;color:var(--muted);font-size:12px;background:#0d1320}
+    .dropzone.active{border-color:var(--acc);color:var(--fg)}
     .keybar{display:${authRequired ? 'flex' : 'none'};gap:8px;margin-bottom:14px;align-items:center}
   </style>
 </head>
@@ -68,9 +73,16 @@ export function renderHubDashboardHtml({ version = '1.4.0', port = 8793, authReq
         <span id="p-status" class="pill">连接中…</span>
         <span id="p-models" class="pill">模型: —</span>
         <span id="p-quota" class="pill">额度: —</span>
+        <button id="btn-doctor">一键体检</button>
         <button id="btn-refresh">刷新</button>
       </div>
     </header>
+
+    <div id="doctor-box" class="card" style="display:none;margin-bottom:16px">
+      <h2>一键体检结果（Doctor） <span id="doctor-badge" class="pill">—</span></h2>
+      <div id="doctor-summary" class="muted"></div>
+      <div id="doctor-list" class="list"></div>
+    </div>
 
     <div class="keybar" id="keybar">
       <input id="api-key" type="password" placeholder="当前网关开启了 API Key，请输入 Bearer Key 后点击保存" />
@@ -92,39 +104,73 @@ export function renderHubDashboardHtml({ version = '1.4.0', port = 8793, authReq
       </section>
 
       <section class="card">
-        <h2>2. 任务与累计里程碑领奖 <button id="btn-tasks">刷新任务</button></h2>
+        <h2>2. 任务与累计里程碑领奖 <span class="row"><button class="primary" id="btn-claim-all">一键领完</button><button id="btn-tasks">刷新</button></span></h2>
         <div id="tasks-msg" class="muted">点击刷新查看每日签到、工作领域与累计额度里程碑（500 / 2000 / 5000 点）可领奖励。</div>
         <div id="tasks-list" class="list"></div>
       </section>
 
       <section class="card">
-        <h2>3. 在线多模态试跑（生图 / 生视频）</h2>
+        <h2>3. 在线多模态试跑（生图 / A/B 对比 / 首尾帧生视频）</h2>
         <div class="row">
           <select id="pg-model" style="flex:1">
             <option value="doubao-image">doubao-image (Seedream 免费生图)</option>
             <option value="muse-image">muse-image (Muse 免费生图)</option>
+            <option value="gpt-image">gpt-image (第三生图引擎 / GPT Image)</option>
+            <option value="compare">Seedream vs Muse (+GPT) 多引擎同屏对比</option>
             <option value="doubao-video">doubao-video (Seedance 免费生视频)</option>
             <option value="muse-video">muse-video (Muse 免费生视频)</option>
           </select>
-          <select id="pg-ratio" style="width:110px">
+          <select id="pg-ratio" style="width:96px">
             <option value="1:1">1:1</option>
             <option value="16:9">16:9</option>
             <option value="9:16">9:16</option>
             <option value="3:4">3:4</option>
             <option value="4:3">4:3</option>
           </select>
+          <select id="pg-count" style="width:76px" title="批量生图张数">
+            <option value="1">1 张</option>
+            <option value="2">2 张</option>
+            <option value="4">4 张</option>
+          </select>
         </div>
         <textarea id="pg-prompt" placeholder="输入画面描述，例如：赛博朋克雨夜东京街头，电影质感，高细节"></textarea>
         <div class="row">
-          <input id="pg-ref" type="file" accept="image/*" style="flex:1" />
+          <input id="pg-ref" type="file" accept="image/*" style="flex:1" title="可选参考图 / 视频首帧" />
+          <input id="pg-ref-end" type="file" accept="image/*" style="flex:1" title="可选视频尾帧（首尾帧转场）" />
           <button class="primary" id="btn-gen">立即生成</button>
         </div>
-        <div id="pg-msg" class="muted">可选上传一张本地参考图（自动转 Base64 垫图 / 首帧图生视频）。</div>
+        <div id="pg-msg" class="muted">左框可选垫图/视频首帧，右框可选视频尾帧（首尾帧过渡）；选择「双引擎 A/B 对比」将同题同时调用豆包与 Muse 并排展示。</div>
         <div id="pg-out" class="media-out"></div>
       </section>
 
       <section class="card">
-        <h2>4. 生态客户端一键接入配置</h2>
+        <h2>4. 豆包之眼 · 免费识图 / OCR / 报错诊断 / 反推提示词 <span id="vis-badge" class="pill">SHA-256 缓存</span></h2>
+        <div class="row">
+          <select id="vis-mode" style="flex:1">
+            <option value="general">通用识图</option>
+            <option value="ocr">OCR 高精度文字与表格提取</option>
+            <option value="ui">UI 界面与布局审查</option>
+            <option value="debug">报错截图 / 终端日志诊断</option>
+            <option value="reverse_prompt">反推中文生图提示词（可直接二创）</option>
+          </select>
+          <select id="vis-model" style="width:128px">
+            <option value="doubao">豆包视觉</option>
+            <option value="muse-spark">Muse 视觉</option>
+          </select>
+        </div>
+        <div id="vis-drop" class="dropzone">选择图片，或直接在此页面按 <b>Ctrl+V</b> 粘贴截图</div>
+        <input id="vis-file" type="file" accept="image/*" />
+        <input id="vis-prompt" placeholder="可选补充问题（如：帮我提取图里的 JSON 或找出报错根因）" />
+        <div class="row">
+          <button class="primary" id="btn-vis">开始免费识图</button>
+          <button id="btn-vis-to-gen" style="display:none">填入生图框</button>
+        </div>
+        <div id="vis-msg" class="muted">零 API Key、默认无痕，同图二次分析毫秒命中本地 SHA-256 缓存。</div>
+        <pre id="vis-out" style="display:none"></pre>
+      </section>
+
+      <section class="card">
+        <h2>5. 生态客户端一键接入配置</h2>
         <div class="muted">OpenAI / Toonflow / Cherry Studio Base URL：</div>
         <pre id="cfg-openai">http://127.0.0.1:${safePort}/v1</pre>
         <div class="muted">Claude Code / Cursor 标准 stdio MCP（或 HTTP MCP: <code>http://127.0.0.1:${safePort}/mcp</code>）：</div>
@@ -144,11 +190,35 @@ export function renderHubDashboardHtml({ version = '1.4.0', port = 8793, authReq
           <button data-copy="cfg-comfy">复制 ComfyUI 命令</button>
         </div>
       </section>
+
+      <section class="card">
+        <h2>6. 第三生图引擎（gpt-image，可选） <span id="gpt-badge" class="pill">未配置</span></h2>
+        <div class="row">
+          <select id="gpt-mode" style="width:160px">
+            <option value="api">OpenAI 兼容 API（推荐）</option>
+            <option value="browser">本机已登录浏览器 CDP</option>
+          </select>
+          <input id="gpt-model" placeholder="模型名（如 gpt-image-1）" value="gpt-image-1" style="flex:1" />
+        </div>
+        <input id="gpt-url" placeholder="Base URL（如 https://api.openai.com/v1 或本机 Flux/SD 网关）" />
+        <div class="row">
+          <input id="gpt-key" type="password" placeholder="API Key（已保存时留空保持不变）" style="flex:1" />
+          <input id="gpt-cdp" type="number" value="9222" style="width:92px" title="浏览器模式 CDP 端口" />
+          <button class="primary" id="btn-gpt-save">保存配置</button>
+        </div>
+        <div id="gpt-msg" class="muted">与 DSH 设置页共用本机 ~/.dsh/doubao-signin/gpt-image.json；浏览器模式遇人机验证需在原窗口手动完成。</div>
+      </section>
     </div>
   </div>
 
   <script>
     const $ = id => document.getElementById(id)
+    const escHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+    const safeMediaSrc = u => {
+      const s = String(u ?? '').trim()
+      if (/^(?:https?:\/\/|\/v1\/media\/|data:image\/[a-z0-9.+-]+;base64,)/i.test(s)) return s
+      return ''
+    }
     let apiKey = sessionStorage.getItem('doubao_hub_key') || ''
     if (apiKey && $('api-key')) $('api-key').value = apiKey
     const authHeaders = (json = false) => ({
@@ -258,11 +328,13 @@ export function renderHubDashboardHtml({ version = '1.4.0', port = 8793, authReq
           row.className = 'item'
           const done = it.checked || it.claimed || it.status === 3
           const can = !done && (it.claimable || it.status === 2 || (it.code === 'daily_signin' && it.status === 1))
-          row.innerHTML = '<div><b>' + (it.title || it.code) + '</b><div class="muted">' + (it.subtitle || '') + (it.reward ? ' (+' + it.reward + ')' : '') + '</div></div>'
+          row.innerHTML = '<div><b>' + escHtml(it.title || it.code) + '</b><div class="muted">' + escHtml(it.subtitle || '') + (it.reward ? ' (+' + escHtml(it.reward) + ')' : '') + '</div></div>'
           const right = document.createElement('div')
           right.className = 'row'
           if (done) {
             right.innerHTML = '<span class="pill ok">已完成</span>'
+          } else if (it.externalOnly || it.code === 'c2b_guide') {
+            right.innerHTML = '<span class="pill">企业认证引导</span>'
           } else if (can) {
             const b = document.createElement('button')
             b.className = 'primary'
@@ -293,55 +365,181 @@ export function renderHubDashboardHtml({ version = '1.4.0', port = 8793, authReq
         rd.readAsDataURL(file)
       })
     }
+    async function claimAllTasks() {
+      $('btn-claim-all').disabled = true
+      $('tasks-msg').textContent = '正在一键执行签到与全部可领任务/里程碑…'
+      try {
+        const r = await api('/v1/hub/tasks/claim', { method: 'POST', body: JSON.stringify({ taskCode: 'all' }) })
+        $('tasks-msg').textContent = r.data.message || JSON.stringify(r.data)
+        loadAll(); loadTasks(); checkStatus()
+      } catch (e) { $('tasks-msg').textContent = e.message }
+      finally { $('btn-claim-all').disabled = false }
+    }
+    let pastedVisionDataUrl = ''
+    async function runVision() {
+      const f = $('vis-file').files?.[0]
+      const dataUrl = f ? await fileToDataUrl(f) : pastedVisionDataUrl
+      if (!dataUrl) { $('vis-msg').textContent = '请先选择图片或按 Ctrl+V 粘贴截图'; return }
+      $('btn-vis').disabled = true
+      $('vis-msg').textContent = '豆包之眼分析中…'
+      try {
+        const r = await api('/v1/vision/analyze', {
+          method: 'POST',
+          body: JSON.stringify({
+            image: dataUrl,
+            mode: $('vis-mode').value,
+            model: $('vis-model').value,
+            prompt: $('vis-prompt').value.trim(),
+          }),
+        })
+        const txt = r.data?.text || r.data?.summary || r.data?.error?.message || ''
+        $('vis-out').style.display = 'block'
+        $('vis-out').textContent = txt
+        $('vis-badge').textContent = r.data?.cached ? '命中缓存 ✓' : (r.data?.via || '实时分析')
+        $('vis-badge').className = 'pill ' + (r.data?.ok ? 'ok' : 'warn')
+        $('vis-msg').textContent = r.data?.ok ? '分析完成（' + (r.data.cached ? '毫秒命中 SHA-256 缓存' : '无痕直出') + '）' : ('失败：' + txt)
+        $('btn-vis-to-gen').style.display = r.data?.ok && txt ? 'inline-block' : 'none'
+      } catch (e) { $('vis-msg').textContent = '识图失败：' + e.message }
+      finally { $('btn-vis').disabled = false }
+    }
+    document.addEventListener('paste', async ev => {
+      const item = [...(ev.clipboardData?.items || [])].find(i => i.type && i.type.startsWith('image/'))
+      if (!item) return
+      const file = item.getAsFile()
+      if (!file) return
+      pastedVisionDataUrl = await fileToDataUrl(file)
+      $('vis-drop').textContent = '已粘贴剪贴板截图（' + Math.round(file.size / 1024) + ' KB），点击「开始免费识图」即可'
+      $('vis-drop').className = 'dropzone active'
+    })
     async function runGen() {
       const model = $('pg-model').value
       const prompt = $('pg-prompt').value.trim()
       const ratio = $('pg-ratio').value
+      const count = Number($('pg-count').value) || 1
       if (!prompt) { $('pg-msg').textContent = '请先输入画面描述'; return }
       $('btn-gen').disabled = true
       $('pg-out').innerHTML = ''
-      $('pg-msg').textContent = '生成中，请稍候…'
+      $('pg-msg').textContent = model === 'compare' ? '双引擎并发对比生成中（Seedream vs Muse）…' : '生成中，请稍候…'
       try {
         const f = $('pg-ref').files?.[0]
+        const fEnd = $('pg-ref-end').files?.[0]
         const dataUrl = f ? await fileToDataUrl(f) : ''
+        const endDataUrl = fEnd ? await fileToDataUrl(fEnd) : ''
         if (model.includes('video')) {
           const r = await api('/v1/videos', {
             method: 'POST',
-            body: JSON.stringify({ model, prompt, aspect_ratio: ratio, ...(dataUrl ? { image_base64: dataUrl } : {}) }),
+            body: JSON.stringify({
+              model,
+              prompt,
+              aspect_ratio: ratio,
+              ...(dataUrl ? { image_base64: dataUrl } : {}),
+              ...(endDataUrl ? { end_image_base64: endDataUrl } : {}),
+            }),
           })
           const v = r.data
-          if (v?.url) {
+          const safeVid = safeMediaSrc(v?.url)
+          if (safeVid) {
             $('pg-msg').textContent = '视频生成完成'
-            $('pg-out').innerHTML = '<video controls src="' + v.url + '"></video>'
+            $('pg-out').innerHTML = '<video controls src="' + escHtml(safeVid) + '"></video>'
           } else {
             $('pg-msg').textContent = '任务已提交：' + JSON.stringify(v)
           }
+        } else if (model === 'compare') {
+          const r = await api('/v1/images/generations', {
+            method: 'POST',
+            body: JSON.stringify({ model: 'compare', compare: true, prompt, aspect_ratio: ratio, ...(dataUrl ? { images_base64: [dataUrl] } : {}) }),
+          })
+          const items = r.data?.data || []
+          if (!items.length) throw new Error(r.data?.error?.message || '双引擎均未返回图片')
+          $('pg-msg').textContent = '双引擎 A/B 对比完成，共 ' + items.length + ' 组结果'
+          $('pg-out').innerHTML = '<div class="ab-grid">' + items.map(it => {
+            const src = safeMediaSrc(it.url || (it.b64_json ? ('data:image/png;base64,' + it.b64_json) : ''))
+            return '<div class="ab-cell"><div class="muted"><b>' + escHtml(it.engine || it.model || 'engine') + '</b></div>' + (src ? '<img src="' + escHtml(src) + '" />' : '<div class="muted">无有效图片地址</div>') + '</div>'
+          }).join('') + '</div>'
         } else {
           const r = await api('/v1/images/generations', {
             method: 'POST',
-            body: JSON.stringify({ model, prompt, aspect_ratio: ratio, ...(dataUrl ? { images_base64: [dataUrl] } : {}) }),
+            body: JSON.stringify({ model, prompt, aspect_ratio: ratio, n: count, ...(dataUrl ? { images_base64: [dataUrl] } : {}) }),
           })
           const items = r.data?.data || []
           if (!items.length) throw new Error(r.data?.error?.message || '未返回图片')
           $('pg-msg').textContent = '生成完成，共 ' + items.length + ' 张'
-          $('pg-out').innerHTML = items.map(it => '<img src="' + (it.url || ('data:image/png;base64,' + it.b64_json)) + '" />').join('')
+          $('pg-out').innerHTML = '<div class="ab-grid">' + items.map(it => {
+            const src = safeMediaSrc(it.url || (it.b64_json ? ('data:image/png;base64,' + it.b64_json) : ''))
+            return '<div class="ab-cell">' + (src ? '<img src="' + escHtml(src) + '" />' : '<div class="muted">无有效图片地址</div>') + '</div>'
+          }).join('') + '</div>'
         }
       } catch (e) { $('pg-msg').textContent = '失败：' + e.message }
       finally { $('btn-gen').disabled = false }
     }
-    $('btn-save-key').onclick = () => { apiKey = $('api-key').value.trim(); sessionStorage.setItem('doubao_hub_key', apiKey); loadAll(); checkStatus(); loadTasks() }
-    $('btn-refresh').onclick = () => { loadAll(); checkStatus(); loadTasks() }
+    async function runDoctorUi() {
+      $('btn-doctor').disabled = true
+      $('doctor-box').style.display = 'flex'
+      $('doctor-summary').textContent = '正在执行只读健康体检…'
+      try {
+        const r = await api('/v1/hub/doctor')
+        $('doctor-badge').textContent = r.data?.ok ? '健康' : '发现异常'
+        $('doctor-badge').className = 'pill ' + (r.data?.ok ? 'ok' : 'warn')
+        $('doctor-summary').textContent = r.data?.summary || ''
+        $('doctor-list').innerHTML = (r.data?.checks || []).map(c =>
+          '<div class="item"><div><b>' + escHtml(c.title || c.id) + '</b><div class="muted">' + escHtml(c.detail || '') + '</div></div><span class="pill ' + (c.status === 'ok' ? 'ok' : (c.status === 'fail' || c.status === 'warn' ? 'warn' : '')) + '">' + escHtml(c.summary || c.status) + '</span></div>'
+        ).join('')
+      } catch (e) { $('doctor-summary').textContent = '体检失败：' + e.message }
+      finally { $('btn-doctor').disabled = false }
+    }
+    async function loadGptConfig() {
+      try {
+        const r = await api('/v1/hub/gpt/config')
+        const d = r.data || {}
+        $('gpt-badge').textContent = d.ready ? '已就绪 (' + (d.mode || 'api') + ')' : '未配置'
+        $('gpt-badge').className = 'pill ' + (d.ready ? 'ok' : '')
+        if (d.mode) $('gpt-mode').value = d.mode
+        if (d.baseUrl !== undefined) $('gpt-url').value = d.baseUrl || ''
+        if (d.model) $('gpt-model').value = d.model
+        if (d.cdpPort) $('gpt-cdp').value = d.cdpPort
+        $('gpt-key').placeholder = d.hasApiKey ? '已保存（留空保持不变）' : 'API Key（可选）'
+      } catch {}
+    }
+    async function saveGptConfig() {
+      $('btn-gpt-save').disabled = true
+      $('gpt-msg').textContent = '保存中…'
+      try {
+        const keyVal = $('gpt-key').value.trim()
+        const r = await api('/v1/hub/gpt/config', {
+          method: 'POST',
+          body: JSON.stringify({
+            mode: $('gpt-mode').value,
+            baseUrl: $('gpt-url').value.trim(),
+            model: $('gpt-model').value.trim() || 'gpt-image-1',
+            cdpPort: Number($('gpt-cdp').value) || 9222,
+            ...(keyVal ? { apiKey: keyVal } : {}),
+          }),
+        })
+        $('gpt-key').value = ''
+        $('gpt-msg').textContent = r.data?.ready ? '已保存并就绪，可直接用于 gpt-image 与三引擎对比。' : '已保存（填写 Base URL 或切换浏览器模式后生效）。'
+        loadGptConfig()
+      } catch (e) { $('gpt-msg').textContent = '保存失败：' + e.message }
+      finally { $('btn-gpt-save').disabled = false }
+    }
+    $('btn-save-key').onclick = () => { apiKey = $('api-key').value.trim(); sessionStorage.setItem('doubao_hub_key', apiKey); loadAll(); checkStatus(); loadTasks(); loadGptConfig() }
+    $('btn-doctor').onclick = runDoctorUi
+    $('btn-refresh').onclick = () => { loadAll(); checkStatus(); loadTasks(); loadGptConfig() }
+    $('btn-gpt-save').onclick = saveGptConfig
+    $('pg-prompt').addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); runGen() } })
     $('btn-ck-status').onclick = checkStatus
     $('btn-checkin').onclick = runCheckin
     $('btn-ck-reset').onclick = resetRisk
     $('btn-login').onclick = startLogin
     $('btn-login-cancel').onclick = cancelLogin
     $('btn-tasks').onclick = loadTasks
+    $('btn-claim-all').onclick = claimAllTasks
     $('btn-gen').onclick = runGen
+    $('btn-vis').onclick = runVision
+    $('btn-vis-to-gen').onclick = () => { $('pg-prompt').value = $('vis-out').textContent; $('pg-prompt').focus() }
     document.querySelectorAll('[data-copy]').forEach(b => {
       b.onclick = () => navigator.clipboard?.writeText($(b.dataset.copy).textContent).then(() => { const old = b.textContent; b.textContent = '已复制 ✓'; setTimeout(() => b.textContent = old, 1200) })
     })
-    loadAll(); checkStatus(); loadTasks()
+    loadAll(); checkStatus(); loadTasks(); loadGptConfig()
   </script>
 </body>
 </html>

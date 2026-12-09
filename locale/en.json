@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Doubao + Muse Free Media Hub",
-    "description": "Zero-API-Key multimodal compute hub powered by Doubao (Seedream/Seedance) & Muse: includes zero-dependency ComfyUI nodes, standard stdio/HTTP MCP for Claude Code & Cursor, OpenAI/Anthropic gateway with Base64 image/video reference inputs, multi-account failover, and native DSH plugin UI. Strictly for personal study and interoperability research."
+    "title": "Doubao Multimodal & Check-in Hub",
+    "description": "Zero-API-Key DeepSeek Harness plugin for Doubao 15 chat/work models, free Doubao Vision (OCR/UI/debug/reverse-prompt), Seedream images, watermark-free Seedance videos, stealth daily check-in & milestone rewards, one-click Doctor diagnostics, and a composer quota capsule — with optional Muse/GPT engines, OpenAI/Anthropic/MCP gateway, and zero-dep ComfyUI nodes. Strictly for personal study and interoperability research."
   }
 }

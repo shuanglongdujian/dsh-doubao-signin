@@ -17,6 +17,7 @@ import { createDoubaoEngine } from '../src/doubao-engine.js'
 import { createOpenAIGateway } from '../src/openai-gateway.js'
 import { createMuseStore } from '../src/muse-store.js'
 import { createMuseEngine } from '../src/muse-engine.js'
+import { createGptImageEngine } from '../src/gpt-image-engine.js'
 import { installSystemCaCertificates } from '../src/direct.js'
 
 installSystemCaCertificates()
@@ -29,6 +30,7 @@ import { buildDirectQuery } from '../src/direct.js'
 import { querySigninState, smartPerformCheckin, readCheckinRiskSummary, clearAllCheckinRiskAttempts } from '../src/doubao-checkin.js'
 import { queryTasks } from '../src/doubao-tasks.js'
 import { claimTaskReward } from '../src/doubao-task-actions.js'
+import { runDoctor } from '../src/doctor.js'
 
 const argv = process.argv.slice(2)
 const hasFlag = name => argv.includes(`--${name}`)
@@ -102,6 +104,7 @@ const engine = createDoubaoEngine({
 
 const museStore = createMuseStore({ persist: true })
 const museEngine = createMuseEngine({ store: museStore })
+const gptEngine = createGptImageEngine()
 
 let loginState = { phase: 'idle', message: '' }
 let loginAbort = null
@@ -150,6 +153,24 @@ const hubActions = {
     if (!cookie.header) return { ok: false, tasks: [], milestones: [], message: '尚未登录，请先扫码登录。' }
     return queryTasks({ cookieHeader: cookie.header, ids: getIdentity().identity ?? {} })
   },
+  readDoctor: () => runDoctor({
+    cookieSource,
+    listAccounts: listEnabledAccounts,
+    resolveIdentity: () => getIdentity().identity ?? {},
+    readCheckinStatus: async () => {
+      const cookie = await cookieSource().catch(() => ({ header: '' }))
+      if (!cookie.header) return { ok: false, state: 'no_cookie', message: '尚未登录' }
+      return querySigninState({ cookieHeader: cookie.header, ids: getIdentity().identity ?? {} })
+    },
+    readCheckinRisk: () => readCheckinRiskSummary(),
+    readCircuit: () => ({
+      open: engine.circuit.open,
+      remainingSec: engine.circuit.open ? Math.ceil(engine.circuit.remainingMs / 1000) : 0,
+    }),
+    readMuseStatus: () => ({ usableCount: museStore.listAccounts().filter(a => a.enabled && a.essentialOk).length }),
+    readGatewayStatus: () => ({ gatewayEnabled: true, gatewayPort: port, gatewayListening: true }),
+    readGptStatus: () => gptEngine.getStatus(),
+  }),
   claimTask: async opts => {
     const cookie = await cookieSource().catch(() => ({ header: '' }))
     if (!cookie.header) return { ok: false, message: '尚未登录，请先扫码登录。' }
@@ -185,6 +206,7 @@ const hubActions = {
 const server = createOpenAIGateway({
   engine,
   museEngine,
+  gptEngine,
   key,
   allowRemote,
   includeWorkModels: true,
@@ -194,9 +216,10 @@ const server = createOpenAIGateway({
 
 server.listen(port, host, () => {
   const displayHost = host === '0.0.0.0' ? '127.0.0.1' : host
-  console.log(`豆包 + Muse 免费多模态算力中台（Free Media Hub v1.4.0）已启动：http://${displayHost}:${port}`)
-  console.log(`  Web 控制台（扫码/签到/试跑）: http://${displayHost}:${port}/ui`)
-  console.log(`  OpenAI / Toonflow Base URL : http://${displayHost}:${port}/v1  (doubao-image / doubao-video / muse-image / muse-video / muse-spark)`)
+  console.log(`豆包 + Muse + GPT 免费多模态算力中台（Free Media Hub v1.5.0）已启动：http://${displayHost}:${port}`)
+  console.log(`  Web 控制台（扫码/签到/识图）: http://${displayHost}:${port}/ui`)
+  console.log(`  OpenAI / Toonflow Base URL : http://${displayHost}:${port}/v1  (doubao-image / doubao-video / muse-image / muse-video / muse-spark / gpt-image)`)
+  console.log(`  Vision 豆包之眼识图接口     : http://${displayHost}:${port}/v1/vision/analyze`)
   console.log(`  Anthropic Base URL         : http://${displayHost}:${port}`)
   console.log(`  HTTP MCP Endpoint          : http://${displayHost}:${port}/mcp`)
   console.log(`  Hub Status                 : http://${displayHost}:${port}/v1/hub/status`)

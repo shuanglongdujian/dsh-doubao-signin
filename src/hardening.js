@@ -27,6 +27,31 @@ export const REFUSAL_LEAD = '该内容涉嫌违反'
 /** 审核通知里嵌入的社区规范链接（兜底锚点）。 */
 export const REFUSAL_ANCHOR = 'doubao.com/legal/community_guidelines'
 
+const SENSITIVE_LINE_RE = /authorization|cookie|access[_-]?token|refresh[_-]?token|session[_-]?id|bearer\s|set-cookie|api[_-]?key|secret/i
+const SENSITIVE_COOKIE_KEY_RE = /(?:^|[._-])(?:sid|sids|uid|mfa|token|auth|secret)(?:[._-]|$)|session|csrf|clearance|passport|ttwid|odin|api[_-]?key|^cf_|^__cf|^_cfuvid$|^_dd_s|^oai-|^g_state$|^n_mh$|^ssid|^s_v_/i
+const COOKIE_ASSIGN_LINE_RE = /^\s*([A-Za-z_][\w.-]*)\s*=\s*\S/
+
+/**
+ * 上游错误正文安全脱敏片段：先按行剔除任何含凭据/Cookie 字段名的行，再压平空白并截断，
+ * 防止上游网关调试回显把 sessionid / Cookie / Token 泄漏进 Error.message 或对话历史。
+ * @param {unknown} raw - 原始错误正文。
+ * @param {number} [maxLen] - 最大字符长度（默认 400）。
+ * @returns {string} 脱敏后的单行安全摘要。
+ */
+export function sanitizeUpstreamSnippet(raw, maxLen = 400) {
+  const s = String(raw ?? '')
+  if (!s) return ''
+  const kept = []
+  for (const line of s.split(/\r?\n/)) {
+    if (SENSITIVE_LINE_RE.test(line)) continue
+    const assign = COOKIE_ASSIGN_LINE_RE.exec(line)
+    if (assign && SENSITIVE_COOKIE_KEY_RE.test(assign[1])) continue
+    kept.push(line)
+  }
+  const flat = kept.join(' ').replace(/\s+/g, ' ').trim()
+  return flat.length > maxLen ? `${flat.slice(0, maxLen)}…` : flat
+}
+
 /**
  * 判断一段（可能流式累积的）文本是不是豆包的审核通知。
  * 用前缀匹配，所以流式场景里第一个 delta 就能判出来。

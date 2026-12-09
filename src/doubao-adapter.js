@@ -9,7 +9,7 @@
  * @module src/doubao-adapter.js
  */
 import { randomUUID } from 'node:crypto'
-import { CREATIVE_MODELS, MODELS, isMuseModel, modelReasoningInfo } from './protocol.js'
+import { CREATIVE_MODELS, MODELS, isGptImageModel, isMuseModel, modelReasoningInfo } from './protocol.js'
 import { createDoubaoEngine, parseModelMode } from './doubao-engine.js'
 import { formatModelDisplayName, getEffectiveModels } from './discovery.js'
 import { cleanMuseText } from './muse-engine.js'
@@ -91,6 +91,9 @@ export function createDoubaoAdapter(deps) {
   const config = deps.config ?? {}
   const engine = deps.engine ?? createDoubaoEngine(deps)
   const museEngine = deps.museEngine
+  const gptEngine = deps.gptEngine
+  const isMuseReady = deps.isMuseReady
+  const isGptReady = deps.isGptReady
   const downloadMedia = deps.downloadMedia
   const mediaStudio = deps.mediaStudio
   const log = deps.log
@@ -140,14 +143,23 @@ export function createDoubaoAdapter(deps) {
         }))
       }
 
-      const creativeModels = Object.entries(CREATIVE_MODELS).map(([id, m]) => ({
-        provider,
-        id,
-        name: m.name,
-        description: m.desc,
-        badge: m.badge,
-        inputModalities: ['text', 'image'],
-      }))
+      const showAllCreative = config.showAllCreativeModels === true
+      const museEnabled = showAllCreative || (Boolean(museEngine) && (typeof isMuseReady === 'function' ? Boolean(isMuseReady()) : true))
+      const gptEnabled = showAllCreative || (typeof isGptReady === 'function' ? Boolean(isGptReady()) : Boolean(gptEngine?.isReady?.()))
+      const creativeModels = Object.entries(CREATIVE_MODELS)
+        .filter(([id]) => {
+          if (isMuseModel(id)) return museEnabled
+          if (isGptImageModel(id)) return gptEnabled
+          return true
+        })
+        .map(([id, m]) => ({
+          provider,
+          id,
+          name: m.name,
+          description: m.desc,
+          badge: m.badge,
+          inputModalities: ['text', 'image'],
+        }))
 
       const cloudModels = baseEntries.map(([id, m]) => ({
         provider,
@@ -264,6 +276,29 @@ export function createDoubaoAdapter(deps) {
 
       const runUpstreamEvents = async function* () {
         const baseId = parsedModel.baseModel
+        if (isGptImageModel(baseId)) {
+          const localTitle = localSessionTitle(options)
+          if (localTitle !== undefined) {
+            yield { type: 'text', text: localTitle }
+            yield { type: 'finish', reason: 'stop' }
+            return
+          }
+          if (!turnFullPrompt) {
+            throw new Error('请填写要生成的图片描述内容')
+          }
+          if (!mediaStudio?.generateImage) {
+            throw new Error('gpt-image 第三生图引擎尚未就绪，请先在设置页或 /ui 控制台配置 OpenAI 兼容端点或本机浏览器模式')
+          }
+          const res = await mediaStudio.generateImage({
+            model: 'gpt-image',
+            prompt: turnFullPrompt,
+            signal: options?.signal,
+          })
+          const items = res?.items ?? []
+          for (const item of items) yield { type: 'media', media: item, alreadyRecorded: true }
+          yield { type: 'finish', reason: 'stop' }
+          return
+        }
         if (isMuseModel(baseId)) {
           const localTitle = localSessionTitle(options)
           if (localTitle !== undefined) {

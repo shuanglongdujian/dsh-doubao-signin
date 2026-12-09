@@ -1,12 +1,13 @@
 {
   "name": "dsh-doubao-signin",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "零 API Key 的豆包(Seedream/Seedance) + Muse 免费多模态创作算力中台（Free Media Hub）：内置 ComfyUI 云端节点、OpenAI/Anthropic/MCP 网关、多账号容灾与 DeepSeek Harness 原生插件（仅限个人学习研究，禁止违法用途，后果自负）",
   "type": "module",
   "main": "./index.js",
   "bin": {
     "doubao-gateway": "./scripts/gateway.mjs",
-    "doubao-muse-mcp": "./scripts/mcp-stdio.mjs"
+    "doubao-muse-mcp": "./scripts/mcp-stdio.mjs",
+    "doubao-doctor": "./scripts/doctor.mjs"
   },
   "exports": {
     ".": "./index.js",
@@ -21,6 +22,8 @@
     "client",
     "locale",
     "scripts/gateway.mjs",
+    "scripts/doctor.mjs",
+    "scripts/build-client.mjs",
     "scripts/install-dsh.mjs",
     "scripts/install-comfyui.mjs",
     "scripts/mcp-stdio.mjs",
@@ -94,6 +97,9 @@
   "homepage": "https://github.com/shuanglongdujian/dsh-doubao-signin",
   "scripts": {
     "test": "node --test",
+    "doctor": "node scripts/doctor.mjs",
+    "build:client": "node scripts/build-client.mjs",
+    "check:client": "node scripts/build-client.mjs --check",
     "mount": "node test/live-mount.mjs",
     "gateway": "node scripts/gateway.mjs",
     "mcp": "node scripts/mcp-stdio.mjs",

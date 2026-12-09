@@ -158,6 +158,15 @@ export const CREATIVE_MODELS = {
     providerBackend: 'muse',
     badge: { text: { en: 'Muse', zh: 'Muse' }, tone: 'info' },
   },
+  'gpt-image': {
+    kind: 'chat', itemKey: 'gpt-image', name: 'ChatGPT 免费生图 (GPT Image)',
+    desc: 'ChatGPT 网页免费账户生图通道（picture_v2 + PoW）：零 API Key、支持代理直连、出图后自动隐藏会话',
+    modeId: '1', agentMode: 2, convMode: 1, effort: 3, deepThink: 0,
+    levels: [], extraParams: undefined, contextWindow: 131_072,
+    providerBackend: 'gpt-free',
+    skill: 'imageGen',
+    badge: { text: { en: 'GPT Image', zh: 'GPT 生图' }, tone: 'success' },
+  },
 }
 
 /**
@@ -167,6 +176,15 @@ export const CREATIVE_MODELS = {
  */
 export function isMuseModel(model) {
   return /^muse(?:-|$)/i.test(String(model ?? '').trim())
+}
+
+/**
+ * 判断模型 ID 是否属于 ChatGPT 网页免费生图通道。
+ * @param {string} model - 模型 ID。
+ * @returns {boolean} 是否走 ChatGPT 网页生图后端。
+ */
+export function isGptImageModel(model) {
+  return /^(?:gpt-image|chatgpt-image|gpt-4o-image)$/i.test(String(model ?? '').trim())
 }
 
 const REASONING_LEVELS = {
@@ -411,6 +429,33 @@ export function buildChatBody(req) {
     append_fields: [],
   })
 
+  // 实证修复（图生视频双消息协议）：
+  // 豆包视频技能（videoGen）携带参考图时，若把 10052 图片附件块与 10000 文本块塞进同一条 message，
+  // 服务端虽回显附件但实际会忽略参考图纯按文本出片；拆成两条独立 message（先附件、后文本）才会真正按参考图生成。
+  const isVideoWithImages = req.skill === 'videoGen'
+    && (req.imageAttachments?.length ?? 0) > 0
+    && contentBlocks.some(b => b.block_type === 10052)
+  const messages = isVideoWithImages
+    ? [
+        {
+          local_message_id: globalThis.crypto.randomUUID(),
+          content_block: contentBlocks.filter(b => b.block_type === 10052),
+          message_status: 0,
+        },
+        {
+          local_message_id: globalThis.crypto.randomUUID(),
+          content_block: contentBlocks.filter(b => b.block_type !== 10052),
+          message_status: 0,
+        },
+      ]
+    : [
+        {
+          local_message_id: globalThis.crypto.randomUUID(),
+          content_block: contentBlocks,
+          message_status: 0,
+        },
+      ]
+
   const body = {
     // 真会话：conversation_id 用服务端返回的数字 ID（持久）；
     // 新会话时留空，让服务端创建。local_conversation_id 是本次调用的本地 UUID。
@@ -422,13 +467,7 @@ export function buildChatBody(req) {
       last_section_id: '',
       last_message_index: null,
     },
-    messages: [
-      {
-        local_message_id: globalThis.crypto.randomUUID(),
-        content_block: contentBlocks,
-        message_status: 0,
-      },
-    ],
+    messages,
     option: {
       agent_mode: agentMode,
       need_deep_think: deepThink,

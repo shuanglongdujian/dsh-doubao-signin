@@ -16,7 +16,13 @@ const DSH_ROOT = process.env.DSH_ROOT ?? [
   path.resolve(ROOT, '..', '..', 'harness', 'resources', 'app', 'dsh'),
   process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'deepseek-harness', 'resources', 'app', 'dsh'),
 ].find(p => p && existsSync(path.join(p, 'node_modules', '@deepseek-ai', 'cordis')))
-if (!DSH_ROOT) throw new Error('找不到 DSH 安装目录，请设置 DSH_ROOT 环境变量')
+if (!DSH_ROOT) {
+  if (process.env.CI) {
+    console.log('⏭️ CI 环境未安装 DSH 宿主，跳过 live-mount 真实挂载验证')
+    process.exit(0)
+  }
+  throw new Error('找不到 DSH 安装目录，请设置 DSH_ROOT 环境变量')
+}
 const url = p => pathToFileURL(path.join(DSH_ROOT, p)).href
 process.env.DSH_DOUBAO_DEBUG = '0'
 
@@ -60,8 +66,8 @@ app.set('tools', toolsService)
 await mod.apply(app, CONFIG)
 
 console.log('已注册工具:', [...registered.keys()].join(', '))
-assert.equal(registered.size, 10, '应该注册十个工具')
-for (const n of ['doubao_login', 'doubao_chat', 'doubao_image', 'doubao_video', 'doubao_show_media', 'doubao_checkin', 'doubao_status', 'doubao_quota', 'doubao_accounts']) {
+assert.equal(registered.size, 11, '应该注册十一个工具')
+for (const n of ['doubao_login', 'doubao_chat', 'doubao_vision', 'doubao_image', 'doubao_video', 'doubao_show_media', 'doubao_checkin', 'doubao_task', 'doubao_status', 'doubao_quota', 'doubao_accounts']) {
   assert.ok(registered.has(n), `缺少 ${n}`)
 }
 
@@ -110,10 +116,10 @@ await assert.rejects(
   // 完全没有 logger 服务时，挂载不崩（落回 console）
   const t = makeTools()
   await mod.apply({ tools: t.service }, CONFIG)
-  assert.equal(t.registered.size, 10)
+  assert.equal(t.registered.size, 11)
 }
 
-console.log('\n✅ 真 cordis Context 挂载通过：9 个工具、schema 合规、未知模型校验、两种 logger 形态兼容')
+console.log('\n✅ 真 cordis Context 挂载通过：11 个工具、schema 合规、未知模型校验、两种 logger 形态兼容')
 void DSH_ROOT
 /* ===== 第五遍：webServer 路由注册契约（our-free-model 记录过的坑） ===== */
 {

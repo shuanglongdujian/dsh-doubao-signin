@@ -121,10 +121,11 @@ describe('参考图与通用文件上传 + content_block 10052 构造', () => {
       fileAttachments: [uploadedFile],
       messages: [{ role: 'user', content: '让这张图动起来' }],
     })
-    const blocks = body.messages[0].content_block
-    assert.equal(blocks[0].block_type, 10052)
-    assert.equal(blocks[1].block_type, 10052)
-    assert.equal(blocks[2].block_type, 10000)
+    // 图生视频（videoGen + imageAttachments）走双消息协议：第 1 条放 10052 附件块，第 2 条放 10000 文本块
+    assert.equal(body.messages.length, 2)
+    assert.equal(body.messages[0].content_block[0].block_type, 10052)
+    assert.equal(body.messages[0].content_block[1].block_type, 10052)
+    assert.equal(body.messages[1].content_block[0].block_type, 10000)
     assert.equal(JSON.parse(body.ext.input_skill).skill_type, 17)
   })
 

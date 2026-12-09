@@ -17,9 +17,20 @@
  *
  * @module src/routes.js
  */
-import { createReadStream, statSync } from 'node:fs'
-import { extname, isAbsolute, resolve } from 'node:path'
+import { appendFileSync, createReadStream, mkdirSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, extname, isAbsolute, join, resolve } from 'node:path'
 import { mediaKindForPath } from './media.js'
+
+function logRejectedRoute(reason, req) {
+  if (process.env.NODE_TEST_CONTEXT) return
+  try {
+    const logPath = join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'logs', 'dsh-doubao-signin-route.log')
+    mkdirSync(dirname(logPath), { recursive: true })
+    const line = `${new Date().toISOString()} [${reason}] ${req?.method ?? '?'} ${req?.url ?? '?'} host=${req?.headers?.host ?? '-'} origin=${req?.headers?.origin ?? '-'} site=${req?.headers?.['sec-fetch-site'] ?? '-'}\n`
+    appendFileSync(logPath, line, 'utf8')
+  } catch { /* ignore */ }
+}
 
 const MIME_BY_MEDIA_EXT = {
   '.png': 'image/png',
@@ -68,6 +79,12 @@ export const LOGIN_CANCEL_ROUTE_PATH = '/plugins/dsh-doubao-signin/login/cancel'
 /** 插件运行状态与网关摘要路由（只读）。 */
 export const STATUS_ROUTE_PATH = '/plugins/dsh-doubao-signin/status'
 
+/** 一键体检诊断路由（只读，GET）。 */
+export const DOCTOR_ROUTE_PATH = '/plugins/dsh-doubao-signin/doctor'
+
+/** 第三生图引擎（gpt-image）配置查询与保存路由（GET/POST）。 */
+export const GPT_CONFIG_ROUTE_PATH = '/plugins/dsh-doubao-signin/gpt/config'
+
 /** 手动解除风控熔断冷却路由（用户在网页或中转浏览器完成滑块验证后调用）。 */
 export const CIRCUIT_RESET_ROUTE_PATH = '/plugins/dsh-doubao-signin/circuit/reset'
 
@@ -88,6 +105,8 @@ export const MEDIA_GENERATE_ROUTE_PATH = '/plugins/dsh-doubao-signin/media/gener
 export const MEDIA_MUTATE_ROUTE_PATH = '/plugins/dsh-doubao-signin/media/mutate'
 export const MEDIA_REVEAL_ROUTE_PATH = '/plugins/dsh-doubao-signin/media/reveal'
 export const MEDIA_RECIPES_ROUTE_PATH = '/plugins/dsh-doubao-signin/media/recipes'
+/** 零成本豆包之眼视觉识图 / 反推提示词路由（POST）。 */
+export const VISION_ANALYZE_ROUTE_PATH = '/plugins/dsh-doubao-signin/vision/analyze'
 export const MEDIA_ASSETS_ROUTE_PATH = '/plugins/dsh-doubao-signin/media/assets'
 export const MEDIA_MONTAGE_ROUTE_PATH = '/plugins/dsh-doubao-signin/media/montage'
 
@@ -154,13 +173,14 @@ export function hostMatchesListener(host, localAddress) {
 }
 
 /**
- * Origin 是否本机回环（缺失视为放行——同源 fetch 在部分内核不带）。
+ * Origin 是否本机回环（缺失视为放行——桌面桥或同源部分内核不带；显式 `null` 一律拒绝）。
  * @param {string|undefined} origin - 请求 Origin 头。
  * @param {string|undefined} localAddress - socket 本地地址。
  * @returns {boolean} 可信。
  */
 export function originIsLoopback(origin, localAddress) {
   if (typeof origin !== 'string' || origin.trim() === '') return true
+  if (origin.trim().toLowerCase() === 'null') return false
   try {
     return hostMatchesListener(new URL(origin).host, localAddress)
   } catch {
@@ -169,30 +189,71 @@ export function originIsLoopback(origin, localAddress) {
 }
 
 /**
+ * DSH 宿主访问控制闸门：若宿主提供 `connection.requestRejection` 则优先校验宿主会话令牌。
+ * 结合 `passLoopback`（Host + Origin + Referer + Sec-Fetch-Site）构成双层纵深防御；
+ * 同时兼容 Electron 桌面协议桥（`dsh-app://app` 转发时会删除 Origin / Sec-Fetch-Site 并注入宿主签名 Cookie）。
+ * @param {object} ctx - cordis 上下文。
+ * @param {object} req - HTTP 请求。
+ * @param {object} res - HTTP 响应。
+ * @returns {boolean} 通过返回 true，已拒绝返回 false。
+ */
+export function passHostAccess(ctx, req, res) {
+  let connection
+  try {
+    connection = typeof ctx?.get === 'function' ? ctx.get('connection') : ctx?.connection
+  } catch {
+    connection = undefined
+  }
+  if (typeof connection?.requestRejection === 'function') {
+    const rejection = connection.requestRejection({
+      headers: req.headers,
+      url: req.url,
+      method: req.method,
+    })
+    if (typeof rejection === 'number') {
+      logRejectedRoute(`host-auth-${rejection}`, req)
+      res.writeHead(rejection, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+      res.end(JSON.stringify({ error: 'unauthorized' }))
+      return false
+    }
+  }
+  return true
+}
+
+/**
  * 判断请求是否通过 loopback + 跨站防御闸门（Host + Origin + Referer + Sec-Fetch-Site）。
+ * 注意：Chromium 中本机跨端口请求报 `Sec-Fetch-Site: same-site`（端口不参与 site 判定），
+ * 因此当 `Sec-Fetch-Site` 存在时只放行 `same-origin` 与 `none`，`same-site` 与 `cross-site` 均拒绝。
  * @param {object} req - 请求。
  * @param {object} res - 响应。
  * @returns {boolean} 通过则 true。
  */
 function passLoopback(req, res) {
   if (!hostMatchesListener(req.headers.host, req.socket?.localAddress)) {
+    logRejectedRoute('host-not-trusted', req)
     res.writeHead(403, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ error: 'host-not-trusted' }))
     return false
   }
   if (!originIsLoopback(req.headers.origin, req.socket?.localAddress)) {
+    logRejectedRoute('origin-not-trusted', req)
     res.writeHead(403, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ error: 'origin-not-trusted' }))
     return false
   }
-  const fetchSite = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase()
-  if (fetchSite === 'cross-site') {
-    res.writeHead(403, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ error: 'cross-site-blocked' }))
-    return false
+  const rawFetchSite = req.headers['sec-fetch-site']
+  if (typeof rawFetchSite === 'string' && rawFetchSite.trim() !== '') {
+    const fetchSite = rawFetchSite.trim().toLowerCase()
+    if (fetchSite !== 'same-origin' && fetchSite !== 'none') {
+      logRejectedRoute(`fetch-site-${fetchSite}`, req)
+      res.writeHead(403, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: fetchSite === 'same-site' ? 'same-site-blocked' : 'cross-site-blocked' }))
+      return false
+    }
   }
   const referer = req.headers.referer
   if (typeof referer === 'string' && referer.trim() !== '' && !originIsLoopback(referer, req.socket?.localAddress)) {
+    logRejectedRoute('referer-not-trusted', req)
     res.writeHead(403, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ error: 'referer-not-trusted' }))
     return false
@@ -229,6 +290,9 @@ export function registerQuotaRoute(ctx, {
   pollVerify,
   cancelVerify,
   readStatus,
+  readDoctor,
+  readGptConfig,
+  saveGptConfig,
   resetCircuit,
   readModels,
   refreshModels,
@@ -249,6 +313,7 @@ export function registerQuotaRoute(ctx, {
   startMuseLogin,
   pollMuseLogin,
   cancelMuseLogin,
+  analyzeVisionRoute,
   webServer,
   log = {},
 }) {
@@ -256,7 +321,13 @@ export function registerQuotaRoute(ctx, {
     const server = webServer ?? ctx.webServer
     if (!server || typeof server.register !== 'function') return
     const disposers = []
-    const route = entry => disposers.push(server.register(entry))
+    const route = entry => disposers.push(server.register({
+      ...entry,
+      handler: async (req, res) => {
+        if (!passHostAccess(ctx, req, res)) return
+        return entry.handler(req, res)
+      },
+    }))
 
     /**
      * 发 JSON 响应。
@@ -303,6 +374,55 @@ export function registerQuotaRoute(ctx, {
         }
       },
     })
+
+    if (typeof readDoctor === 'function') {
+      route({
+        kind: 'exact',
+        path: DOCTOR_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'GET') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            json(res, 200, await readDoctor())
+          } catch (error) {
+            log.error?.(`doctor route 失败: ${error.message}`)
+            json(res, 500, { ok: false, summary: '体检执行失败', checks: [] })
+          }
+        },
+      })
+    }
+
+    if (typeof readGptConfig === 'function' || typeof saveGptConfig === 'function') {
+      route({
+        kind: 'exact',
+        path: GPT_CONFIG_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method === 'GET') {
+            try {
+              const out = typeof readGptConfig === 'function' ? await readGptConfig() : { ok: true, ready: false }
+              json(res, 200, out)
+            } catch (error) {
+              log.error?.(`gpt config get 失败: ${error.message}`)
+              json(res, 500, { ok: false, error: 'gpt-config-read-failed' })
+            }
+            return
+          }
+          if (req.method === 'POST') {
+            if (typeof saveGptConfig !== 'function') { json(res, 405, { error: 'method not allowed' }); return }
+            try {
+              const body = await readJsonReqBody(req)
+              json(res, 200, await saveGptConfig(body ?? {}))
+            } catch (error) {
+              log.error?.(`gpt config save 失败: ${error.message}`)
+              json(res, 500, { ok: false, error: error.message || 'gpt-config-save-failed' })
+            }
+            return
+          }
+          json(res, 405, { error: 'method not allowed' })
+        },
+      })
+    }
 
     if (typeof readCheckinStatus === 'function') {
       route({
@@ -886,6 +1006,23 @@ export function registerQuotaRoute(ctx, {
       },
     })
 
+    if (typeof analyzeVisionRoute === 'function') {
+      route({
+        kind: 'exact',
+        path: VISION_ANALYZE_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            const body = await readJsonReqBody(req, 12 * 1024 * 1024)
+            const out = await analyzeVisionRoute(body)
+            json(res, out?.ok === false ? 400 : 200, out ?? { ok: false, error: 'vision-empty' })
+          } catch (error) {
+            json(res, 400, { ok: false, error: error.message || 'vision-analyze-failed' })
+          }
+        },
+      })
+    }
     if (typeof readMuseStatus === 'function') {
       route({
         kind: 'exact',

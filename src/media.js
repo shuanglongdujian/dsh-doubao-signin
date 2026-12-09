@@ -211,13 +211,67 @@ export function pickVideoInfo(raw) {
   const durationMs = Number(chosen?.duration_ms ?? raw.duration_ms)
     || (Number.isFinite(durationSec) && durationSec > 0 ? Math.round(durationSec * 1000) : undefined)
 
+  const vid = String(raw.vid ?? raw.video_id ?? parsedModel?.vid ?? parsedModel?.video_id ?? '').trim() || undefined
   return {
     kind: 'video',
     url,
+    ...(vid ? { vid } : {}),
     ...(posterUrl ? { posterUrl } : {}),
     ...(width ? { width } : {}),
     ...(height ? { height } : {}),
     ...(durationMs ? { durationMs } : {}),
+  }
+}
+
+/** 豆包视频/图片去水印官方接口路径（视频必须传 `{ vid: [vid] }`）。 */
+export const NOWM_RESOURCE_PATH = '/creativity/resource/get_without_watermark'
+
+/**
+ * 调用豆包 `/creativity/resource/get_without_watermark`（`{ vid: [vid] }`）换取真正无水印 MP4 下载直链。
+ * 失败或不可用时静默返回 `null`，由调用方回落原流，绝不中断已出片视频的交付。
+ * @param {string} vid - 豆包视频 ID。
+ * @param {object} [opts] - `{ cookieHeader, fetchImpl, signal, timeoutMs, origin }`。
+ * @returns {Promise<{url: string, duration?: number, videoModel?: object}|null>} 无水印直链信息或 null。
+ */
+export async function fetchVideoNoWatermarkUrl(vid, opts = {}) {
+  const cleanVid = String(vid ?? '').trim()
+  if (!cleanVid) return null
+  const {
+    cookieHeader = '',
+    fetchImpl = fetch,
+    signal,
+    timeoutMs = 20_000,
+    origin = 'https://www.doubao.com',
+  } = opts
+  if (!cookieHeader) return null
+  try {
+    const res = await fetchImpl(`${origin.replace(/\/+$/, '')}${NOWM_RESOURCE_PATH}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/plain, */*',
+        origin,
+        referer: `${origin}/chat`,
+        cookie: cookieHeader,
+        'agw-js-conv': 'str',
+      },
+      body: JSON.stringify({ vid: [cleanVid] }),
+      signal: signal ?? AbortSignal.timeout(timeoutMs),
+    })
+    if (!res?.ok) return null
+    const json = await res.json().catch(() => null)
+    const entry = json?.data?.download_video?.[cleanVid]
+    const url = typeof entry?.download_url === 'string' ? entry.download_url.trim() : ''
+    if (!url) return null
+    let videoModel
+    try { videoModel = entry.video_model ? JSON.parse(entry.video_model) : undefined } catch { /* ignore */ }
+    return {
+      url,
+      ...(typeof entry.duration === 'number' ? { duration: entry.duration } : {}),
+      ...(videoModel ? { videoModel } : {}),
+    }
+  } catch {
+    return null
   }
 }
 

@@ -435,8 +435,8 @@ export function createDoubaoEngine(deps) {
       imageAttachments: options.imageAttachments,
       fileAttachments: options.fileAttachments,
     })
-    const blocks = body.messages?.[0]?.content_block ?? []
-    const textBlock = blocks.find(b => b?.block_type === 10000)?.content?.text_block
+    const allBlocks = (body.messages ?? []).flatMap(m => (Array.isArray(m?.content_block) ? m.content_block : []))
+    const textBlock = allBlocks.find(b => b?.block_type === 10000)?.content?.text_block
     const budget = applyPromptBudget(textBlock?.text ?? '')
     if (budget.truncated && textBlock) textBlock.text = budget.text
 
@@ -725,7 +725,7 @@ export function createDoubaoEngine(deps) {
       const cookieRes = await cookieSource().catch(() => ({ header: '' }))
       const identity = pickIdentity()
       for (const src of imgSources) {
-        const { bytes, filename } = await resolveMediaSourceBytes(src, { fetchImpl, signal: options.signal })
+        const { bytes, filename } = await resolveMediaSourceBytes(src, { fetchImpl, signal: options.signal, requireImage: true })
         resolvedImages.push(await uploadImage({ bytes, filename, cookieHeader: cookieRes.header, identity, fetchImpl, signal: options.signal }))
       }
       for (const src of fileSources) {

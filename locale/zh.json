@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "豆包 + Muse 免费多模态算力中台（Free Media Hub）",
-    "description": "零 API Key 的豆包(Seedream/Seedance) + Muse 免费多模态算力中台：内置 ComfyUI 零依赖节点、标准 stdio/HTTP MCP（Claude Code / Cursor）、OpenAI/Anthropic 兼容网关、Base64 图生图/图生视频、多账号容灾与 DSH 原生任务/签到插件。仅限个人学习与兼容性研究使用，严禁违法违规用途，后果自负。"
+    "title": "豆包多模态与签到插件（Doubao Hub）",
+    "description": "零 API Key 接入豆包 15 对话/工作模型、豆包之眼免费识图、Seedream 生图、Seedance 无水印生视频、隐身每日签到与里程碑领奖、一键体检（Doctor）及输入框实时额度胶囊；可选扩展 Muse / GPT 生图、OpenAI/Anthropic/MCP 网关与 ComfyUI 零依赖节点。仅限个人学习与兼容性研究使用，严禁违法违规用途，后果自负。"
   }
 }

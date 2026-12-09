@@ -19,8 +19,16 @@
  * @module src/doubao-task-actions.js
  */
 import { LOGIN_INVALID, CAMPAIGN_SCENE } from './signin-status.js'
-import { campaignUrl, campaignHeaders, smartPerformCheckin, readJsonPayload } from './doubao-checkin.js'
+import {
+  campaignUrl,
+  campaignHeaders,
+  smartPerformCheckin,
+  browserClaimRewardsViaHeadless,
+  readJsonPayload,
+} from './doubao-checkin.js'
+import { findBrowser } from './login.js'
 import { queryTasks, statusLabel } from './doubao-tasks.js'
+import { sanitizeUpstreamSnippet } from './hardening.js'
 
 /** event/report 接口。 */
 export const EVENT_REPORT_PATH = '/alice/ug/event/report'
@@ -55,8 +63,8 @@ export async function submitWorkFields({ cookieHeader, fields = [], ids = {}, fe
     }
     if (res?.ok === false || (res?.status ?? 200) >= 400 || !json || code !== 0 || bizError) {
       const detail = bizError
-        ? `业务错误 ${bizError.code ?? '?'}: ${bizError.message ?? ''}`
-        : `HTTP ${res?.status ?? '?'} code=${json?.code ?? '?'}: ${String(json?.msg ?? text).slice(0, 120)}`
+        ? `业务错误 ${bizError.code ?? '?'}: ${sanitizeUpstreamSnippet(bizError.message ?? '', 120)}`
+        : `HTTP ${res?.status ?? '?'} code=${json?.code ?? '?'}: ${sanitizeUpstreamSnippet(json?.msg ?? text, 120)}`
       return { ok: false, state: 'failed', message: `提交工作领域失败（${detail}）` }
     }
     let taskId = json?.data?.task_id ? String(json.data.task_id) : ''
@@ -81,15 +89,81 @@ export async function submitWorkFields({ cookieHeader, fields = [], ids = {}, fe
 }
 
 /**
- * 领取任务奖励（自动兼容每日签到、工作领域任务、以及按 taskCode 反查 task_id）。
- * @param {object} opts - `{ cookieHeader, taskId, taskCode, fields, ids, fetchImpl }`。
+ * 领取任务奖励（自动兼容每日签到、工作领域任务、累计里程碑与其它任务；真机优先走隐身无头浏览器真 `bdms.js` 签名）。
+ * @param {object} opts - `{ cookieHeader, taskId, taskCode, fields, ids, fetchImpl, preferHeadless, browserPath, headlessClaimImpl }`。
  * @returns {Promise<object>} 结果。
  */
-export async function claimTaskReward({ cookieHeader, taskId, taskCode, fields, ids = {}, fetchImpl = fetch } = {}) {
+export async function claimTaskReward({
+  cookieHeader,
+  taskId,
+  taskCode,
+  fields,
+  ids = {},
+  fetchImpl = fetch,
+  preferHeadless,
+  browserPath,
+  headlessClaimImpl,
+} = {}) {
   if (!cookieHeader) return { ok: false, state: 'no_cookie', message: '没有登录凭据' }
 
   if (taskCode === 'daily_signin') {
-    return smartPerformCheckin({ cookieHeader, ids, fetchImpl, preferHeadless: fetchImpl === fetch })
+    return smartPerformCheckin({ cookieHeader, ids, fetchImpl, preferHeadless: preferHeadless ?? (fetchImpl === fetch), browserPath })
+  }
+
+  if (taskCode === 'c2b_guide') {
+    return {
+      ok: false,
+      state: 'external_guide',
+      message: '「拉上团队一起用」为企业微信认证外部引导任务，需在豆包活动页手动认证，无法通过接口自动领奖。',
+    }
+  }
+
+  if (taskCode === 'all' || taskCode === '__all__') {
+    return claimAllPendingRewards({
+      cookieHeader,
+      ids,
+      fields,
+      fetchImpl,
+      preferHeadless,
+      browserPath,
+      headlessClaimImpl,
+      includeCheckin: true,
+    })
+  }
+
+  const fieldLabels = Array.isArray(fields)
+    ? fields.map(f => WORK_FIELDS.find(w => w.id === f)?.label || String(f))
+    : []
+
+  const useHeadless = (preferHeadless ?? (fetchImpl === fetch)) !== false
+    && Boolean(taskCode)
+    && (typeof headlessClaimImpl === 'function' || (!process.env.NODE_TEST_CONTEXT && Boolean(browserPath || findBrowser())))
+
+  if (useHeadless) {
+    const claimRunner = headlessClaimImpl ?? browserClaimRewardsViaHeadless
+    const hRes = await claimRunner({
+      cookieHeader,
+      ids,
+      taskCodes: [taskCode],
+      fields: Array.isArray(fields) ? fields : [],
+      fieldLabels,
+      browserPath,
+    }).catch(err => ({ ok: false, state: 'error', via: 'headless_browser', claimed: [], skipped: [], failed: [], totalReward: 0, message: err?.message || '无头浏览器领奖异常' }))
+    if (hRes?.ok) {
+      const first = hRes.claimed?.[0]
+      return {
+        ok: true,
+        via: 'headless_browser',
+        taskId: String(taskId || ''),
+        reward: Number(first?.reward ?? hRes.totalReward ?? 0),
+        alreadyClaimed: hRes.claimed?.length === 0 && hRes.skipped?.some(s => s.state === 'already_claimed'),
+        claimed: hRes.claimed ?? [],
+        message: hRes.message || `领取成功${hRes.totalReward ? ` +${hRes.totalReward} 额度` : ''}`,
+      }
+    }
+    if (hRes && ['unlogged', 'risk_blocked', 'not_ready', 'already_claimed', 'external_guide'].includes(hRes.state)) {
+      return hRes
+    }
   }
 
   // 里程碑奖励（points_milestone_500 / 2000 / 5000）：官方走 campaign_group_code + campaign_item_code 领取，无需 task_id
@@ -105,7 +179,7 @@ export async function claimTaskReward({ cookieHeader, taskId, taskCode, fields, 
 
   let id = taskId ? String(taskId) : ''
   if (!isMilestone && taskCode === 'select_work_fields') {
-    if (Array.isArray(fields) && fields.length > 0) {
+    if (!id && Array.isArray(fields) && fields.length > 0) {
       const submitted = await submitWorkFields({ cookieHeader, fields, ids, fetchImpl })
       if (!submitted.ok) return submitted
       if (submitted.taskStatus === 3) {
@@ -113,7 +187,15 @@ export async function claimTaskReward({ cookieHeader, taskId, taskCode, fields, 
       }
       id = submitted.taskId
     } else if (!id) {
-      return { ok: false, message: '请至少选择一个工作领域。' }
+      const live = await queryTasks({ cookieHeader, ids, fetchImpl }).catch(() => null)
+      const match = live?.tasks?.find(t => t.code === 'select_work_fields')
+      if (match?.taskId && match.status === 2) {
+        id = match.taskId
+      } else if (match?.status === 3) {
+        return { ok: true, alreadyClaimed: true, taskId: match.taskId || '', message: '工作领域任务奖励已领取。' }
+      } else {
+        return { ok: false, message: '请至少选择一个工作领域。' }
+      }
     }
   }
 
@@ -160,8 +242,8 @@ export async function claimTaskReward({ cookieHeader, taskId, taskCode, fields, 
     }
     if (res?.ok === false || (res?.status ?? 200) >= 400 || !json || code !== 0 || bizError) {
       const detail = bizError
-        ? `业务错误 ${bizError.code ?? '?'}: ${bizError.message ?? ''}`
-        : `HTTP ${res?.status ?? '?'} code=${json?.code ?? '?'} ${String(json?.msg ?? text).slice(0, 120)}`
+        ? `业务错误 ${bizError.code ?? '?'}: ${sanitizeUpstreamSnippet(bizError.message ?? '', 120)}`
+        : `HTTP ${res?.status ?? '?'} code=${json?.code ?? '?'} ${sanitizeUpstreamSnippet(json?.msg ?? text, 120)}`
       const fpHint = ids?.deviceId
         ? '请确认任务前置条件已完成（或尝试在豆包客户端/验证页打开活动页后重试）。'
         : '当前缺少本机设备指纹（device_id），建议在登录/验证窗口访问一次豆包活动页后再试。'
@@ -181,6 +263,122 @@ export async function claimTaskReward({ cookieHeader, taskId, taskCode, fields, 
     }
   } catch (error) {
     return { ok: false, state: 'error', taskId: String(id), message: `领奖请求失败: ${error.message}` }
+  }
+}
+
+/**
+ * 一键自动闭环：检查并领取所有可领任务（含 `select_work_fields`）与已达标里程碑（`500 / 2000 / 5000`），可选先跑每日签到。
+ * @param {object} opts - `{ cookieHeader, ids, includeCheckin, fields, fetchImpl, preferHeadless, browserPath, headlessClaimImpl }`。
+ * @returns {Promise<object>} 汇总结果。
+ */
+export async function claimAllPendingRewards({
+  cookieHeader,
+  ids = {},
+  includeCheckin = false,
+  fields = [],
+  fetchImpl = fetch,
+  preferHeadless,
+  browserPath,
+  headlessClaimImpl,
+} = {}) {
+  if (!cookieHeader) {
+    return { ok: false, state: 'no_cookie', claimed: [], skipped: [], failed: [], totalReward: 0, pendingMilestones: false, message: '没有登录凭据' }
+  }
+
+  let checkinRes = null
+  if (includeCheckin) {
+    checkinRes = await smartPerformCheckin({
+      cookieHeader,
+      ids,
+      fetchImpl,
+      preferHeadless: preferHeadless ?? (fetchImpl === fetch),
+      browserPath,
+    })
+  }
+
+  const live = await queryTasks({ cookieHeader, ids, fetchImpl }).catch(() => null)
+  const claimableCodes = []
+  if (live?.ok) {
+    for (const t of live.tasks ?? []) {
+      if (!t?.code || t.code === 'daily_signin' || t.code === 'c2b_guide') continue
+      if (t.status === 2 || (t.code === 'select_work_fields' && t.status === 1 && Array.isArray(fields) && fields.length > 0)) {
+        claimableCodes.push(t.code)
+      }
+    }
+    for (const m of live.milestones ?? []) {
+      if (m?.code && m.claimable && !m.claimed) {
+        claimableCodes.push(m.code)
+      }
+    }
+  }
+
+  if (!claimableCodes.length && live?.ok) {
+    const checkinReward = Number(checkinRes?.after?.reward || 0)
+    return {
+      ok: checkinRes ? checkinRes.ok !== false : true,
+      state: checkinRes?.state || 'nothing_to_claim',
+      checkin: checkinRes,
+      claimed: [],
+      skipped: [],
+      failed: [],
+      totalReward: checkinRes?.state === 'signed' ? checkinReward : 0,
+      pendingMilestones: false,
+      message: checkinRes
+        ? `${checkinRes.message}（当前无额外待领任务或里程碑）`
+        : '当前没有可领取的任务或已达标里程碑。',
+    }
+  }
+
+  const useHeadless = (preferHeadless ?? (fetchImpl === fetch)) !== false
+    && (typeof headlessClaimImpl === 'function' || (!process.env.NODE_TEST_CONTEXT && Boolean(browserPath || findBrowser())))
+
+  if (useHeadless) {
+    const runner = headlessClaimImpl ?? browserClaimRewardsViaHeadless
+    const fieldLabels = Array.isArray(fields)
+      ? fields.map(f => WORK_FIELDS.find(w => w.id === f)?.label || String(f))
+      : []
+    const batchRes = await runner({
+      cookieHeader,
+      ids,
+      taskCodes: claimableCodes.length ? claimableCodes : undefined,
+      fields: Array.isArray(fields) ? fields : [],
+      fieldLabels,
+      browserPath,
+    })
+    return {
+      ...batchRes,
+      checkin: checkinRes,
+    }
+  }
+
+  const claimed = []
+  const skipped = []
+  const failed = []
+  let totalReward = 0
+  for (const code of claimableCodes) {
+    const r = await claimTaskReward({ cookieHeader, taskCode: code, fields, ids, fetchImpl, preferHeadless: false })
+    if (r.ok && !r.alreadyClaimed) {
+      totalReward += Number(r.reward || 0)
+      claimed.push({ code, ok: true, reward: Number(r.reward || 0), message: r.message })
+    } else if (r.alreadyClaimed) {
+      skipped.push({ code, state: 'already_claimed', message: r.message })
+    } else {
+      failed.push({ code, state: r.state || 'failed', message: r.message })
+    }
+  }
+  const pendingMilestones = failed.some(f => f.code.startsWith('points_milestone'))
+  return {
+    ok: claimed.length > 0 || failed.length === 0,
+    state: claimed.length ? 'claimed' : (failed.length ? 'failed' : 'nothing_to_claim'),
+    checkin: checkinRes,
+    claimed,
+    skipped,
+    failed,
+    totalReward,
+    pendingMilestones,
+    message: claimed.length
+      ? `成功领取 ${claimed.length} 项${totalReward ? `（共 +${totalReward} 额度）` : ''}${failed.length ? `，另有 ${failed.length} 项失败` : ''}`
+      : (failed.length ? failed.map(f => f.message).join('；') : '没有需要领取的奖励'),
   }
 }
 
