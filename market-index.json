@@ -31,12 +31,12 @@
     {
       "name": "dsh-doubao-signin",
       "title": {
-        "en": "Doubao + Muse Free Media Hub",
-        "zh": "豆包 + Muse 免费多模态算力中台（Free Media Hub）"
+        "en": "Doubao Multimodal & Check-in Hub",
+        "zh": "豆包多模态与签到插件（Doubao Hub）"
       },
       "description": {
-        "en": "Zero-API-Key multimodal compute hub powered by Doubao (Seedream/Seedance) & Muse: includes zero-dependency ComfyUI nodes, standard stdio/HTTP MCP for Claude Code & Cursor, OpenAI/Anthropic gateway with Base64 image/video reference inputs, multi-account failover, and native DSH plugin UI. Strictly for personal study and interoperability research.",
-        "zh": "零 API Key 的豆包(Seedream/Seedance) + Muse 免费多模态算力中台：内置 ComfyUI 零依赖节点、标准 stdio/HTTP MCP（Claude Code / Cursor）、OpenAI/Anthropic 兼容网关、Base64 图生图/图生视频、多账号容灾与 DSH 原生任务/签到插件。仅限个人学习与兼容性研究使用，严禁违法违规用途，后果自负。"
+        "en": "Zero-API-Key DeepSeek Harness plugin for Doubao 15 chat/work models, free Doubao Vision (OCR/UI/debug/reverse-prompt), Seedream images, watermark-free Seedance videos, stealth daily check-in & milestone rewards, one-click Doctor diagnostics, and a composer quota capsule — with optional Muse/GPT engines, OpenAI/Anthropic/MCP gateway, and zero-dep ComfyUI nodes. Strictly for personal study and interoperability research.",
+        "zh": "零 API Key 接入豆包 15 对话/工作模型、豆包之眼免费识图、Seedream 生图、Seedance 无水印生视频、隐身每日签到与里程碑领奖、一键体检（Doctor）及输入框实时额度胶囊；可选扩展 Muse / GPT 生图、OpenAI/Anthropic/MCP 网关与 ComfyUI 零依赖节点。仅限个人学习与兼容性研究使用，严禁违法违规用途，后果自负。"
       },
       "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4IiB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCI+CiAgPGRlZnM+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImJnIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+CiAgICAgIDxzdG9wIG9mZnNldD0iMCIgc3RvcC1jb2xvcj0iIzNiODJmNiIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiM2ZDI4ZDkiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImJ1YmJsZSIgeDE9IjAiIHkxPSIwIiB4Mj0iMCIgeTI9IjEiPgogICAgICA8c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiNmZmZmZmYiLz4KICAgICAgPHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjZGJlYWZlIi8+CiAgICA8L2xpbmVhckdyYWRpZW50PgogIDwvZGVmcz4KICA8cmVjdCB4PSI0IiB5PSI0IiB3aWR0aD0iMTIwIiBoZWlnaHQ9IjEyMCIgcng9IjI4IiBmaWxsPSJ1cmwoI2JnKSIvPgogIDwhLS0g5a+56K+d5rCU5rOh77ya5Y+N5Luj6IGK5aSp55qE5oSP6LGhIC0tPgogIDxwYXRoIGQ9Ik0zMCA0MGMwLTYuNiA1LjQtMTIgMTItMTJoNDRjNi42IDAgMTIgNS40IDEyIDEydjMwYzAgNi42LTUuNCAxMi0xMiAxMkg2MmwtMTYgMTR2LTE0aC00Yy02LjYgMC0xMi01LjQtMTItMTJWNDB6IiBmaWxsPSJ1cmwoI2J1YmJsZSkiLz4KICA8IS0tIOawlOazoemHjOeahOS4ieS4queCue+8mua1geW8j+i+k+WHuiAtLT4KICA8Y2lyY2xlIGN4PSI1MiIgY3k9IjU1IiByPSI1IiBmaWxsPSIjM2I4MmY2Ii8+CiAgPGNpcmNsZSBjeD0iNjgiIGN5PSI1NSIgcj0iNSIgZmlsbD0iIzZkMjhkOSIvPgogIDxjaXJjbGUgY3g9Ijg0IiBjeT0iNTUiIHI9IjUiIGZpbGw9IiMzYjgyZjYiLz4KICA8IS0tIOWPs+S4i+inkuetvuWIsOW+veeroO+8muWvueWLviAtLT4KICA8Y2lyY2xlIGN4PSI5NiIgY3k9Ijk2IiByPSIyMiIgZmlsbD0iIzE2YTM0YSIgc3Ryb2tlPSIjZmZmZmZmIiBzdHJva2Utd2lkdGg9IjUiLz4KICA8cGF0aCBkPSJNODYgOTZsNyA4IDEzLTE1IiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmZmZmYiIHN0cm9rZS13aWR0aD0iNiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+Cjwvc3ZnPg==",
       "author": "shuanglongdujian",
@@ -66,12 +66,12 @@
       },
       "versions": [
         {
-          "version": "1.4.0",
-          "publishTimestamp": 1796696222,
+          "version": "1.5.0",
+          "publishTimestamp": 1796820085,
           "source": {
             "type": "git",
             "url": "https://github.com/shuanglongdujian/dsh-doubao-signin.git",
-            "commit": "0db6da84e51f97e0875eaf282ae81c445a609e6c"
+            "commit": "dce5d69973cc19297f241deeb2e546a7e56e4265"
           },
           "engines": {
             "dsh": ">=0.1.0-0 <1.0.0"
