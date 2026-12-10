@@ -25,17 +25,26 @@ after(() => {
   else process.env.DSH_HOME = previousHome
   fs.rmSync(testHome, { recursive: true, force: true })
 })
-const DSH_ROOT = process.env.DSH_ROOT ?? [
-  path.resolve(here, '..', '..', '..', 'harness', 'resources', 'app', 'dsh'),
-  process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'deepseek-harness', 'resources', 'app', 'dsh'),
-].find(p => p && fs.existsSync(path.join(p, 'node_modules', '@deepseek-ai', 'dsh-tools')))
-if (!DSH_ROOT) throw new Error('找不到 DSH 安装目录，请设置 DSH_ROOT 环境变量')
+const hasDshTools = p => Boolean(p && fs.existsSync(path.join(p, 'node_modules', '@deepseek-ai', 'dsh-tools')))
+const DSH_ROOT = process.env.DSH_ROOT !== undefined
+  ? (hasDshTools(process.env.DSH_ROOT) ? process.env.DSH_ROOT : undefined)
+  : [
+      path.resolve(here, '..', '..', '..', 'harness', 'resources', 'app', 'dsh'),
+      process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'deepseek-harness', 'resources', 'app', 'dsh'),
+    ].find(hasDshTools)
 
-// 核心包只在 DSH 安装目录里，装载测试从那里借校验器；插件自身不依赖它们。
-const schemaModuleUrl = pathToFileURL(
-  path.join(DSH_ROOT, 'node_modules/@deepseek-ai/dsh-tools/lib/types/json-schema.js'),
-).href
-const { assertSupportedJsonSchema } = await import(schemaModuleUrl)
+function fallbackAssertSupportedJsonSchema(schema) {
+  assert.ok(schema && typeof schema === 'object', 'JSON Schema 必须是对象')
+  assert.equal(typeof schema.type, 'string', 'JSON Schema 缺少 type')
+  if (schema.type === 'object' && schema.properties) {
+    assert.equal(typeof schema.properties, 'object', 'properties 必须是对象')
+  }
+}
+
+// 核心包只在 DSH 安装目录里；本地装有 DSH 时借宿主真校验器，CI/无宿主环境退回基础结构校验。
+const assertSupportedJsonSchema = DSH_ROOT
+  ? (await import(pathToFileURL(path.join(DSH_ROOT, 'node_modules/@deepseek-ai/dsh-tools/lib/types/json-schema.js')).href)).assertSupportedJsonSchema
+  : fallbackAssertSupportedJsonSchema
 
 /**
  * 最小的 tools 服务替身：调用真实 schema 校验器，记录注册结果。

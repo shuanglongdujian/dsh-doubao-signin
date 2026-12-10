@@ -14,14 +14,19 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
-const DSH_ROOT = process.env.DSH_ROOT ?? [
-  path.resolve(ROOT, '..', '..', 'harness', 'resources', 'app', 'dsh'),
-  process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'deepseek-harness', 'resources', 'app', 'dsh'),
-].find(p => p && existsSync(path.join(p, 'node_modules', '@deepseek-ai', 'dsh-llm')))
-if (!DSH_ROOT) throw new Error('找不到 DSH 安装目录，请设置 DSH_ROOT 环境变量')
+const hasDshLlm = p => Boolean(p && existsSync(path.join(p, 'node_modules', '@deepseek-ai', 'dsh-llm')))
+const DSH_ROOT = process.env.DSH_ROOT !== undefined
+  ? (hasDshLlm(process.env.DSH_ROOT) ? process.env.DSH_ROOT : undefined)
+  : [
+      path.resolve(ROOT, '..', '..', 'harness', 'resources', 'app', 'dsh'),
+      process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'deepseek-harness', 'resources', 'app', 'dsh'),
+    ].find(hasDshLlm)
+const SKIP_HOST_REASON = DSH_ROOT ? false : '当前环境未安装 DSH 宿主运行时（设置 DSH_ROOT 可启用真 LlmRuntime 用例）'
 const url = p => pathToFileURL(path.join(DSH_ROOT, p)).href
 
-const { Context } = await import(url('node_modules/@deepseek-ai/cordis/lib/index.js'))
+const Context = DSH_ROOT
+  ? (await import(url('node_modules/@deepseek-ai/cordis/lib/index.js'))).Context
+  : null
 const { createDoubaoAdapter } = await import('../src/doubao-adapter.js')
 
 /**
@@ -88,7 +93,7 @@ test('listModels 返回的每一项都带 provider（宿主按它分组）', asy
 })
 
 /* ===== 真 dsh-llm LlmRuntime：验证 adapter 被真实注册流程接受 ===== */
-test('真 LlmRuntime 能注册豆包 adapter（宿主真实路径）', async () => {
+test('真 LlmRuntime 能注册豆包 adapter（宿主真实路径）', { skip: SKIP_HOST_REASON }, async () => {
   const { LlmRuntime } = await import(url('node_modules/@deepseek-ai/dsh-llm/lib/index.js'))
   const app = new Context()
   // LlmRuntime 构造时已通过 TypertRemoteService 注册 'llm' 服务，不要重复 provide
@@ -119,7 +124,7 @@ test('真 LlmRuntime 能注册豆包 adapter（宿主真实路径）', async () 
   assert.ok(!after.includes('doubao'), 'disposer 应释放路由')
 })
 
-test('Harness 按中档准备豆包自动，转发工作任务请求并收到模拟回复', async t => {
+test('Harness 按中档准备豆包自动，转发工作任务请求并收到模拟回复', { skip: SKIP_HOST_REASON }, async t => {
   const { LlmRuntime } = await import(url('node_modules/@deepseek-ai/dsh-llm/lib/index.js'))
   const runtime = new LlmRuntime(new Context())
   const signal = new AbortController().signal
@@ -153,7 +158,7 @@ test('Harness 按中档准备豆包自动，转发工作任务请求并收到模
   assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } })
 })
 
-test('Harness 将已有会话切换到豆包自动时可以计算上下文用量', async t => {
+test('Harness 将已有会话切换到豆包自动时可以计算上下文用量', { skip: SKIP_HOST_REASON }, async t => {
   const [{ LlmRuntime }, { TokenMeter }, { BasicCompactionEngine }] = await Promise.all([
     import(url('node_modules/@deepseek-ai/dsh-llm/lib/index.js')),
     import(url('node_modules/@deepseek-ai/dsh-token-meter/lib/index.js')),
@@ -187,7 +192,7 @@ test('Harness 将已有会话切换到豆包自动时可以计算上下文用量
   })
 })
 
-test('Harness 将豆包上游的通用失败提示记录为失败，不显示成模型回复', async t => {
+test('Harness 将豆包上游的通用失败提示记录为失败，不显示成模型回复', { skip: SKIP_HOST_REASON }, async t => {
   const { LlmRuntime } = await import(url('node_modules/@deepseek-ai/dsh-llm/lib/index.js'))
   const runtime = new LlmRuntime(new Context())
   const adapter = makeAdapter(async () => [
