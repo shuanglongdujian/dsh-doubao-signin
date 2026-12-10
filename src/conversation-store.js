@@ -113,6 +113,43 @@ export function saveConversationId(key, conversationId, model) {
 }
 
 /**
+ * 删除某会话已保存的 conversation_id（如续聊被 710020202 拒绝时先清除失效绑定）。
+ * @param {string} key - 会话 key。
+ * @returns {boolean} 是否成功移除或原本就不存在。
+ */
+export function deleteConversationId(key) {
+  try {
+    const p = keyFile(key)
+    if (fs.existsSync(p)) fs.unlinkSync(p)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 从 SSE 原始帧中提取服务端确认的提问消息 ID（供中断生成 `/im/message/break_stream_msg` 使用）。
+ * @param {object} raw - 单条已解析 SSE JSON 帧。
+ * @returns {string|undefined} 消息 ID。
+ */
+export function extractQuestionId(raw) {
+  if (!raw || typeof raw !== 'object') return undefined
+  const isMsgId = v => typeof v === 'string' && /^\d{6,}$/.test(v.trim())
+  const candidates = [
+    raw.ack_client_meta?.reply_msg_id,
+    raw.ack_client_meta?.message_id,
+    raw.ack_client_meta?.question_id,
+    raw.reply_msg_id,
+    raw.question_id,
+    raw.message_meta?.message_id,
+  ]
+  for (const c of candidates) {
+    if (isMsgId(c)) return c.trim()
+  }
+  return undefined
+}
+
+/**
  * 从 SSE 事件里提取 conversation_id。
  * 实测：event_type=2002 的 event_data 里带 conversation_id。
  * @param {Array<object>} events - parseSseLine 产出的事件数组。

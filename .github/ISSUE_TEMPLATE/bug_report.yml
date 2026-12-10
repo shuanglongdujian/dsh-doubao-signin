@@ -1,0 +1,42 @@
+name: Bug Report / 问题反馈
+description: 反馈插件、网关、签到、生图/生视频或识图异常（请附脱敏 Doctor 体检报告）
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先在终端运行 `npm run doctor -- --markdown`（或在 DSH「设置 → 豆包 → 体检」点「复制脱敏报告」），该报告已自动剔除所有 Cookie、API Key 与本机用户名。
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述与复现步骤
+      description: 简述你做了什么操作、预期结果与实际报错
+      placeholder: |
+        1. 选择模型 / 点击按钮：...
+        2. 预期行为：...
+        3. 实际结果：...
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: 使用入口
+      options:
+        - DeepSeek Harness 桌面端 / Web 插件
+        - 独立网关（npm run gateway / /ui）
+        - MCP（Claude Code / Cursor / Windsurf）
+        - ComfyUI 自定义节点
+        - 终端 CLI（install / doctor）
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: 脱敏体检报告（npm run doctor -- --markdown）
+      description: 请直接粘贴脱敏报告，切勿粘贴真实 Cookie 或 API Key！
+      placeholder: |
+        ### dsh-doubao-signin 脱敏体检报告 (Doctor)
+        ...
+    validations:
+      required: false

@@ -22,6 +22,7 @@ import { querySigninState, readCheckinRiskSummary } from '../src/doubao-checkin.
 import { createMuseStore } from '../src/muse-store.js'
 import { createGptImageEngine } from '../src/gpt-image-engine.js'
 import { runDoctor } from '../src/doctor.js'
+import { formatDiagnosticMarkdown } from '../src/error-advisor.js'
 
 installSystemCaCertificates()
 
@@ -119,6 +120,8 @@ if (isMain) {
   const report = await runCliDoctor()
   if (process.argv.includes('--json')) {
     console.log(JSON.stringify(report, null, 2))
+  } else if (process.argv.includes('--markdown')) {
+    console.log(formatDiagnosticMarkdown(report))
   } else {
     console.log(formatDoctorTerminal(report))
   }

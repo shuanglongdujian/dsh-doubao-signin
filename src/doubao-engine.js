@@ -7,6 +7,7 @@
  *
  * @module src/doubao-engine.js
  */
+import { randomUUID } from 'node:crypto'
 import os from 'node:os'
 import { cleanMuseText } from './muse-engine.js'
 import {
@@ -18,6 +19,7 @@ import {
   createToolCallStreamFilter,
   extractUpstreamErrorCode,
   flattenMessages,
+  isSmartModel,
   parseSseLine,
   renderToolPrompt,
 } from './protocol.js'
@@ -30,8 +32,10 @@ import {
 import {
   ASYNC_STREAM_PATH,
   LATEST_MESSAGELIST_PATH,
+  extractImageContentKey,
   extractMediaFromMessageList,
   formatMediaMarkdown,
+  imageUrlQualityScore,
   isCreationClarifyingNotice,
   isGeneratingMediaNotice,
   isMediaCreationPrompt,
@@ -50,21 +54,29 @@ import {
   classifyFailure,
   cleanForWire,
   createRefusalTracker,
+  createThinkingLoopGuard,
   defaultRiskStatePath,
   isDoubaoFallbackReply,
   isRefusal,
+  thinkingGuardEnabled,
 } from './hardening.js'
 import { listEnabledAccounts, withAccountFailover } from './account-pool.js'
 import { deleteDoubaoConversations, normalizeConversationIds } from './conversation-delete.js'
 import { identityFromFingerprint } from './browser-fingerprint.js'
 import { localSessionTitle } from './session-title.js'
 import {
+  deleteConversationId,
   extractConversationId,
+  extractQuestionId,
   getConversationId,
   saveConversationId,
   sessionKey as makeSessionKey,
 } from './conversation-store.js'
 import { ensureSession } from './session.js'
+import { selectSmartModel } from './smart-router.js'
+
+/** 豆包停止服务端生成端点（取消/提前断流时及时止损，避免继续消耗额度）。 */
+export const BREAK_STREAM_PATH = '/im/message/break_stream_msg'
 
 const MODEL_ALIASES = {
   'doubao-pro-chat': 'doubao',
@@ -87,6 +99,22 @@ const FALLBACK_CANDIDATES = [
   '出了点问题,请稍后重试！',
   '出了点问题,请稍后重试.',
 ]
+
+function upsertMediaItem(list, item) {
+  if (!item?.url) return
+  if (item.kind === 'image') {
+    const contentKey = extractImageContentKey(item.url)
+    const score = imageUrlQualityScore(item.url)
+    const idx = list.findIndex(x => x?.kind === 'image' && extractImageContentKey(x.url) === contentKey)
+    if (idx >= 0) {
+      if (score > imageUrlQualityScore(list[idx].url)) list[idx] = item
+      return
+    }
+  } else if (list.some(x => x?.kind === item.kind && x?.url === item.url)) {
+    return
+  }
+  list.push(item)
+}
 
 /**
  * 判断前缀缓冲是否仍可能是豆包的“出了点问题，请稍后重试。”通用失败提示。
@@ -273,6 +301,7 @@ export function createDoubaoEngine(deps) {
     browserRelay = browserRelayChatStream,
     uploadImage = uploadImageAttachment,
     uploadFile = uploadFileAttachment,
+    getRemainingCredits,
     workspaceRoot,
     fetchImpl = fetch,
     pacer = new Pacer({ minIntervalMs: config.minIntervalMs }),
@@ -414,7 +443,7 @@ export function createDoubaoEngine(deps) {
 
     // 工作模型无痕（用 /chat/completion + 完结自动删会话）或显式关闭无痕后的真多轮
     let conversationId
-    if (!useEphemeral && config.statefulChat !== false) {
+    if (!useEphemeral && !options.skipSavedConversation && config.statefulChat !== false) {
       try {
         const key = makeSessionKey(options)
         conversationId = getConversationId(key)
@@ -584,6 +613,11 @@ export function createDoubaoEngine(deps) {
       lastDirectErr = directRes
       const canTryBrowserRelay = directRes.kind === 'risk' && relaySwitchAllowed()
 
+      // 续聊触发 710020202 参数拒绝时，直接抛给外层清掉失效 conversationId 后新建重试，不拿同一旧会话盲目降级 CDP
+      if (directRes.code === 710020202 && !prepared.useEphemeral && prepared.conversationId) {
+        throw upstreamError(directRes.message, directRes.requestId)
+      }
+
       if (config.allowBridgeFallback === false || typeof ensureSigner !== 'function') {
         if (canTryBrowserRelay) {
           log('直连触发 710022004，自动切独立浏览器网页中转（不依赖豆包桌面端）')
@@ -713,7 +747,22 @@ export function createDoubaoEngine(deps) {
     checkCircuitOpen()
 
     const parsedModel = parseModelMode(options.model)
-    const resolvedModel = parsedModel.baseModel ?? resolveDoubaoModel(config.defaultModel) ?? 'doubao'
+    let smartRoute = null
+    let resolvedModel = parsedModel.baseModel ?? resolveDoubaoModel(config.defaultModel) ?? 'doubao'
+    if (isSmartModel(resolvedModel)) {
+      const credits = typeof options.remainingCredits === 'number'
+        ? options.remainingCredits
+        : (typeof getRemainingCredits === 'function' ? getRemainingCredits() : undefined)
+      smartRoute = selectSmartModel({
+        messages: options.messages,
+        tools: options.tools,
+        remainingCredits: credits,
+        minCreditsToKeep: config.minCreditsToKeep,
+        conserveCredits: options.conserveCredits ?? config.conserveCredits,
+      })
+      resolvedModel = smartRoute.model
+      log(`智能省流路由：doubao-smart -> ${smartRoute.model}（${smartRoute.estimatedRate} · ${smartRoute.reason}）`)
+    }
     const executionMode = options.executionMode ?? parsedModel.mode
     const isLocalMode = executionMode === 'local'
 
@@ -734,7 +783,7 @@ export function createDoubaoEngine(deps) {
       }
     }
 
-    const prepared = preparePayload(resolvedModel, {
+    let prepared = preparePayload(resolvedModel, {
       ...options,
       executionMode,
       imageAttachments: resolvedImages,
@@ -755,7 +804,9 @@ export function createDoubaoEngine(deps) {
     let preserveCidForAsyncMedia = false
 
     let capturedCid
+    let capturedQuestionId = ''
     let capturedAsyncTaskId = ''
+    let streamFinished = false
     let pendingMedia = false
     let sawClarifying = false
     let sawCloudSandbox = false
@@ -766,6 +817,11 @@ export function createDoubaoEngine(deps) {
     let emittedText = ''
     let emittedThinking = ''
     const emittedToolCalls = []
+    let retriedFreshConversation = false
+    const thinkingGuard = (config.thinkingLoopGuard !== false && options.thinkingLoopGuard !== false && thinkingGuardEnabled())
+      ? createThinkingLoopGuard(options.thinkingLoopGuardOptions ?? config.thinkingLoopGuardOptions)
+      : null
+    let thinkingSuppressed = false
     const refusalTracker = createRefusalTracker()
     const toolFilter = options.tools?.length ? createToolCallStreamFilter(options.tools) : null
     // 仅在开头缓冲极短一段（最多 7 字），用于拦截“出了点问题，请稍后重试”而不影响正常流式首字输出
@@ -794,173 +850,265 @@ export function createDoubaoEngine(deps) {
       sig?.addEventListener('abort', onAbort, { once: true })
     })
 
+    const hasAnyOutput = () => Boolean(
+      emittedText || emittedThinking || emittedMedia.length || emittedToolCalls.length || fallbackHold,
+    )
+
     try {
       if (options.signal?.aborted) throw options.signal.reason ?? new Error('aborted')
       checkCircuitOpen()
-      channel = await openUpstreamStream(prepared, options)
-      let streamFinished = false
-      const shouldBridgeToolLocal = isLocalMode
-        && !prepared.isNativeEphemeral
-        && prepared.profile?.agentMode === 1
-        && channel.via === 'direct'
-        && Boolean(prepared.body?.option?.unique_key)
-        && Boolean(channel.identity?.deviceId)
-        && config.enableToolLocal !== false
-        && options.enableToolLocal !== false
-      const toolLocalPromise = shouldBridgeToolLocal
-        ? runToolLocalResponder({
-            uniqueKey: prepared.body.option.unique_key,
-            deviceId: channel.identity.deviceId,
-            aid: CHAT_AID,
-            declaredTools: options.tools ?? [],
-            isStreamDone: () => streamFinished,
-            signal: options.signal,
-            workspaceRoot: options.workspaceRoot ?? workspaceRoot,
-            postJson: (p, b) => directPostJson({
-              path: p,
-              body: b,
-              identity: channel.identity,
-              getCookie: async () => channel.activeCookie || (await cookieSource().catch(() => ({ header: '' }))).header,
+      let toolLocalOutcome = { calls: [], localRejected: false }
+      let sseState = { thinkingIds: new Set(), seenMedia: new Set(), seenImageScores: new Map() }
+      let processLine = () => []
+      let emitTextPiece = () => []
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        streamFinished = false
+        pendingErrorCode = undefined
+        fallbackHold = ''
+        fallbackResolved = false
+        capturedAsyncTaskId = ''
+        pendingMedia = false
+        sawClarifying = false
+        sawCloudSandbox = false
+        unknownFrames = 0
+        sseState = { thinkingIds: new Set(), seenMedia: new Set(), seenImageScores: new Map() }
+        const startedWithContinuation = Boolean(!prepared.useEphemeral && prepared.conversationId)
+
+        try {
+          channel = await openUpstreamStream(prepared, options)
+        } catch (openErr) {
+          const isStale710020202 = attempt === 0
+            && !retriedFreshConversation
+            && startedWithContinuation
+            && !options.signal?.aborted
+            && !hasAnyOutput()
+            && /710020202/.test(String(openErr?.message ?? ''))
+          if (!isStale710020202) throw openErr
+          const key = makeSessionKey(options)
+          deleteConversationId(key)
+          log(`续聊会话(${prepared.conversationId})被上游 710020202 拒绝，已清除失效绑定并按完整历史新建会话重试一次`)
+          retriedFreshConversation = true
+          prepared = preparePayload(resolvedModel, {
+            ...options,
+            executionMode,
+            imageAttachments: resolvedImages,
+            fileAttachments: resolvedFiles,
+            skipSavedConversation: true,
+          })
+          continue
+        }
+
+        const shouldBridgeToolLocal = isLocalMode
+          && !prepared.isNativeEphemeral
+          && prepared.profile?.agentMode === 1
+          && channel.via === 'direct'
+          && Boolean(prepared.body?.option?.unique_key)
+          && Boolean(channel.identity?.deviceId)
+          && config.enableToolLocal !== false
+          && options.enableToolLocal !== false
+        const toolLocalPromise = shouldBridgeToolLocal
+          ? runToolLocalResponder({
+              uniqueKey: prepared.body.option.unique_key,
+              deviceId: channel.identity.deviceId,
+              aid: CHAT_AID,
+              declaredTools: options.tools ?? [],
+              isStreamDone: () => streamFinished,
               signal: options.signal,
-              fetchImpl,
-            }),
-          }).catch(() => ({ calls: [], localRejected: false }))
-        : Promise.resolve({ calls: [], localRejected: false })
+              workspaceRoot: options.workspaceRoot ?? workspaceRoot,
+              postJson: (p, b) => directPostJson({
+                path: p,
+                body: b,
+                identity: channel.identity,
+                getCookie: async () => channel.activeCookie || (await cookieSource().catch(() => ({ header: '' }))).header,
+                signal: options.signal,
+                fetchImpl,
+              }),
+            }).catch(() => ({ calls: [], localRejected: false }))
+          : Promise.resolve({ calls: [], localRejected: false })
 
-      const splitter = createSseLineSplitter()
-      const sseState = { thinkingIds: new Set(), seenMedia: new Set() }
+        const splitter = createSseLineSplitter()
 
-      const processLine = (line, forceBoth = false) => {
-        if (!line) return []
-        const eventsOut = []
+        processLine = (line, forceBoth = false) => {
+          if (!line) return []
+          const eventsOut = []
 
-        if ((prepared.isNativeEphemeral && channel.via !== 'browser-relay') || forceBoth) {
-          const ev = parseEphemeralSseLine(line, sseState)
-          if (ev) {
-            if (ev.conversationId && !capturedCid) capturedCid = ev.conversationId
-            if (ev.asyncTaskId && !capturedAsyncTaskId) capturedAsyncTaskId = ev.asyncTaskId
-            if (ev.pendingMedia) pendingMedia = true
-            if (ev.kind === 'error') {
-              const code = ev.errorCode
-              const fail = classifyFailure(code || ev.errorMessage)
-              if (fail.kind === 'risk') {
-                circuit.trip()
-                log(`上游返回风控错误(${code || fail.code || 'risk'})，已进入风控熔断冷却`)
+          if ((prepared.isNativeEphemeral && channel.via !== 'browser-relay') || forceBoth) {
+            const ev = parseEphemeralSseLine(line, sseState)
+            if (ev) {
+              if (ev.conversationId && !capturedCid) capturedCid = ev.conversationId
+              if (ev.asyncTaskId && !capturedAsyncTaskId) capturedAsyncTaskId = ev.asyncTaskId
+              if (ev.pendingMedia) pendingMedia = true
+              if (ev.kind === 'error') {
+                const code = ev.errorCode
+                const fail = classifyFailure(code || ev.errorMessage)
+                if (fail.kind === 'risk') {
+                  circuit.trip()
+                  log(`上游返回风控错误(${code || fail.code || 'risk'})，已进入风控熔断冷却`)
+                }
+                throw upstreamError(
+                  UPSTREAM_ERROR_MESSAGES[code] ?? fail.message,
+                  channel.getRequestId?.(),
+                )
               }
-              throw upstreamError(
-                UPSTREAM_ERROR_MESSAGES[code] ?? fail.message,
-                channel.getRequestId?.(),
-              )
-            }
-            if (ev.kind === 'think' && ev.text) eventsOut.push({ type: 'think', text: ev.text })
-            else if (ev.kind === 'text' && ev.text) eventsOut.push({ type: 'text', text: ev.text })
-            if (ev.media?.length) eventsOut.push({ type: 'media', items: ev.media })
-            if (eventsOut.length) return eventsOut
-            if (!forceBoth) {
-              if (ev.kind === 'unknown') unknownFrames += 1
-              return eventsOut
-            }
-          } else if (!forceBoth) {
-            return []
-          }
-        }
-
-        const ev = parseSseLine(line, sseState)
-        if (!ev) return []
-        const cid = extractCidFromRaw(ev.raw)
-        if (cid && !capturedCid) capturedCid = cid
-        if (ev.asyncTaskId && !capturedAsyncTaskId) capturedAsyncTaskId = ev.asyncTaskId
-        if (ev.pendingMedia) pendingMedia = true
-        if (ev.clarifying) sawClarifying = true
-        if (Array.isArray(ev.raw?.patch_op)) {
-          for (const op of ev.raw.patch_op) {
-            const blocks = op?.patch_value?.content_block ?? []
-            if (Array.isArray(blocks) && blocks.some(b => b?.block_type === 10019 || b?.content?.file_operation_block)) {
-              sawCloudSandbox = true
+              if (ev.kind === 'think' && ev.text) {
+                emittedThinking += ev.text
+                eventsOut.push({ type: 'think', text: ev.text })
+              }
+              else if (ev.kind === 'text' && ev.text) eventsOut.push({ type: 'text', text: ev.text })
+              if (ev.media?.length) eventsOut.push({ type: 'media', items: ev.media })
+              if (eventsOut.length) return eventsOut
+              if (!forceBoth) {
+                if (ev.kind === 'unknown') unknownFrames += 1
+                return eventsOut
+              }
+            } else if (!forceBoth) {
+              return []
             }
           }
+
+          const ev = parseSseLine(line, sseState)
+          if (!ev) return []
+          const cid = extractCidFromRaw(ev.raw)
+          if (cid && !capturedCid) capturedCid = cid
+          const qid = extractQuestionId(ev.raw)
+          if (qid && !capturedQuestionId) capturedQuestionId = qid
+          if (ev.asyncTaskId && !capturedAsyncTaskId) capturedAsyncTaskId = ev.asyncTaskId
+          if (ev.pendingMedia) pendingMedia = true
+          if (ev.clarifying) sawClarifying = true
+          if (Array.isArray(ev.raw?.patch_op)) {
+            for (const op of ev.raw.patch_op) {
+              const blocks = op?.patch_value?.content_block ?? []
+              if (Array.isArray(blocks) && blocks.some(b => b?.block_type === 10019 || b?.content?.file_operation_block)) {
+                sawCloudSandbox = true
+              }
+            }
+          }
+
+          const errCode = extractUpstreamErrorCode(ev.raw)
+          if (errCode && !pendingErrorCode) {
+            pendingErrorCode = errCode
+            if (errCode === '710022004' || errCode === '710022002') {
+              circuit.trip()
+              log(`SSE 流含风控码 ${errCode}（via=${channel.via}），已进入风控熔断冷却`)
+            }
+          }
+
+          if (ev.kind === 'think' && ev.text) {
+            emittedThinking += ev.text
+            eventsOut.push({ type: 'think', text: ev.text })
+          }
+          else if (ev.kind === 'text' && ev.text) eventsOut.push({ type: 'text', text: ev.text })
+          if (ev.media?.length) eventsOut.push({ type: 'media', items: ev.media })
+          if (!eventsOut.length && ev.kind === 'unknown') unknownFrames += 1
+          return eventsOut
         }
 
-        const errCode = extractUpstreamErrorCode(ev.raw)
-        if (errCode && !pendingErrorCode) {
-          pendingErrorCode = errCode
-          if (errCode === '710022004' || errCode === '710022002') {
-            circuit.trip()
-            log(`SSE 流含风控码 ${errCode}（via=${channel.via}），已进入风控熔断冷却`)
+        emitTextPiece = piece => {
+          const res = []
+          if (!piece) return res
+          const ref = refusalTracker.push(piece)
+          if (ref.refusal === true) {
+            throw upstreamError(classifyFailure(piece).message, channel.getRequestId?.())
+          }
+          if (ref.refusal === null || !ref.text) return res
+
+          let ready = ref.text
+          if (!fallbackResolved) {
+            fallbackHold += ready
+            if (couldBeFallbackPrefix(fallbackHold)) return res
+            ready = releaseFallbackHold()
+          }
+          if (!ready) return res
+
+          emittedText += ready
+          if (toolFilter) {
+            const filtered = toolFilter.push(ready)
+            if (filtered.emitText) res.push({ type: 'text', text: filtered.emitText })
+            if (filtered.calls.length) {
+              emittedToolCalls.push(...filtered.calls)
+              res.push({ type: 'tool-calls', calls: filtered.calls })
+            }
+          } else {
+            res.push({ type: 'text', text: ready })
+          }
+          return res
+        }
+
+        const handleThinkEvent = ev => {
+          if (!thinkingGuard) return ev
+          if (thinkingSuppressed) return null
+          if (thinkingGuard.observe(ev.text)) {
+            thinkingSuppressed = true
+            log('检测到持续重复思考循环，已停止转发冗余思考并等待最终正文/工具调用完成')
+            return null
+          }
+          return ev
+        }
+
+        for await (const chunk of channel.stream) {
+          for (const line of splitter.push(chunk)) {
+            for (const ev of processLine(line)) {
+              if (ev.type === 'think') {
+                const kept = handleThinkEvent(ev)
+                if (kept) yield kept
+              } else if (ev.type === 'text') {
+                for (const out of emitTextPiece(ev.text)) yield out
+              } else if (ev.type === 'media') {
+                for (const item of ev.items) {
+                  upsertMediaItem(emittedMedia, item)
+                  yield { type: 'media', media: item }
+                }
+              }
+            }
           }
         }
-
-        if (ev.kind === 'think' && ev.text) {
-          emittedThinking += ev.text
-          eventsOut.push({ type: 'think', text: ev.text })
-        }
-        else if (ev.kind === 'text' && ev.text) eventsOut.push({ type: 'text', text: ev.text })
-        if (ev.media?.length) eventsOut.push({ type: 'media', items: ev.media })
-        if (!eventsOut.length && ev.kind === 'unknown') unknownFrames += 1
-        return eventsOut
-      }
-
-      const emitTextPiece = piece => {
-        const res = []
-        if (!piece) return res
-        const ref = refusalTracker.push(piece)
-        if (ref.refusal === true) {
-          throw upstreamError(classifyFailure(piece).message, channel.getRequestId?.())
-        }
-        if (ref.refusal === null || !ref.text) return res
-
-        let ready = ref.text
-        if (!fallbackResolved) {
-          fallbackHold += ready
-          if (couldBeFallbackPrefix(fallbackHold)) return res
-          ready = releaseFallbackHold()
-        }
-        if (!ready) return res
-
-        emittedText += ready
-        if (toolFilter) {
-          const filtered = toolFilter.push(ready)
-          if (filtered.emitText) res.push({ type: 'text', text: filtered.emitText })
-          if (filtered.calls.length) {
-            emittedToolCalls.push(...filtered.calls)
-            res.push({ type: 'tool-calls', calls: filtered.calls })
-          }
-        } else {
-          res.push({ type: 'text', text: ready })
-        }
-        return res
-      }
-
-      for await (const chunk of channel.stream) {
-        for (const line of splitter.push(chunk)) {
+        for (const line of splitter.flush()) {
           for (const ev of processLine(line)) {
-            if (ev.type === 'think') yield ev
-            else if (ev.type === 'text') {
+            if (ev.type === 'think') {
+              const kept = handleThinkEvent(ev)
+              if (kept) yield kept
+            } else if (ev.type === 'text') {
               for (const out of emitTextPiece(ev.text)) yield out
             } else if (ev.type === 'media') {
               for (const item of ev.items) {
-                emittedMedia.push(item)
+                upsertMediaItem(emittedMedia, item)
                 yield { type: 'media', media: item }
               }
             }
           }
         }
-      }
-      for (const line of splitter.flush()) {
-        for (const ev of processLine(line)) {
-          if (ev.type === 'think') yield ev
-          else if (ev.type === 'text') {
-            for (const out of emitTextPiece(ev.text)) yield out
-          } else if (ev.type === 'media') {
-            for (const item of ev.items) {
-              emittedMedia.push(item)
-              yield { type: 'media', media: item }
-            }
-          }
+        streamFinished = true
+        toolLocalOutcome = await toolLocalPromise
+
+        // 续聊被 710020202 拒绝且本轮未吐出任何正文/思考/媒体/工具调用时，清掉失效会话绑定并自动新建会话重试一次
+        if (
+          attempt === 0
+          && !retriedFreshConversation
+          && startedWithContinuation
+          && pendingErrorCode === '710020202'
+          && !options.signal?.aborted
+          && !hasAnyOutput()
+          && !(toolLocalOutcome?.calls?.length)
+        ) {
+          const key = makeSessionKey(options)
+          deleteConversationId(key)
+          log(`续聊会话(${prepared.conversationId})在 SSE 阶段被 710020202 拒绝，已清除失效绑定并按完整历史新建会话重试一次`)
+          retriedFreshConversation = true
+          capturedCid = undefined
+          capturedQuestionId = ''
+          prepared = preparePayload(resolvedModel, {
+            ...options,
+            executionMode,
+            imageAttachments: resolvedImages,
+            fileAttachments: resolvedFiles,
+            skipSavedConversation: true,
+          })
+          continue
         }
+        break
       }
-      streamFinished = true
-      const toolLocalOutcome = await toolLocalPromise
+
       if (toolLocalOutcome?.calls?.length) {
         emittedToolCalls.push(...toolLocalOutcome.calls)
         yield { type: 'tool-calls', calls: toolLocalOutcome.calls }
@@ -1274,6 +1422,8 @@ export function createDoubaoEngine(deps) {
           : '真会话模式（云端保留上下文）',
       ]
       if (toolLocalOutcome?.calls?.length) notes.push(`tool_local 已转交 ${toolLocalOutcome.calls.length} 次本机工作区操作`)
+      if (thinkingSuppressed) notes.push('已触发重复思考循环保护（已静音冗余推理，正文完整保留）')
+      if (retriedFreshConversation) notes.push('续聊触发 710020202 后已自动新建会话恢复')
       if (emittedMedia.length > 0) notes.push(`已提取生成媒体 ${emittedMedia.length} 个`)
       if (options.tools?.length) notes.push('工具调用为 <tool_call> 文本仿真')
       if (unknownFrames > 0) notes.push(`${unknownFrames} 个未知 SSE 帧已跳过`)
@@ -1293,6 +1443,7 @@ export function createDoubaoEngine(deps) {
       yield {
         type: 'meta',
         model: resolvedModel,
+        ...(smartRoute ? { smartRoute } : {}),
         via: channel.via,
         ephemeral: prepared.useEphemeral,
         requestId,
@@ -1313,6 +1464,43 @@ export function createDoubaoEngine(deps) {
       throw err
     } finally {
       release()
+      // 取消/早停止损：若服务端已确认提问但流未正常完结，发送限时 3s 的 break_stream_msg 停止上游继续消耗额度
+      if (!streamFinished && capturedCid && capturedQuestionId && config.stopUpstreamOnCancel !== false) {
+        try {
+          const stopBody = {
+            cmd: 2240,
+            uplink_body: {
+              break_stream_msg_uplink_body: {
+                reply_msg_id: String(capturedQuestionId),
+                message_id: '',
+                conversation_id: String(capturedCid),
+                conversation_type: 3,
+                break_reason: 7,
+              },
+            },
+            sequence_id: randomUUID(),
+            channel: 2,
+            version: '1',
+          }
+          if (channel?.via === 'cdp' && typeof channel?.signer?.postJson === 'function') {
+            await channel.signer.postJson(BREAK_STREAM_PATH, stopBody, { signal: AbortSignal.timeout(3_000) }).catch(() => {})
+          } else {
+            const cookieForStop = channel?.activeCookie || (await cookieSource().catch(() => ({ header: '' }))).header
+            if (cookieForStop) {
+              await directPostJson({
+                path: BREAK_STREAM_PATH,
+                body: stopBody,
+                identity: channel?.identity ?? pickIdentity(),
+                getCookie: async () => cookieForStop,
+                signal: AbortSignal.timeout(3_000),
+                fetchImpl,
+              }).catch(() => {})
+            }
+          }
+        } catch {
+          // 止损通知绝不覆盖原始取消/异常语义
+        }
+      }
       // 无痕兜底：只要创建了服务端数字会话 ID 且未处于视频渲染保留态，完结/取消后立即删掉
       if (prepared.useEphemeral && capturedCid && !preserveCidForAsyncMedia) {
         try {
@@ -1363,7 +1551,7 @@ export function createDoubaoEngine(deps) {
       if (ev.type === 'text') text += ev.text
       else if (ev.type === 'think') thinking += ev.text
       else if (ev.type === 'tool-calls') toolCalls.push(...ev.calls)
-      else if (ev.type === 'media' && ev.media) media.push(ev.media)
+      else if (ev.type === 'media' && ev.media) upsertMediaItem(media, ev.media)
       else if (ev.type === 'meta') meta = { ...meta, ...ev }
     }
 
@@ -1382,6 +1570,7 @@ export function createDoubaoEngine(deps) {
       model: meta.model,
       unknownFrames: meta.unknownFrames ?? 0,
       ...(meta.usage ? { usage: meta.usage } : {}),
+      ...(meta.smartRoute ? { smartRoute: meta.smartRoute } : {}),
       notes: meta.notes ?? [],
       ...(meta.requestId ? { requestId: meta.requestId } : {}),
     }

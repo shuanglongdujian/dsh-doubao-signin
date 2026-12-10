@@ -41,15 +41,83 @@ function beijingDayKey(now = Date.now()) {
 }
 
 /**
+ * 内置视觉风格预设（MIT 理念借鉴自 dsh-doubao-image）：
+ * 传入预设 ID（如 `cyberpunk`）、中文名（`赛博朋克`）或英文名时自动展开为高质量画面指导词；
+ * 传入自定义风格字符串则原样保留。
+ */
+export const STYLE_PRESETS = Object.freeze([
+  Object.freeze({ id: 'auto', labelZh: '智能匹配', labelEn: 'Auto', promptHint: '' }),
+  Object.freeze({
+    id: 'cinematic-cg',
+    labelZh: '电影级 CG',
+    labelEn: 'Cinematic CG',
+    promptHint: '电影级 CG 渲染，极致光影质感，8K 超高清细节，Octane Render',
+  }),
+  Object.freeze({
+    id: 'photorealistic',
+    labelZh: '写实摄影',
+    labelEn: 'Photorealistic',
+    promptHint: '大师级写实摄影，自然景深，真实皮肤与材质纹理，徕卡镜头光学质感',
+  }),
+  Object.freeze({
+    id: 'cyberpunk',
+    labelZh: '赛博朋克',
+    labelEn: 'Cyberpunk',
+    promptHint: '赛博朋克霓虹未来主义，冷暖高对比光效，雨夜反射，未来科技感',
+  }),
+  Object.freeze({
+    id: 'chinese-ink',
+    labelZh: '国风水墨',
+    labelEn: 'Chinese Ink',
+    promptHint: '东方美学新国风水墨意境，留白构图，宣纸纹理，淡雅晕染',
+  }),
+  Object.freeze({
+    id: 'anime',
+    labelZh: '动漫二次元',
+    labelEn: 'Anime Illustration',
+    promptHint: '高品质新海诚/吉卜力动画电影风格，通透光感，细腻色彩与云层光影',
+  }),
+  Object.freeze({
+    id: '3d-isometric',
+    labelZh: '3D 微缩盲盒',
+    labelEn: '3D Isometric C4D',
+    promptHint: 'C4D + Blender 3D 盲盒潮玩渲染，柔和全局光照，磨砂亚克力与细腻粘土材质',
+  }),
+  Object.freeze({
+    id: 'minimal-editorial',
+    labelZh: '极简矢量插画',
+    labelEn: 'Minimalist Editorial',
+    promptHint: '现代极简扁平矢量插画，高级配色，几何构图，干净利落的设计感',
+  }),
+])
+
+/**
+ * 解析风格输入：匹配预设时展开为完整视觉描述；`auto` 返回空串；其他自定义文本原样保留。
+ * @param {string|undefined} styleInput - 风格 ID / 标签 / 自定义描述。
+ * @returns {string} 展开后的风格提示。
+ */
+export function resolveStyleHint(styleInput) {
+  if (typeof styleInput !== 'string') return ''
+  const trimmed = styleInput.trim()
+  if (!trimmed || trimmed.toLowerCase() === 'auto') return ''
+  const lower = trimmed.toLowerCase()
+  const matched = STYLE_PRESETS.find(
+    p => p.id.toLowerCase() === lower || p.labelZh === trimmed || p.labelEn.toLowerCase() === lower,
+  )
+  return matched ? matched.promptHint : trimmed
+}
+
+/**
  * 构造符合豆包 Seedream 技能触发规范的生图提示词。
- * @param {object} opts - `{ prompt, aspectRatio, style }`。
+ * @param {object} opts - `{ prompt, aspectRatio, style, negativePrompt }`。
  * @returns {string} 规范化生图文本。
  */
 export function buildImagePromptText({ prompt, aspectRatio, style, negativePrompt } = {}) {
   const base = String(prompt ?? '').trim()
   const extras = []
   if (aspectRatio) extras.push(`比例 ${aspectRatio}`)
-  if (style) extras.push(`风格：${style}`)
+  const styleHint = resolveStyleHint(style)
+  if (styleHint) extras.push(`风格：${styleHint}`)
   if (negativePrompt) extras.push(`避开：${String(negativePrompt).trim()}`)
   const body = extras.length ? `${base}（${extras.join('，')}）` : base
   if (/^\s*生成图片[:：]/.test(body)) return body
@@ -71,7 +139,8 @@ export function buildVideoPromptText({ prompt, aspectRatio, duration, hasReferen
   }
   if (aspectRatio) extras.push(`画面比例 ${aspectRatio}`)
   if (Number.isFinite(Number(duration)) && Number(duration) > 0) extras.push(`时长约 ${Number(duration)} 秒`)
-  if (style) extras.push(`风格：${style}`)
+  const styleHint = resolveStyleHint(style)
+  if (styleHint) extras.push(`风格：${styleHint}`)
   if (negativePrompt) extras.push(`避开：${String(negativePrompt).trim()}`)
   const body = extras.length ? `${base}（${extras.join('，')}）` : base
   if (/^\s*生成视频[:：]/.test(body)) return body

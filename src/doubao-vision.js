@@ -58,6 +58,16 @@ export const VISION_MODES = Object.freeze({
     label: '反推生图提示词',
     systemHint: '你是资深 AI 绘画与电影分镜提示词专家。请仔细分析图片的主体造型、构图景别、镜头语言、光线方向、色彩基调、材质细节与艺术风格，直接输出一段高质量、可直接用于 Seedream / Muse 复刻二创的中文提示词正文（不要加多余开场白或解释）。',
   },
+  translate: {
+    id: 'translate',
+    label: '图片文字精准翻译',
+    systemHint: '请先完整识别图片中的所有可见文字，再按原排版层级精准翻译为自然流畅的中文（若图片文字本身以中文为主，则翻译为地道英文）。对于界面按钮、专有名词、代码或数字请保留原格式与准确含义。',
+  },
+  extract_json: {
+    id: 'extract_json',
+    label: '结构化提取 JSON',
+    systemHint: '请将图片中的表格、单据、配置面板、指标卡片或清单信息精准提取为严格合法的 JSON（使用 ```json 代码块包裹），字段名清晰简洁，数值与日期保留原精度，无法辨认的值填 null，不要输出多余闲聊。',
+  },
 })
 
 /**
@@ -137,6 +147,30 @@ function setCachedVision(key, result, cacheFile, nowMs = Date.now()) {
 /** 清空内存视觉缓存（供测试或用户手动刷新）。 */
 export function clearVisionMemoryCache() {
   memoryVisionCache.clear()
+}
+
+/**
+ * 读取视觉缓存统计摘要（只读，不含图片内容）。
+ * @param {string} [cacheFile] - 磁盘缓存路径，默认 visionCachePath()。
+ * @returns {{ memoryEntries: number, diskEntries: number, totalEntries: number, ttlHours: number }} 缓存统计。
+ */
+export function getVisionCacheStats(cacheFile = (process.env.NODE_TEST_CONTEXT ? '' : visionCachePath())) {
+  const now = Date.now()
+  let memValid = 0
+  for (const [, v] of memoryVisionCache) {
+    if (v && now - v.at < VISION_CACHE_TTL_MS) memValid += 1
+  }
+  const disk = readDiskVisionCache(cacheFile)
+  let diskValid = 0
+  for (const v of Object.values(disk)) {
+    if (v && now - Number(v.at || 0) < VISION_CACHE_TTL_MS) diskValid += 1
+  }
+  return {
+    memoryEntries: memValid,
+    diskEntries: diskValid,
+    totalEntries: Math.max(memValid, diskValid),
+    ttlHours: Math.round(VISION_CACHE_TTL_MS / 3600_000),
+  }
 }
 
 /**

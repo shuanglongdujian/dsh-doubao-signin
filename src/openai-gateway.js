@@ -19,7 +19,9 @@ import { isRefusal } from './hardening.js'
 import { defaultMediaDir, formatMediaMarkdown } from './media.js'
 import { createMediaStudio } from './media-jobs.js'
 import { renderHubDashboardHtml } from './hub-dashboard.js'
-import { analyzeVision } from './doubao-vision.js'
+import { analyzeVision, getVisionCacheStats } from './doubao-vision.js'
+import { buildPromptEnhancerMessages } from './smart-router.js'
+import { explainError, formatDiagnosticMarkdown } from './error-advisor.js'
 
 const MAX_BODY_BYTES = 24 * 1024 * 1024
 const MAX_UPLOAD_IMAGE_BYTES = 15 * 1024 * 1024
@@ -901,11 +903,26 @@ const MCP_TOOLS = [
         imagePath: { type: 'string', description: '单张图片路径 / Base64 / URL。' },
         images: { type: 'array', items: { type: 'string' }, description: '多张图片路径 / Base64 / URL 列表（最多 8 张）。' },
         prompt: { type: 'string', description: '你想针对图片提问的内容。' },
-        mode: { type: 'string', enum: ['general', 'ocr', 'ui', 'debug', 'diff', 'reverse_prompt'], description: '识图预设模式（含 reverse_prompt 反推生图提示词）。' },
+        mode: { type: 'string', enum: ['general', 'ocr', 'ui', 'debug', 'diff', 'reverse_prompt', 'translate', 'extract_json'], description: '识图预设模式（含 reverse_prompt 反推提示词、translate 精准翻译、extract_json 提取 JSON）。' },
         model: { type: 'string', description: '可选模型（默认 doubao，可传 muse-spark）。' },
         noCache: { type: 'boolean', description: 'true 时跳过 SHA-256 本地缓存强制重新分析。' },
         dryRun: { type: 'boolean', description: '预检不发请求。' },
       },
+    },
+  },
+  {
+    name: 'doubao_enhance_prompt',
+    description: '零成本将简短想法扩写为电影级 Seedream 生图或 Seedance 2.0 分镜视频提示词（默认无痕不留记录）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: '原始简短想法。' },
+        kind: { type: 'string', enum: ['image', 'video'], description: '目标类型：image（生图）或 video（生视频），默认 image。' },
+        style: { type: 'string', description: '可选风格要求（如 赛博朋克、胶片写实、国风动漫）。' },
+        aspectRatio: { type: 'string', description: '可选画幅比例（如 16:9、9:16、1:1）。' },
+        language: { type: 'string', enum: ['zh', 'en'], description: '输出语言，默认 zh。' },
+      },
+      required: ['prompt'],
     },
   },
   {
@@ -930,7 +947,7 @@ async function handleMcpRpc(response, body, studio, signal, hubInfo, visionDeps)
     return replyResult({
       protocolVersion: '2024-11-05',
       capabilities: { tools: {} },
-      serverInfo: { name: 'dsh-doubao-signin', version: '1.5.0' },
+      serverInfo: { name: 'dsh-doubao-signin', version: '1.6.0' },
     })
   }
   if (method === 'notifications/initialized') {
@@ -983,6 +1000,20 @@ async function handleMcpRpc(response, body, studio, signal, hubInfo, visionDeps)
         dryRun: args.dryRun === true,
         signal,
       })
+    } else if (name === 'doubao_enhance_prompt') {
+      const rawPrompt = String(args.prompt ?? '').trim()
+      if (!rawPrompt) return replyErr(-32602, '请提供待扩写的原始想法 prompt')
+      if (!visionDeps?.engine?.chatOnce) return replyErr(-32603, '豆包引擎尚未就绪，无法扩写提示词')
+      const { system, messages } = buildPromptEnhancerMessages({
+        prompt: rawPrompt,
+        kind: args.kind || 'image',
+        style: args.style || '',
+        aspectRatio: args.aspectRatio || '',
+        language: args.language || 'zh',
+      })
+      const out = await visionDeps.engine.chatOnce({ model: 'doubao', ephemeral: true, system, messages, signal })
+      const enhanced = String(out?.text ?? '').trim()
+      data = { ok: Boolean(enhanced), original: rawPrompt, enhanced, kind: args.kind || 'image', summary: enhanced || rawPrompt }
     } else if (name === 'doubao_media_jobs') {
       data = { jobs: studio.listJobs().slice(0, 20), daily: studio.getDailyStats?.() }
     } else if (name === 'doubao_hub_status') {
@@ -1046,7 +1077,7 @@ export function createOpenAIGateway({
       ok: true,
       service: 'dsh-doubao-signin',
       role: 'free-media-hub',
-      version: '1.5.0',
+      version: '1.6.0',
       totalModels: models.size,
       creativeModels,
       museAvailable: Boolean(museEngine),
@@ -1060,12 +1091,15 @@ export function createOpenAIGateway({
         images: '/v1/images/generations',
         videos: '/v1/videos',
         vision: '/v1/vision/analyze',
+        enhance: '/v1/prompt/enhance',
         media: '/v1/media/:name',
         mcp: '/mcp',
         hubStatus: '/v1/hub/status',
         doctor: '/v1/hub/doctor',
+        history: '/v1/hub/history',
         gptConfig: '/v1/hub/gpt/config',
       },
+      visionCache: getVisionCacheStats(),
       daily: studio.getDailyStats?.() ?? null,
     }
   }
@@ -1097,7 +1131,7 @@ export function createOpenAIGateway({
 
       const pathname = request.url?.split('?', 1)[0]
       if ((pathname === '/' || pathname === '/ui') && request.method === 'GET') {
-        const html = renderHubDashboardHtml({ version: '1.5.0', port, authRequired: Boolean(trimmedKey) })
+        const html = renderHubDashboardHtml({ version: '1.6.0', port, authRequired: Boolean(trimmedKey) })
         response.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
           'cache-control': 'no-store',
@@ -1130,11 +1164,42 @@ export function createOpenAIGateway({
       if (pathname === '/v1/hub/status' && request.method === 'GET') {
         sendJson(response, 200, buildHubStatus())
       } else if (pathname === '/v1/hub/doctor' && request.method === 'GET') {
-        if (typeof hubActions.readDoctor !== 'function') {
-          sendJson(response, 200, { ok: true, summary: '当前网关实例未挂载体检处理器', checks: [] })
-        } else {
-          sendJson(response, 200, await hubActions.readDoctor())
-        }
+        const doc = typeof hubActions.readDoctor === 'function'
+          ? await hubActions.readDoctor()
+          : { ok: true, summary: '当前网关实例未挂载体检处理器', checks: [] }
+        sendJson(response, 200, { ...doc, markdown: formatDiagnosticMarkdown(doc) })
+      } else if (pathname === '/v1/hub/history' && request.method === 'GET') {
+        const list = (studio.listJobs?.() ?? [])
+          .filter(j => j && (j.status === 'completed' || j.local_path || j.url))
+          .slice(0, 12)
+          .map(j => ({
+            id: j.id,
+            kind: j.kind || 'image',
+            model: j.model || 'doubao',
+            prompt: String(j.prompt ?? '').slice(0, 120),
+            status: j.status,
+            created_at: j.created_at,
+            url: (j.local_path && request.headers.host)
+              ? `http://${request.headers.host}/v1/media/${encodeURIComponent(basename(j.local_path))}`
+              : (j.url || ''),
+          }))
+        sendJson(response, 200, { ok: true, data: list, daily: studio.getDailyStats?.() ?? null })
+      } else if (pathname === '/v1/prompt/enhance' && request.method === 'POST') {
+        const body = await readJsonBody(request)
+        const rawPrompt = String(body?.prompt ?? '').trim()
+        if (!rawPrompt) throw new RequestError(400, 'invalid_request', '请提供需要扩写的提示词 prompt。')
+        const kind = String(body?.kind || 'image').toLowerCase() === 'video' ? 'video' : 'image'
+        const { system, messages } = buildPromptEnhancerMessages({
+          prompt: rawPrompt,
+          kind,
+          style: String(body?.style ?? ''),
+          aspectRatio: String(body?.aspect_ratio ?? body?.aspectRatio ?? ''),
+          language: body?.language === 'en' ? 'en' : 'zh',
+        })
+        const out = await engine.chatOnce({ model: 'doubao', ephemeral: true, system, messages, signal })
+        const enhanced = String(out?.text ?? '').trim()
+        if (!enhanced) throw new RequestError(502, 'enhance_empty', '提示词扩写未返回内容，请稍后重试。')
+        sendJson(response, 200, { ok: true, original: rawPrompt, enhanced, kind })
       } else if (pathname === '/v1/hub/quota' && request.method === 'GET') {
         if (typeof hubActions.readQuota !== 'function') {
           sendJson(response, 200, { ok: false, summary: '当前网关实例未挂载额度查询处理器' })
@@ -1309,6 +1374,7 @@ export function createOpenAIGateway({
             code: failure.code,
             message: failure.message,
             type: failure.status >= 500 ? 'server_error' : 'invalid_request_error',
+            advice: explainError(error),
           },
         })
       } else {

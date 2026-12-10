@@ -55,9 +55,9 @@ test('doubao-vision: normalizeVisionImages 与 validateVisionImageSource 正确�
   }
 })
 
-test('doubao-vision: 6 种预设模式、SHA-256 缓存命中与 dryRun / Doubao / Muse 路由均正常', async () => {
+test('doubao-vision: 8 种预设模式、SHA-256 缓存命中与 dryRun / Doubao / Muse 路由均正常', async () => {
   clearVisionMemoryCache()
-  assert.deepEqual(Object.keys(VISION_MODES).sort(), ['debug', 'diff', 'general', 'ocr', 'reverse_prompt', 'ui'])
+  assert.deepEqual(Object.keys(VISION_MODES).sort(), ['debug', 'diff', 'extract_json', 'general', 'ocr', 'reverse_prompt', 'translate', 'ui'])
   const p = buildVisionPrompt({ mode: 'debug', prompt: '这是什么报错？', imageCount: 2 })
   assert.equal(p.mode, 'debug')
   assert.match(p.text, /2 张图片/)
@@ -683,7 +683,7 @@ test('回归修复: adapter 与网关 gpt-image 路由、/v1/hub/status v1.5.0�
   const { port } = server.address()
   try {
     const st = await fetch(`http://127.0.0.1:${port}/v1/hub/status`).then(r => r.json())
-    assert.equal(st.version, '1.5.0')
+    assert.equal(st.version, '1.6.0')
     assert.equal(st.gptImageAvailable, true)
     assert.ok(st.creativeModels.includes('gpt-image'))
     assert.equal(st.endpoints.vision, '/v1/vision/analyze')

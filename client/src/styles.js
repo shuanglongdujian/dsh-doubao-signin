@@ -5,6 +5,30 @@ const CARD_CSS = `
   color:var(--dsw-alias-label-primary,#e6e6e6);
   font-size:13px;line-height:1.5;
 }
+.dsm-doubao-signin-card[data-theme="light"]{
+  --dsw-alias-bg-layer-1:#f7f8fa;
+  --dsw-alias-bg-layer-2:#ffffff;
+  --dsw-alias-bg-layer-3:#f1f3f7;
+  --dsw-alias-border-l1:rgba(15,23,42,.10);
+  --dsw-alias-border-l2:#d8dde6;
+  --dsw-alias-label-primary:#111827;
+  --dsw-alias-label-secondary:#374151;
+  --dsw-alias-label-tertiary:#6b7280;
+  --dsm-doubao-signin-surface:#f7f8fa;
+  color:#111827;
+}
+.dsm-doubao-signin-card[data-theme="dark"]{
+  --dsw-alias-bg-layer-1:#14161a;
+  --dsw-alias-bg-layer-2:#1d2026;
+  --dsw-alias-bg-layer-3:#262a33;
+  --dsw-alias-border-l1:rgba(255,255,255,.10);
+  --dsw-alias-border-l2:#343844;
+  --dsw-alias-label-primary:#eceef2;
+  --dsw-alias-label-secondary:#c4c8d1;
+  --dsw-alias-label-tertiary:#8e95a3;
+  --dsm-doubao-signin-surface:#14161a;
+  color:#eceef2;
+}
 .dsm-doubao-signin-head{
   display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;
   padding:14px 16px;border-radius:12px;
@@ -197,6 +221,7 @@ const CARD_CSS = `
   color:var(--dsw-alias-label-primary,#e6e6e6);
 }
 .dsm-doubao-capsule-tag.is-action{background:rgba(245,158,11,.18);color:#f59e0b}
+.dsm-doubao-capsule-tag.is-warn{background:rgba(240,136,62,.18);color:#f0883e}
 `
 
 const CARD_CSS_ID = 'dsh-doubao-signin/client.css'

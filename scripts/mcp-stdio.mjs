@@ -17,6 +17,7 @@ import { createDoubaoEngine } from '../src/doubao-engine.js'
 import { createOpenAIGateway } from '../src/openai-gateway.js'
 import { createMuseStore } from '../src/muse-store.js'
 import { createMuseEngine } from '../src/muse-engine.js'
+import { createGptImageEngine } from '../src/gpt-image-engine.js'
 import { installSystemCaCertificates } from '../src/direct.js'
 import { findClientIdentity, loadCachedDesktopIdentity, toIdentity } from '../src/identity.js'
 import { resolveCookieHeader } from '../src/login.js'
@@ -111,9 +112,11 @@ async function ensureBackend() {
 
   const museStore = createMuseStore({ persist: true })
   embeddedMuse = createMuseEngine({ store: museStore })
+  const embeddedGpt = createGptImageEngine()
   embeddedServer = createOpenAIGateway({
     engine,
     museEngine: embeddedMuse,
+    gptEngine: embeddedGpt,
     key: '',
     includeWorkModels: true,
     timeoutMs: 180_000,

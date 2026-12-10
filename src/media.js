@@ -125,27 +125,87 @@ function maybeParseJson(val) {
 }
 
 /**
- * 从图片对象里按「无水印原图优先」提取图片信息。
+ * 提取豆包生成图 URL 的内容去重键（例如 `/rc_gen_image/<hash>`），
+ * 用于把同一张图的带水印版（`cgen_lwm3`）与无水印原图版（`cgen_wm0`）归并去重。
+ * @param {string} src - 图片 URL。
+ * @returns {string} 去重键。
+ */
+export function extractImageContentKey(src) {
+  if (typeof src !== 'string') return ''
+  const m = /\/rc_gen_image\/([^.~/?#]+)/i.exec(src)
+  if (m && m[1]) return `rc_gen_image:${m[1]}`
+  return src.split('?')[0]
+}
+
+/**
+ * 过滤豆包页面缩略图与 UI 杂图（渐进模糊 `-cthumb`、技能图标、头像、二维码、favicon、SVG）。
+ * @param {string} url - 候选图片 URL。
+ * @returns {boolean} 是否应排除。
+ */
+export function isIgnoredUiImageUrl(url) {
+  if (typeof url !== 'string' || !url.trim()) return true
+  const lower = url.trim().toLowerCase()
+  return (
+    lower.includes('-cthumb')
+    || lower.includes('/rc/icon/')
+    || lower.includes('/static/image/')
+    || lower.includes('avatar')
+    || lower.includes('qrcode')
+    || lower.includes('favicon')
+    || /\.svg(?:$|[?#])/.test(lower)
+  )
+}
+
+/**
+ * 评估豆包图片 URL 的画质与去水印优先级分数（越高越优先）。
+ * `cgen_wm0.png` > `wm0` 无水印版 > 普通原图 > 带水印 `lwm`。
+ * @param {string} url - 图片 URL。
+ * @returns {number} 评分。
+ */
+export function imageUrlQualityScore(url) {
+  const lower = String(url ?? '').toLowerCase()
+  if (!lower) return 0
+  if (lower.includes('wm0.png')) return 4
+  if (lower.includes('wm0')) return 3
+  if (lower.includes('lwm')) return 1
+  return 2
+}
+
+/**
+ * 从图片对象里按「无水印原图优先」提取图片信息（自动排除 `-cthumb` 与图标杂图，并优先 `cgen_wm0`）。
  * @param {unknown} raw - 图片对象或 URL。
- * @returns {{kind: 'image', url: string, width?: number, height?: number}|null} 图片条目。
+ * @returns {{kind: 'image', url: string, watermarkFree?: boolean, width?: number, height?: number}|null} 图片条目。
  */
 export function pickImageUrl(raw) {
   if (!raw) return null
   if (typeof raw === 'string') {
     const url = decodeMediaUrl(raw)
-    return url ? { kind: 'image', url } : null
+    if (!url || isIgnoredUiImageUrl(url)) return null
+    const watermarkFree = url.toLowerCase().includes('wm0')
+    return { kind: 'image', url, ...(watermarkFree ? { watermarkFree: true } : {}) }
   }
   if (typeof raw !== 'object') return null
 
-  const url = pickFromKeys(raw, IMAGE_KEY_ORDER)
-  if (!url) return null
+  const candidates = []
+  for (const key of IMAGE_KEY_ORDER) {
+    if (raw[key] == null) continue
+    const candidate = decodeMediaUrl(raw[key])
+    if (!candidate || isIgnoredUiImageUrl(candidate)) continue
+    candidates.push({ url: candidate, key, score: imageUrlQualityScore(candidate) })
+  }
+  if (!candidates.length) return null
+  // 同位置优先无水印高分 `wm0`，分数相同时保持 IMAGE_KEY_ORDER 顺序（image_ori_raw 优先）
+  candidates.sort((a, b) => b.score - a.score)
+  const url = candidates[0].url
 
   const meta = raw.image_ori_raw ?? raw.image_raw ?? raw.image_ori ?? raw.image_preview ?? raw
   const width = Number(meta?.width ?? raw.width) || undefined
   const height = Number(meta?.height ?? raw.height) || undefined
+  const watermarkFree = url.toLowerCase().includes('wm0') || Boolean(raw.image_ori_raw)
   return {
     kind: 'image',
     url,
+    ...(watermarkFree ? { watermarkFree: true } : {}),
     ...(width ? { width } : {}),
     ...(height ? { height } : {}),
   }
@@ -350,8 +410,30 @@ function extractFromCreationEntry(entry) {
   return { items, pending }
 }
 
-function pushDeduped(out, item, seenSet) {
+function pushDeduped(out, item, seenSet, imageScoreByKey) {
   if (!item?.url) return
+  if (item.kind === 'image') {
+    if (isIgnoredUiImageUrl(item.url)) return
+    const contentKey = extractImageContentKey(item.url)
+    const key = `image:${contentKey}`
+    const score = imageUrlQualityScore(item.url)
+    const prevScore = imageScoreByKey?.get(key)
+    if (prevScore !== undefined) {
+      if (score <= prevScore) return
+      imageScoreByKey.set(key, score)
+      const idx = out.findIndex(x => x.kind === 'image' && extractImageContentKey(x.url) === contentKey)
+      if (idx >= 0) {
+        out[idx] = item
+        return
+      }
+    } else if (seenSet?.has(key)) {
+      return
+    }
+    seenSet?.add(key)
+    imageScoreByKey?.set(key, score)
+    out.push(item)
+    return
+  }
   const key = `${item.kind}:${item.url}`
   if (seenSet) {
     if (seenSet.has(key)) return
@@ -363,7 +445,7 @@ function pushDeduped(out, item, seenSet) {
 /**
  * 从任意响应对象或内容载荷中递归提取图片、视频与未完成生成标记。
  * @param {unknown} root - 待扫描对象（允许 JSON 字符串嵌套）。
- * @param {{seenMedia?: Set<string>}} [state] - 流级去重状态。
+ * @param {{seenMedia?: Set<string>, seenImageScores?: Map<string, number>}} [state] - 流级去重状态。
  * @returns {{media: Array<object>, pending: boolean}} 提取结果。
  */
 export function extractMediaFromObject(root, state) {
@@ -371,12 +453,15 @@ export function extractMediaFromObject(root, state) {
   let pending = false
   let matchedAnyCount = 0
   const localSeen = state?.seenMedia instanceof Set ? state.seenMedia : new Set()
+  const localImageScores = state?.seenImageScores instanceof Map
+    ? state.seenImageScores
+    : (state && typeof state === 'object' ? (state.seenImageScores = new Map()) : new Map())
   const visited = new WeakSet()
 
   const recordItem = item => {
     if (!item?.url) return
     matchedAnyCount += 1
-    pushDeduped(media, item, localSeen)
+    pushDeduped(media, item, localSeen, localImageScores)
   }
 
   function walk(node, depth) {

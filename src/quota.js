@@ -45,20 +45,50 @@ export function parseQuotaSummary(payload) {
   }
 
   // 窗口可能在旧位置 root.window_limit_groups，也可能在新位置
-  // root.window_limit_section.window_limit_groups（2026-11 改版后）。
-  const legacyGroups = root?.window_limit_groups
-  const currentGroups = root?.window_limit_section?.window_limit_groups
-  const groups = Array.isArray(legacyGroups) && legacyGroups.length > 0
-    ? legacyGroups
-    : Array.isArray(currentGroups) ? currentGroups : []
+  // window_limit_section / enterprise_window_limit_section / incentive_quota_section。
+  const legacyGroups = Array.isArray(root?.window_limit_groups) ? root.window_limit_groups : []
+  const sectionedGroups = [
+    ['window_limit_section', root?.window_limit_section?.window_limit_groups],
+    ['enterprise_window_limit_section', root?.enterprise_window_limit_section?.window_limit_groups],
+    ['incentive_quota_section', root?.incentive_quota_section?.window_limit_groups],
+  ]
 
   const windows = []
-  for (const g of groups) {
-    const limits = g?.window_limits
-    if (!Array.isArray(limits)) continue
-    for (const w of limits) {
-      const parsed = parseWindow(w, g)
-      if (parsed) windows.push(parsed)
+  const seenWindowKeys = new Set()
+  const now = Date.now()
+  const SEVEN_DAYS_MS = 7 * 86_400_000
+  let expiringSoon = 0
+
+  const ingestGroups = (groups, sectionKey = '') => {
+    if (!Array.isArray(groups)) return
+    for (const g of groups) {
+      const limits = g?.window_limits
+      if (!Array.isArray(limits)) continue
+      for (const w of limits) {
+        const parsed = parseWindow(w, g)
+        if (!parsed) continue
+        const dedupKey = `${parsed.type}:${parsed.total}:${parsed.used}:${parsed.resetsAt ?? ''}`
+        if (seenWindowKeys.has(dedupKey)) continue
+        seenWindowKeys.add(dedupKey)
+        if (
+          (sectionKey === 'incentive_quota_section' || parsed.type === 3)
+          && parsed.remaining > 0
+          && typeof parsed.resetsAt === 'number'
+          && parsed.resetsAt > now
+          && parsed.resetsAt <= now + SEVEN_DAYS_MS
+        ) {
+          expiringSoon += parsed.remaining
+        }
+        windows.push(parsed)
+      }
+    }
+  }
+
+  if (legacyGroups.length > 0) {
+    ingestGroups(legacyGroups, 'legacy')
+  } else {
+    for (const [secKey, secGroups] of sectionedGroups) {
+      ingestGroups(secGroups, secKey)
     }
   }
 
@@ -87,7 +117,7 @@ export function parseQuotaSummary(payload) {
   const total = declared !== undefined
     ? declared
     : windows.reduce((sum, w) => sum + w.remaining, 0)
-  return { windows, total }
+  return { windows, total, ...(expiringSoon > 0 ? { expiringSoon } : {}) }
 }
 
 function quotaName(name) {
@@ -162,8 +192,12 @@ function num(v) {
  * @param {number} total - 剩余合计。
  * @returns {string} 多行摘要。
  */
-export function renderQuota(windows, total) {
-  const lines = [`剩余额度合计: ${total.toLocaleString('zh-CN')}`]
+export function renderQuota(windows, total, expiringSoon = 0) {
+  const lines = [
+    expiringSoon > 0
+      ? `剩余额度合计: ${total.toLocaleString('zh-CN')}（7 天内即将到期: ${expiringSoon.toLocaleString('zh-CN')}）`
+      : `剩余额度合计: ${total.toLocaleString('zh-CN')}`,
+  ]
   const now = Date.now()
   for (const w of windows) {
     const parts = [`${w.name}: 剩 ${w.remaining.toLocaleString('zh-CN')} / ${w.total.toLocaleString('zh-CN')}（已用 ${w.usedPercent}%）`]

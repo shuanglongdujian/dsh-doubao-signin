@@ -14,7 +14,7 @@
  *
  * @module src/hardening.js
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -169,16 +169,107 @@ export function applyPromptBudget(prompt, max = MAX_PROMPT_CHARS) {
 }
 
 /**
- * 轮次速率锁：整轮（请求 + 流）持锁，轮与轮之间保持最小间隔。
+ * 重复思考循环保护（MIT 理念借鉴自 dsh-doubao-dock / dsh-our-free-model）：
+ * 当深度思考模型陷入持续复读时，仅停止向宿主继续转发重复推理片段而不取消上游，
+ * 让模型有机会正常吐出最终正文或工具调用。
+ */
+const DEFAULT_THINK_WINDOW_CHARS = 3000
+const DEFAULT_THINK_MAX_DISTINCT_RATIO = 0.35
+const DEFAULT_THINK_MIN_LINES = 40
+const DEFAULT_THINK_MIN_LOOP_CHARS = 2000
+
+/**
+ * 是否开启重复思考循环保护（默认开启；设 `DOUBAO_THINKING_GUARD=0/false/no/off` 可关闭）。
+ * @param {string|undefined} [raw] - 环境变量原值。
+ * @returns {boolean} 是否启用。
+ */
+export function thinkingGuardEnabled(raw = process.env.DOUBAO_THINKING_GUARD) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return true
+  return !['0', 'false', 'no', 'off'].includes(String(raw).trim().toLowerCase())
+}
+
+/**
+ * 创建流式重复思考检测器：在滑动尾部窗口内统计去重非空行字符占比。
+ * @param {object} [options] - `{ windowChars, maxDistinctCharRatio, minLines, minLoopChars }`。
+ * @returns {{observe(delta: string): boolean, readonly detected: boolean, readonly diagnostics: object|undefined}} 守卫实例。
+ */
+export function createThinkingLoopGuard(options = {}) {
+  const windowChars = Math.max(200, Number(options.windowChars) || DEFAULT_THINK_WINDOW_CHARS)
+  const maxRatio = Number.isFinite(Number(options.maxDistinctCharRatio))
+    ? Number(options.maxDistinctCharRatio)
+    : DEFAULT_THINK_MAX_DISTINCT_RATIO
+  const minLines = Math.max(4, Number(options.minLines) || DEFAULT_THINK_MIN_LINES)
+  const minLoopChars = Math.max(100, Number(options.minLoopChars) || DEFAULT_THINK_MIN_LOOP_CHARS)
+  let tail = ''
+  let observedChars = 0
+  let runChars = 0
+  let hit
+
+  return {
+    get detected() { return hit !== undefined },
+    get diagnostics() { return hit },
+    observe(delta) {
+      const piece = String(delta ?? '')
+      if (hit || !piece) return false
+      observedChars += piece.length
+      tail = (tail + piece).slice(-windowChars)
+      const lines = tail.split('\n').map(l => l.trim()).filter(Boolean)
+      const unique = new Set(lines)
+      const totalChars = lines.reduce((sum, l) => sum + l.length, 0)
+      const distinctChars = [...unique].reduce((sum, l) => sum + l.length, 0)
+      const ratio = totalChars === 0 ? 1 : distinctChars / totalChars
+      if (lines.length < minLines || ratio >= maxRatio) {
+        runChars = 0
+        return false
+      }
+      runChars += piece.length
+      if (runChars < minLoopChars) return false
+      hit = { observedChars, lines: lines.length, distinctLines: unique.size, distinctCharRatio: ratio, runChars }
+      return true
+    },
+  }
+}
+
+/**
+ * 安全读取 JSON 状态文件：若文件损坏无法解析，先把损坏文件改名为 `.broken-<timestamp>` 备份留证，
+ * 再返回 fallback，避免静默清空或覆盖用户已有状态（借鉴自 dsh-doubao-video）。
+ * @param {string} filePath - 目标 JSON 路径。
+ * @param {*} fallback - 文件缺失或损坏时的返回值。
+ * @returns {{ value: any, backedUpPath?: string, corrupted?: boolean }} 读取结果。
+ */
+export function readJsonSafeWithBackup(filePath, fallback) {
+  if (!filePath || !existsSync(filePath)) return { value: fallback, corrupted: false }
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
+    return { value: parsed, corrupted: false }
+  } catch {
+    let backedUpPath
+    try {
+      const candidate = `${filePath}.broken-${Date.now()}`
+      renameSync(filePath, candidate)
+      backedUpPath = candidate
+    } catch {
+      // 备份失败时仍返回 fallback，不阻断启动
+    }
+    return { value: fallback, corrupted: true, ...(backedUpPath ? { backedUpPath } : {}) }
+  }
+}
+
+/**
+ * 轮次速率锁：整轮（请求 + 流）持锁，轮与轮之间保持最小间隔（可选随机抖动防机械连发）。
  *
  * 用法：`const release = await pacer.begin()` → 干活 → `release()`。
  * `begin()` 排队等前一轮结束 + 间隔到期。
  * @param {object} [opts] - 配置。
  * @param {number} [opts.minIntervalMs] - 轮间最小间隔，默认 1500。
+ * @param {number} [opts.jitterMs] - 额外随机抖动上限（毫秒），默认 0。
+ * @param {() => number} [opts.random] - 随机数源（测试可注入）。
  */
 export class Pacer {
   constructor(opts = {}) {
     this.minIntervalMs = Math.max(0, opts.minIntervalMs ?? 1500)
+    this.jitterMs = Math.max(0, opts.jitterMs ?? 0)
+    this.random = typeof opts.random === 'function' ? opts.random : Math.random
     this.tail = Promise.resolve()
     this.lastEnd = 0
   }
@@ -189,7 +280,8 @@ export class Pacer {
    */
   begin() {
     const wait = this.tail.then(async () => {
-      const gap = this.minIntervalMs - (Date.now() - this.lastEnd)
+      const jitter = this.jitterMs > 0 ? Math.floor(this.random() * (this.jitterMs + 1)) : 0
+      const gap = (this.minIntervalMs + jitter) - (Date.now() - this.lastEnd)
       if (this.lastEnd && gap > 0) await sleep(gap)
     })
     // 防御：前一轮如果抛了错，这里也必须继续走
@@ -240,19 +332,16 @@ export class Circuit {
 
   _load() {
     if (!this.stateFile || !existsSync(this.stateFile)) return
-    try {
-      const parsed = JSON.parse(readFileSync(this.stateFile, 'utf8'))
-      const now = Date.now()
-      if (typeof parsed?.openUntil === 'number' && parsed.openUntil > now) {
-        this.openUntil = parsed.openUntil
+    const { value: parsed } = readJsonSafeWithBackup(this.stateFile, null)
+    if (!parsed || typeof parsed !== 'object') return
+    const now = Date.now()
+    if (typeof parsed.openUntil === 'number' && parsed.openUntil > now) {
+      this.openUntil = parsed.openUntil
+    }
+    if (parsed.accounts && typeof parsed.accounts === 'object') {
+      for (const [k, until] of Object.entries(parsed.accounts)) {
+        if (typeof until === 'number' && until > now) this.accountFlags[k] = until
       }
-      if (parsed?.accounts && typeof parsed.accounts === 'object') {
-        for (const [k, until] of Object.entries(parsed.accounts)) {
-          if (typeof until === 'number' && until > now) this.accountFlags[k] = until
-        }
-      }
-    } catch {
-      // 状态文件损坏时安全退回干净初始态
     }
   }
 

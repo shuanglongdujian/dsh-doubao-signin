@@ -116,6 +116,14 @@ export const MODELS = {
 
 /** 专用生图 / 生视频与 Muse 多模态模型（直接显示在模型选择器与 /v1/models 中，不生成 :local 版本）。 */
 export const CREATIVE_MODELS = {
+  'doubao-smart': {
+    kind: 'chat', itemKey: '0', name: '豆包 智能省流 (Auto)',
+    desc: '按意图、上下文长度与剩余额度自动路由：日常轻问答走 0x 免费模型，代码/推理/超长文自动切 0.01x / 0.46x 或 300K 长窗',
+    modeId: '1', agentMode: 2, convMode: 1, effort: 3, deepThink: 0,
+    levels: [], extraParams: undefined, contextWindow: 300_000,
+    smartRouter: true,
+    badge: { text: { en: 'Smart', zh: '省流' }, tone: 'success' },
+  },
   'doubao-image': {
     kind: 'chat', itemKey: '0', name: '豆包 生图 Seedream',
     desc: '专用文生图 / 图生图模型（Seedream，直接描述画面即可出无水印原图）',
@@ -159,14 +167,26 @@ export const CREATIVE_MODELS = {
     badge: { text: { en: 'Muse', zh: 'Muse' }, tone: 'info' },
   },
   'gpt-image': {
-    kind: 'chat', itemKey: 'gpt-image', name: 'ChatGPT 免费生图 (GPT Image)',
-    desc: 'ChatGPT 网页免费账户生图通道（picture_v2 + PoW）：零 API Key、支持代理直连、出图后自动隐藏会话',
+    kind: 'chat', itemKey: 'gpt-image', name: '第三生图引擎 (GPT Image)',
+    desc: '可选第三生图引擎：支持 OpenAI 兼容 /images/generations 端点与本机已登录浏览器模式（遇人机验证需手动完成）',
     modeId: '1', agentMode: 2, convMode: 1, effort: 3, deepThink: 0,
     levels: [], extraParams: undefined, contextWindow: 131_072,
     providerBackend: 'gpt-free',
     skill: 'imageGen',
     badge: { text: { en: 'GPT Image', zh: 'GPT 生图' }, tone: 'success' },
   },
+}
+
+/** 智能省流路由模型 ID。 */
+export const SMART_MODEL_ID = 'doubao-smart'
+
+/**
+ * 判断模型 ID 是否为智能省流路由模型（`doubao-smart`）。
+ * @param {string} model - 模型 ID。
+ * @returns {boolean} 是否走智能省流路由。
+ */
+export function isSmartModel(model) {
+  return /^doubao-smart(?::(?:cloud|local))?$/i.test(String(model ?? '').trim())
 }
 
 /**

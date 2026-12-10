@@ -1,0 +1,19 @@
+name: Feature Request / 功能建议
+description: 提出新功能、新工作流、生态客户端适配或体验优化建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你想解决什么痛点？
+      placeholder: 例如：在使用 xxx 客户端或 xxx 场景时，目前缺少...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 你期望的交互或接口形态
+      placeholder: 尽量简短清晰，我们优先保持默认轻量、扩展按需开启。
+    validations:
+      required: false

@@ -47,9 +47,93 @@ function Doubaocard(props) {
   const [gptCfg, setGptCfg] = react.useState({ ready: false, mode: 'api', baseUrl: '', apiKey: '', hasApiKey: false, model: 'gpt-image-1', cdpPort: 9222, enabled: true })
   const [gptSaving, setGptSaving] = react.useState(false)
   const [gptNotice, setGptNotice] = react.useState('')
+  const [accountPool, setAccountPool] = react.useState({ accounts: [], enabledCount: 0, totalCount: 0 })
+  const [accountsLoading, setAccountsLoading] = react.useState(false)
+  const [accountBusy, setAccountBusy] = react.useState('')
+  const [accountNotice, setAccountNotice] = react.useState('')
+  const [newAccountLabel, setNewAccountLabel] = react.useState('')
+  const [confirmDeleteId, setConfirmDeleteId] = react.useState('')
+  const [batchCheckinBusy, setBatchCheckinBusy] = react.useState(false)
+  const [batchCheckinResult, setBatchCheckinResult] = react.useState(null)
+  const [activityData, setActivityData] = react.useState({ total: 0, errorCount: 0, entries: [], days: [] })
+  const [activityLoading, setActivityLoading] = react.useState(false)
+  const [activityErrorsOnly, setActivityErrorsOnly] = react.useState(false)
+  const [themeOverride, setThemeOverride] = react.useState(() => {
+    try {
+      const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('dsh-doubao-signin:theme') : ''
+      return ['auto', 'light', 'dark'].includes(saved) ? saved : ''
+    } catch { return '' }
+  })
 
   const value = draft ?? config
   const dirty = draft !== null
+
+  const refreshActivity = react.useCallback(async (onlyErr = activityErrorsOnly) => {
+    setActivityLoading(true)
+    try {
+      const url = `${ACTIVITY_PATH}?errorsOnly=${onlyErr ? '1' : '0'}&limit=40`
+      const response = await fetch(url, {
+        credentials: 'same-origin',
+        headers: { accept: 'application/json' },
+      })
+      const data = await response.json().catch(() => null)
+      if (quotaMounted.current && data && Array.isArray(data.entries)) {
+        setActivityData({
+          total: Number(data.total ?? data.entries.length),
+          errorCount: Number(data.errorCount ?? 0),
+          entries: data.entries,
+          days: Array.isArray(data.days) ? data.days : [],
+        })
+      }
+    } catch { /* ignore */ }
+    finally {
+      if (quotaMounted.current) setActivityLoading(false)
+    }
+  }, [activityErrorsOnly])
+
+  const clearActivityAction = async () => {
+    setActivityLoading(true)
+    try {
+      const response = await fetch(ACTIVITY_PATH, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ action: 'clear' }),
+      })
+      if (response.ok && quotaMounted.current) {
+        setActivityData({ total: 0, errorCount: 0, entries: [], days: [] })
+      }
+    } catch { /* ignore */ }
+    finally {
+      if (quotaMounted.current) setActivityLoading(false)
+    }
+  }
+
+  const runBatchCheckinAction = async () => {
+    if (batchCheckinBusy) return
+    setBatchCheckinBusy(true)
+    setBatchCheckinResult(null)
+    try {
+      const response = await fetch(CHECKIN_ALL_PATH, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { accept: 'application/json' },
+      })
+      const data = await response.json().catch(() => null)
+      if (quotaMounted.current) {
+        setBatchCheckinResult(data || { ok: false, message: '批量签到无响应', results: [] })
+        void refreshStatus(true)
+        void refreshAccounts()
+        void refreshActivity()
+      }
+    } catch (error) {
+      if (quotaMounted.current) {
+        setBatchCheckinResult({ ok: false, message: String(error?.message ?? error), results: [] })
+      }
+    } finally {
+      if (quotaMounted.current) setBatchCheckinBusy(false)
+    }
+  }
 
   const refreshDoctor = react.useCallback(async () => {
     setDoctorLoading(true)
@@ -72,12 +156,12 @@ function Doubaocard(props) {
   const runDoctorFix = async action => {
     if (!action || doctorBusy) return
     if (action === 'tab_muse') { setTab('muse'); void refreshMuseStatus(); return }
-    if (action === 'tab_gateway') { setTab('gateway'); return }
+    if (action === 'tab_gateway') { setTab('gateway'); void refreshGptConfig(); return }
     setDoctorBusy(action)
     try {
-      if (action === 'login') { setTab('login'); await startLogin() }
-      else if (action === 'verify') { setTab('login'); await startVerify() }
-      else if (action === 'checkin') { await runCheckin() }
+      if (action === 'login') { setTab('login'); void refreshAccounts(); await startLogin() }
+      else if (action === 'verify') { setTab('login'); void refreshAccounts(); await startVerify() }
+      else if (action === 'checkin') { await runCheckinAction() }
       else if (action === 'reset_risk') { await resetCheckinRiskAction() }
       else if (action === 'reset_circuit') { await resetCircuitAction() }
     } finally {
@@ -85,6 +169,68 @@ function Doubaocard(props) {
         setDoctorBusy('')
         void refreshDoctor()
       }
+    }
+  }
+
+  const refreshAccounts = react.useCallback(async () => {
+    setAccountsLoading(true)
+    try {
+      const response = await fetch(ACCOUNTS_PATH, {
+        credentials: 'same-origin',
+        headers: { accept: 'application/json' },
+      })
+      const data = await response.json().catch(() => null)
+      if (quotaMounted.current && data && Array.isArray(data.accounts)) {
+        setAccountPool({
+          accounts: data.accounts,
+          enabledCount: Number(data.enabledCount ?? 0),
+          totalCount: Number(data.totalCount ?? data.accounts.length),
+        })
+      }
+    } catch { /* ignore */ }
+    finally {
+      if (quotaMounted.current) setAccountsLoading(false)
+    }
+  }, [])
+
+  const runAccountAction = async (action, id, extra = {}) => {
+    if (!id || accountBusy) return
+    setAccountBusy(`${action}:${id}`)
+    setAccountNotice('')
+    try {
+      const response = await fetch(ACCOUNTS_ACTION_PATH, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ action, id, ...extra }),
+      })
+      const data = await response.json().catch(() => null)
+      if (!response.ok || data?.ok === false) throw new Error(data?.error || `HTTP ${response.status}`)
+      if (quotaMounted.current) {
+        if (Array.isArray(data.accounts)) {
+          setAccountPool({
+            accounts: data.accounts,
+            enabledCount: Number(data.enabledCount ?? 0),
+            totalCount: Number(data.totalCount ?? data.accounts.length),
+          })
+        }
+        setConfirmDeleteId('')
+        setAccountNotice(
+          action === 'prefer'
+            ? '✓ 已设为优先主力账号'
+            : action === 'delete'
+              ? '✓ 已移除账号及其隔离凭据'
+              : action === 'disable'
+                ? '✓ 已停用该账号'
+                : '✓ 账号状态已更新',
+        )
+        void refreshStatus(true)
+        void refreshPluginStatus()
+      }
+    } catch (error) {
+      if (quotaMounted.current) setAccountNotice(`✗ 操作失败：${error?.message ?? error}`)
+    } finally {
+      if (quotaMounted.current) setAccountBusy('')
     }
   }
 
@@ -424,8 +570,10 @@ function Doubaocard(props) {
         loginPollTimer.current = setTimeout(() => { void pollLogin() }, LOGIN_POLL_INTERVAL_MS)
       } else if (phase === 'success') {
         setCircuitNotice('')
+        setNewAccountLabel('')
         void refreshStatus(true)
         void refreshPluginStatus()
+        void refreshAccounts()
       }
     } catch (error) {
       if (quotaMounted.current) setLogin({ phase: 'error', message: String(error?.message ?? error) })
@@ -436,10 +584,15 @@ function Doubaocard(props) {
     if (loginPollTimer.current !== null) clearTimeout(loginPollTimer.current)
     setLogin({ phase: 'starting', message: t('action.starting') })
     try {
+      const cleanLabel = String(newAccountLabel ?? '').trim()
       const response = await fetch(LOGIN_START_PATH, {
         method: 'POST',
         credentials: 'same-origin',
-        headers: { accept: 'application/json' },
+        headers: {
+          accept: 'application/json',
+          ...(cleanLabel ? { 'content-type': 'application/json' } : {}),
+        },
+        ...(cleanLabel ? { body: JSON.stringify({ label: cleanLabel }) } : {}),
       })
       const data = await response.json()
       setLogin({ phase: data?.phase ?? 'waiting', message: data?.message ?? '' })
@@ -713,7 +866,7 @@ function Doubaocard(props) {
       'ephemeral', 'directFirst', 'allowBridgeFallback', 'relaunchClient',
       'autoCheckin', 'includeWorkModels', 'openaiGatewayEnabled', 'openaiGatewayPort',
       'allowSpend', 'allowVideoSpend', 'notifyDesktop', 'minCreditsToKeep',
-      'fallbackImageBaseUrl', 'fallbackImageModel',
+      'fallbackImageBaseUrl', 'fallbackImageModel', 'theme',
     ]) {
       if (draft[key] !== undefined && draft[key] !== config[key]) {
         try {
@@ -784,11 +937,32 @@ function Doubaocard(props) {
     circuitOpen ? h('p', { className: 'dsm-doubao-signin-hint' }, t('circuit.banner')) : null,
     circuitNotice ? h('p', { className: 'dsm-doubao-signin-note' }, circuitNotice) : null)
 
+  const activeTheme = ['auto', 'light', 'dark'].includes(themeOverride || value.theme || pluginStatus?.theme)
+    ? (themeOverride || value.theme || pluginStatus?.theme)
+    : 'auto'
+  const nextThemeOf = cur => (cur === 'auto' ? 'dark' : cur === 'dark' ? 'light' : 'auto')
+  const themeLabelOf = cur => (cur === 'dark' ? '深色' : cur === 'light' ? '浅色' : '跟随宿主')
+  const cycleTheme = () => {
+    const next = nextThemeOf(activeTheme)
+    setThemeOverride(next)
+    try { if (typeof localStorage !== 'undefined') localStorage.setItem('dsh-doubao-signin:theme', next) } catch { /* ignore */ }
+    if (typeof settingsScope?.set === 'function') {
+      try { settingsScope.set('theme', next) } catch { /* ignore */ }
+    }
+  }
+
   const header = h('header', { key: 'head', className: 'dsm-doubao-signin-head' },
     h('div', { className: 'dsm-doubao-signin-head-copy' },
       h('h3', { className: 'dsm-doubao-signin-title' }, t('card.title')),
       h('p', { className: 'dsm-doubao-signin-desc' }, t('card.desc'))),
     h('div', { className: 'dsm-doubao-signin-badges' },
+      h('button', {
+        key: 'badge-theme',
+        type: 'button',
+        title: '切换插件面板配色（跟随宿主 / 深色 / 浅色）',
+        onClick: cycleTheme,
+        className: 'dsm-doubao-signin-badge dsm-doubao-signin-badge-btn dsm-doubao-signin-badge-mute',
+      }, `配色：${themeLabelOf(activeTheme)}`),
       circuitOpen ? h('button', {
         key: 'badge-circuit',
         type: 'button',
@@ -815,8 +989,12 @@ function Doubaocard(props) {
     if (status?.ok === true) {
       items.push(h('div', { key: 'total', className: 'dsm-doubao-signin-bar' },
         h('span', { className: 'dsm-doubao-signin-badge dsm-doubao-signin-badge-ok' }, t('total') + ' ' + fmtNumber(status.total)),
+        typeof status.expiringSoon === 'number' && status.expiringSoon > 0
+          ? h('span', { className: 'dsm-doubao-signin-badge dsm-doubao-signin-badge-warn', title: '活动赠送额度将在 7 天内过期，建议优先消耗' },
+              `7天内到期 ${fmtNumber(status.expiringSoon)}`)
+          : null,
         h('div', { className: 'dsm-doubao-signin-bar-actions' },
-          button('credits-doctor', t('action.quickDoctor'), () => { setTab('doctor'); void refreshDoctor() }, 'outline'),
+          button('credits-doctor', t('action.quickDoctor'), () => { setTab('doctor'); void refreshDoctor(); void refreshActivity() }, 'outline'),
           button('credits-tasks', t('action.quickTasks'), () => { setTab('tasks'); void refreshTasks() }, 'outline'),
           button('credits-refresh', checking ? t('action.checking') : t('action.refresh'), () => refreshStatus(), 'outline', checking))))
       const windows = Array.isArray(win) ? win : []
@@ -848,8 +1026,8 @@ function Doubaocard(props) {
       items.push(h('p', { key: 'unreadable', className: 'dsm-doubao-signin-hint' },
         statusError ? t('unavailable') : (status?.summary || (status ? t('unavailable') : t('loading')))))
       items.push(h('div', { key: 'credits-bar', className: 'dsm-doubao-signin-bar' },
-        button('credits-login', t('action.login'), () => setTab('login'), 'primary'),
-        button('credits-doctor', t('action.quickDoctor'), () => { setTab('doctor'); void refreshDoctor() }, 'outline'),
+        button('credits-login', t('action.login'), () => { setTab('login'); void refreshAccounts() }, 'primary'),
+        button('credits-doctor', t('action.quickDoctor'), () => { setTab('doctor'); void refreshDoctor(); void refreshActivity() }, 'outline'),
         button('credits-refresh', checking ? t('action.checking') : t('action.refresh'), () => refreshStatus(), 'outline', checking)))
     }
     items.push(h('p', { key: 'credits-hint', className: 'dsm-doubao-signin-hint' }, t('hint.credits')))
@@ -999,8 +1177,17 @@ function Doubaocard(props) {
     )
     if (phase === 'idle') {
       items.push(h('p', { key: 'login-idle', className: 'dsm-doubao-signin-hint' }, t('signedOut')))
+      items.push(h('input', {
+        key: 'login-label-input',
+        className: 'dsm-doubao-signin-input',
+        style: { textAlign: 'left' },
+        type: 'text',
+        placeholder: t('accounts.labelPlaceholder'),
+        value: newAccountLabel,
+        onChange: e => setNewAccountLabel(e.target.value),
+      }))
       items.push(h('div', { key: 'login-bar', className: 'dsm-doubao-signin-bar' },
-        button('login-start', t('action.login'), startLogin, 'primary'),
+        button('login-start', newAccountLabel.trim() ? `扫码加入账号池（${newAccountLabel.trim()}）` : t('action.login'), startLogin, 'primary'),
         verifyBtn))
     } else if (phase === 'starting' || phase === 'waiting') {
       items.push(h('div', { key: 'login-wait', className: 'dsm-doubao-signin-bar' },
@@ -1013,10 +1200,30 @@ function Doubaocard(props) {
         h('span', { className: 'dsm-doubao-signin-badge dsm-doubao-signin-badge-ok' }, t('action.loginOk')),
         h('div', { className: 'dsm-doubao-signin-bar-actions' }, verifyBtn)))
       items.push(h('p', { key: 'login-msg', className: 'dsm-doubao-signin-hint' }, login?.message ?? ''))
+      items.push(h('input', {
+        key: 'login-label-more',
+        className: 'dsm-doubao-signin-input',
+        style: { textAlign: 'left' },
+        type: 'text',
+        placeholder: t('accounts.labelPlaceholder'),
+        value: newAccountLabel,
+        onChange: e => setNewAccountLabel(e.target.value),
+      }))
+      items.push(h('div', { key: 'login-more-bar', className: 'dsm-doubao-signin-bar' },
+        button('login-add-more', newAccountLabel.trim() ? `继续扫码加入（${newAccountLabel.trim()}）` : '继续扫码添加 / 重登账号', startLogin, 'outline')))
     } else {
       items.push(h('p', { key: 'login-err', className: 'dsm-doubao-signin-error' }, login?.message ?? t('unavailable')))
+      items.push(h('input', {
+        key: 'login-label-retry',
+        className: 'dsm-doubao-signin-input',
+        style: { textAlign: 'left' },
+        type: 'text',
+        placeholder: t('accounts.labelPlaceholder'),
+        value: newAccountLabel,
+        onChange: e => setNewAccountLabel(e.target.value),
+      }))
       items.push(h('div', { key: 'login-bar', className: 'dsm-doubao-signin-bar' },
-        button('login-retry', t('action.login'), startLogin, 'primary'),
+        button('login-retry', newAccountLabel.trim() ? `扫码加入账号池（${newAccountLabel.trim()}）` : t('action.login'), startLogin, 'primary'),
         verifyBtn))
     }
     if (vPhase === 'starting' || vPhase === 'waiting') {
@@ -1033,6 +1240,68 @@ function Doubaocard(props) {
     items.push(h('p', { key: 'login-hint', className: 'dsm-doubao-signin-hint' }, t('hint.login')))
     return items
   })())))
+  loginPanel.push(group('g-accounts', t('group.accounts'), h('div', { key: 'accounts-box', className: 'dsm-doubao-signin-box' }, ...(() => {
+    const items = []
+    const list = Array.isArray(accountPool?.accounts) ? accountPool.accounts : []
+    items.push(h('div', { key: 'acct-bar', className: 'dsm-doubao-signin-bar' },
+      h('span', { className: `dsm-doubao-signin-badge${accountPool.enabledCount > 0 ? ' dsm-doubao-signin-badge-ok' : ' dsm-doubao-signin-badge-mute'}` },
+        `已启用 ${accountPool.enabledCount ?? 0} / ${accountPool.totalCount ?? list.length} 个账号`),
+      h('div', { className: 'dsm-doubao-signin-bar-actions' },
+        list.length > 0
+          ? button('accounts-checkin-all', batchCheckinBusy ? '批量签到中…' : '一键全号签到', runBatchCheckinAction, 'primary', batchCheckinBusy)
+          : null,
+        button('accounts-refresh', accountsLoading ? t('action.checking') : t('accounts.refresh'), refreshAccounts, 'outline', accountsLoading))))
+    if (!list.length) {
+      items.push(h('p', { key: 'acct-empty', className: 'dsm-doubao-signin-hint' }, t('accounts.empty')))
+    } else {
+      items.push(h('div', { key: 'acct-table', className: 'dsm-doubao-signin-table' },
+        ...list.map(acct => {
+          const hasErr = Boolean(acct.disabledReason || acct.lastError)
+          const isDelConfirm = confirmDeleteId === acct.id
+          return h('div', { key: 'acct-' + acct.id, className: 'dsm-doubao-signin-task-row' },
+            h('div', { className: 'dsm-doubao-signin-kv-copy' },
+              h('span', { className: 'dsm-doubao-signin-table-name' },
+                acct.label || acct.id,
+                acct.preferred ? h('span', { className: 'dsm-doubao-signin-badge dsm-doubao-signin-badge-ok' }, t('accounts.preferred')) : null,
+                h('span', { className: 'dsm-doubao-signin-table-name-id' }, acct.id)),
+              h('span', { className: hasErr ? 'dsm-doubao-signin-error' : 'dsm-doubao-signin-hint' },
+                hasErr
+                  ? `异常：${acct.disabledReason || acct.lastError}`
+                  : [
+                      typeof acct.quotaTotal === 'number' ? `最近额度 ${fmtNumber(acct.quotaTotal)}` : '额度待刷新',
+                      acct.hasCookie ? 'Cookie 就绪' : '缺少 Cookie',
+                    ].join(' · '))),
+            h('div', { className: 'dsm-doubao-signin-task-actions' },
+              !acct.preferred && acct.enabled
+                ? button('acct-prefer-' + acct.id, t('accounts.prefer'), () => runAccountAction('prefer', acct.id), 'outline', Boolean(accountBusy))
+                : null,
+              hasErr
+                ? button('acct-reset-' + acct.id, t('accounts.resetErr'), () => runAccountAction('reset_errors', acct.id), 'primary', Boolean(accountBusy))
+                : button('acct-toggle-' + acct.id, acct.enabled ? t('accounts.disable') : t('accounts.enable'), () => runAccountAction(acct.enabled ? 'disable' : 'enable', acct.id), 'outline', Boolean(accountBusy)),
+              button(
+                'acct-del-' + acct.id,
+                isDelConfirm ? t('accounts.confirmDelete') : t('accounts.delete'),
+                () => {
+                  if (!isDelConfirm) { setConfirmDeleteId(acct.id); return }
+                  void runAccountAction('delete', acct.id)
+                },
+                isDelConfirm ? 'primary' : 'outline',
+                Boolean(accountBusy),
+              )))
+        })))
+    }
+    if (accountNotice) {
+      items.push(h('p', { key: 'acct-notice', className: accountNotice.startsWith('✓') ? 'dsm-doubao-signin-hint' : 'dsm-doubao-signin-error' }, accountNotice))
+    }
+    if (batchCheckinResult) {
+      const rows = Array.isArray(batchCheckinResult.results) ? batchCheckinResult.results : []
+      items.push(h('div', { key: 'acct-batch-res', className: 'dsm-doubao-signin-wcard' },
+        h('p', { className: batchCheckinResult.ok ? 'dsm-doubao-signin-note' : 'dsm-doubao-signin-error' }, batchCheckinResult.message || ''),
+        ...rows.map(r => h('p', { key: `ackb-${r.id}`, className: 'dsm-doubao-signin-hint' },
+          `${r.ok ? '✓' : '✗'} ${r.label || r.id} [${r.state || 'unknown'}]：${r.message || ''}`))))
+    }
+    return items
+  })())))
 
   const checkinPanel = []
   checkinPanel.push(group('g-checkin', t('group.checkin'), h('div', { key: 'checkin-box', className: 'dsm-doubao-signin-box' }, ...(() => {
@@ -1044,9 +1313,17 @@ function Doubaocard(props) {
         h('span', { className: 'dsm-doubao-signin-note' }, ck.message ?? '')))
     }
     items.push(h('div', { key: 'checkin-bar', className: 'dsm-doubao-signin-bar' },
-      button('checkin-status', checkingStatus ? t('action.checking') : t('action.checkinStatus'), checkTodayStatus, 'outline', checkingIn || checkingStatus),
-      button('checkin-run', checkingIn ? t('action.checking') : t('action.checkin'), runCheckinAction, 'primary', checkingIn || checkingStatus),
-      button('checkin-reset-risk', t('action.resetCheckinRisk'), resetCheckinRiskAction, 'outline', checkingIn || checkingStatus)))
+      button('checkin-status', checkingStatus ? t('action.checking') : t('action.checkinStatus'), checkTodayStatus, 'outline', checkingIn || checkingStatus || batchCheckinBusy),
+      button('checkin-run', checkingIn ? t('action.checking') : t('action.checkin'), runCheckinAction, 'primary', checkingIn || checkingStatus || batchCheckinBusy),
+      button('checkin-all', batchCheckinBusy ? '批量签到中…' : '一键全号签到', runBatchCheckinAction, 'outline', checkingIn || checkingStatus || batchCheckinBusy),
+      button('checkin-reset-risk', t('action.resetCheckinRisk'), resetCheckinRiskAction, 'outline', checkingIn || checkingStatus || batchCheckinBusy)))
+    if (batchCheckinResult) {
+      const rows = Array.isArray(batchCheckinResult.results) ? batchCheckinResult.results : []
+      items.push(h('div', { key: 'checkin-batch-res', className: 'dsm-doubao-signin-wcard' },
+        h('p', { className: batchCheckinResult.ok ? 'dsm-doubao-signin-note' : 'dsm-doubao-signin-error' }, batchCheckinResult.message || ''),
+        ...rows.map(r => h('p', { key: `ckb-${r.id}`, className: 'dsm-doubao-signin-hint' },
+          `${r.ok ? '✓' : '✗'} ${r.label || r.id} [${r.state || 'unknown'}]：${r.message || ''}`))))
+    }
     items.push(h('p', { key: 'checkin-note', className: 'dsm-doubao-signin-hint' }, t('hint.checkin')))
     return items
   })())))
@@ -1070,6 +1347,14 @@ function Doubaocard(props) {
         (todayStats.failures ?? 0) > 0 ? h('span', { className: 'dsm-doubao-signin-badge dsm-doubao-signin-badge-warn' }, `失败 ${todayStats.failures}`) : null,
         h('div', { className: 'dsm-doubao-signin-bar-actions' },
           button('studio-refresh', loadingJobs ? t('action.checking') : t('studio.refresh'), refreshMediaJobs, 'outline', loadingJobs))))
+      const recentDays = Array.isArray(mediaDaily?.recentDays) ? mediaDaily.recentDays : []
+      if (recentDays.length > 1) {
+        const wImgs = recentDays.reduce((s, d) => s + Number(d?.images || 0), 0)
+        const wVids = recentDays.reduce((s, d) => s + Number(d?.videos || 0), 0)
+        const wTurns = recentDays.reduce((s, d) => s + Number(d?.chatTurns || 0), 0)
+        items.push(h('p', { key: 'studio-week-summary', className: 'dsm-doubao-signin-hint' },
+          `近 ${recentDays.length} 天累计：生图 ${wImgs} 张 · 视频 ${wVids} 条 · 对话 ${wTurns} 轮`))
+      }
       if (modelUsageRows.length > 0) {
         items.push(h('p', { key: 'studio-tokens-detail', className: 'dsm-doubao-signin-hint' },
           '今日分模型消耗：' + modelUsageRows.map(([mId, row]) => `${mId}(${row.turns}轮 · ${fmtNumber((row.inputTokens ?? 0) + (row.outputTokens ?? 0))} tok)`).join(' / ')))
@@ -1342,6 +1627,9 @@ function Doubaocard(props) {
           ? h('span', { className: `dsm-doubao-signin-badge ${doctor.ok ? 'dsm-doubao-signin-badge-ok' : 'dsm-doubao-signin-badge-fail'}` }, doctor.summary || (doctor.ok ? '体检通过' : '发现异常'))
           : h('span', { className: 'dsm-doubao-signin-badge dsm-doubao-signin-badge-mute' }, doctorLoading ? t('doctor.running') : '尚未体检'),
         h('div', { className: 'dsm-doubao-signin-bar-actions' },
+          doctor?.markdown
+            ? button('doctor-copy-md', copiedKey === 'doctor-md' ? t('action.copied') : '复制脱敏报告', () => copyText('doctor-md', doctor.markdown), 'outline')
+            : null,
           button('doctor-run', doctorLoading ? t('doctor.running') : t('doctor.run'), refreshDoctor, 'primary', doctorLoading))))
       items.push(h('p', { key: 'doc-hint', className: 'dsm-doubao-signin-hint' }, t('doctor.hint')))
       if (checks.length > 0) {
@@ -1369,6 +1657,70 @@ function Doubaocard(props) {
       }
       return h('div', { key: 'doctor-box', className: 'dsm-doubao-signin-box' }, ...items.filter(Boolean))
     })()),
+    group('g-activity', '本机脱敏活动日志', (() => {
+      const items = []
+      const days = Array.isArray(activityData?.days) ? activityData.days : []
+      items.push(h('div', { key: 'act-bar', className: 'dsm-doubao-signin-bar' },
+        h('span', { className: 'dsm-doubao-signin-badge dsm-doubao-signin-badge-mute' },
+          `共 ${activityData.total ?? 0} 条 · 异常 ${activityData.errorCount ?? 0} 条`),
+        h('div', { className: 'dsm-doubao-signin-bar-actions' },
+          button(
+            'act-filter-err',
+            activityErrorsOnly ? '显示全部' : '仅看异常',
+            () => {
+              const next = !activityErrorsOnly
+              setActivityErrorsOnly(next)
+              void refreshActivity(next)
+            },
+            activityErrorsOnly ? 'primary' : 'outline',
+            activityLoading,
+          ),
+          button('act-refresh', activityLoading ? t('action.checking') : t('action.refresh'), () => refreshActivity(activityErrorsOnly), 'outline', activityLoading),
+          (activityData.total ?? 0) > 0
+            ? button('act-clear', '清空日志', clearActivityAction, 'outline', activityLoading)
+            : null)))
+      items.push(h('p', { key: 'act-hint', className: 'dsm-doubao-signin-hint' },
+        '按北京时间归日、最多保留 200 条 / 1 MiB；仅记录操作类型与脱敏结果，绝不保存 Cookie、Token 或对话正文。'))
+      if (!days.length) {
+        items.push(h('p', { key: 'act-empty', className: 'dsm-doubao-signin-hint' },
+          activityErrorsOnly ? '暂无异常记录。' : '暂无活动日志（执行签到、扫码登录或账号管理后自动记录）。'))
+      } else {
+        for (const grp of days.slice(0, 7)) {
+          items.push(h('p', { key: `act-day-${grp.day}`, className: 'dsm-doubao-signin-hint', style: { fontWeight: 600, marginTop: '4px' } }, grp.day))
+          items.push(h('div', { key: `act-tbl-${grp.day}`, className: 'dsm-doubao-signin-table' },
+            ...(grp.entries ?? []).slice(0, 20).map(row => {
+              const badgeCls = row.status === 'error'
+                ? 'dsm-doubao-signin-badge-fail'
+                : row.status === 'warn'
+                  ? 'dsm-doubao-signin-badge-warn'
+                  : 'dsm-doubao-signin-badge-ok'
+              let timeText = ''
+              if (typeof row.ts === 'string' && row.ts) {
+                try {
+                  timeText = new Intl.DateTimeFormat('zh-CN', {
+                    timeZone: 'Asia/Shanghai',
+                    hour12: false,
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
+                  }).format(new Date(row.ts))
+                } catch {
+                  timeText = row.ts.length >= 19 ? row.ts.slice(11, 19) : ''
+                }
+              }
+              return h('div', { key: `act-row-${row.id}`, className: 'dsm-doubao-signin-task-row' },
+                h('div', { className: 'dsm-doubao-signin-kv-copy' },
+                  h('span', { className: 'dsm-doubao-signin-table-name' },
+                    row.action,
+                    row.accountLabel ? h('span', { className: 'dsm-doubao-signin-table-name-id' }, row.accountLabel) : null,
+                    timeText ? h('span', { className: 'dsm-doubao-signin-table-name-id' }, timeText) : null),
+                  h('span', { className: 'dsm-doubao-signin-hint' }, row.summary || '')),
+                h('span', { className: `dsm-doubao-signin-badge ${badgeCls}` }, row.status || 'ok'))
+            })))
+        }
+      }
+      return h('div', { key: 'activity-box', className: 'dsm-doubao-signin-box' }, ...items.filter(Boolean))
+    })()),
   ]
 
   const tabs = [
@@ -1391,8 +1743,9 @@ function Doubaocard(props) {
       className: `dsm-doubao-signin-panel-tab${tab === id ? ' dsm-doubao-signin-panel-tab-active' : ''}`,
       onClick: () => {
         setTab(id)
-        if (id === 'doctor') void refreshDoctor()
+        if (id === 'doctor') { void refreshDoctor(); void refreshActivity() }
         else if (id === 'gateway') void refreshGptConfig()
+        else if (id === 'login') void refreshAccounts()
         else if (id === 'studio') void refreshMediaJobs()
         else if (id === 'muse') void refreshMuseStatus()
         else if (id === 'tasks') void refreshTasks()
@@ -1406,7 +1759,7 @@ function Doubaocard(props) {
     h('div', { className: 'dsm-doubao-signin-bar-actions' },
       button('save', savedAt > 0 && !dirty ? t('action.saved') : t('action.save'), save, 'primary', !dirty)))
 
-  return h('div', { className: 'dsm-doubao-signin-card' },
+  return h('div', { className: 'dsm-doubao-signin-card', ...(activeTheme !== 'auto' ? { 'data-theme': activeTheme } : {}) },
     header,
     tabBar,
     panel('credits', creditsPanel),

@@ -17,8 +17,8 @@
  * @param {object} [opts] - `{ version, port, authRequired }`。
  * @returns {string} 完整 HTML 文档。
  */
-export function renderHubDashboardHtml({ version = '1.5.0', port = 8793, authRequired = false } = {}) {
-  const safeVer = String(version || '1.5.0').replace(/[<>&"]/g, '')
+export function renderHubDashboardHtml({ version = '1.6.0', port = 8793, authRequired = false } = {}) {
+  const safeVer = String(version || '1.6.0').replace(/[<>&"]/g, '')
   const safePort = Number(port) || 8793
   return `<!doctype html>
 <html lang="zh-CN">
@@ -79,7 +79,7 @@ export function renderHubDashboardHtml({ version = '1.5.0', port = 8793, authReq
     </header>
 
     <div id="doctor-box" class="card" style="display:none;margin-bottom:16px">
-      <h2>一键体检结果（Doctor） <span id="doctor-badge" class="pill">—</span></h2>
+      <h2>一键体检结果（Doctor） <span class="row"><button id="btn-doctor-copy" style="display:none">复制脱敏报告</button><span id="doctor-badge" class="pill">—</span></span></h2>
       <div id="doctor-summary" class="muted"></div>
       <div id="doctor-list" class="list"></div>
     </div>
@@ -137,10 +137,12 @@ export function renderHubDashboardHtml({ version = '1.5.0', port = 8793, authReq
         <div class="row">
           <input id="pg-ref" type="file" accept="image/*" style="flex:1" title="可选参考图 / 视频首帧" />
           <input id="pg-ref-end" type="file" accept="image/*" style="flex:1" title="可选视频尾帧（首尾帧转场）" />
+          <button id="btn-enhance" title="零成本用豆包无痕扩写为专业分镜提示词">✨ AI 扩写</button>
           <button class="primary" id="btn-gen">立即生成</button>
         </div>
-        <div id="pg-msg" class="muted">左框可选垫图/视频首帧，右框可选视频尾帧（首尾帧过渡）；选择「双引擎 A/B 对比」将同题同时调用豆包与 Muse 并排展示。</div>
+        <div id="pg-msg" class="muted">支持 Ctrl+Enter 快速生成；点「✨ AI 扩写」可把简短想法免费扩写为电影级提示词。</div>
         <div id="pg-out" class="media-out"></div>
+        <div id="pg-history" class="ab-grid" style="margin-top:6px"></div>
       </section>
 
       <section class="card">
@@ -152,13 +154,15 @@ export function renderHubDashboardHtml({ version = '1.5.0', port = 8793, authReq
             <option value="ui">UI 界面与布局审查</option>
             <option value="debug">报错截图 / 终端日志诊断</option>
             <option value="reverse_prompt">反推中文生图提示词（可直接二创）</option>
+            <option value="translate">图片文字精准翻译（保留排版）</option>
+            <option value="extract_json">结构化提取 JSON（表格/票据/配置）</option>
           </select>
           <select id="vis-model" style="width:128px">
             <option value="doubao">豆包视觉</option>
             <option value="muse-spark">Muse 视觉</option>
           </select>
         </div>
-        <div id="vis-drop" class="dropzone">选择图片，或直接在此页面按 <b>Ctrl+V</b> 粘贴截图</div>
+        <div id="vis-drop" class="dropzone">选择图片、拖入图片到此框，或按 <b>Ctrl+V</b> 粘贴截图</div>
         <input id="vis-file" type="file" accept="image/*" />
         <input id="vis-prompt" placeholder="可选补充问题（如：帮我提取图里的 JSON 或找出报错根因）" />
         <div class="row">
@@ -469,15 +473,19 @@ export function renderHubDashboardHtml({ version = '1.5.0', port = 8793, authReq
             return '<div class="ab-cell">' + (src ? '<img src="' + escHtml(src) + '" />' : '<div class="muted">无有效图片地址</div>') + '</div>'
           }).join('') + '</div>'
         }
+        loadHistory()
       } catch (e) { $('pg-msg').textContent = '失败：' + e.message }
       finally { $('btn-gen').disabled = false }
     }
+    let lastDoctorMarkdown = ''
     async function runDoctorUi() {
       $('btn-doctor').disabled = true
       $('doctor-box').style.display = 'flex'
       $('doctor-summary').textContent = '正在执行只读健康体检…'
       try {
         const r = await api('/v1/hub/doctor')
+        lastDoctorMarkdown = r.data?.markdown || ''
+        $('btn-doctor-copy').style.display = lastDoctorMarkdown ? 'inline-block' : 'none'
         $('doctor-badge').textContent = r.data?.ok ? '健康' : '发现异常'
         $('doctor-badge').className = 'pill ' + (r.data?.ok ? 'ok' : 'warn')
         $('doctor-summary').textContent = r.data?.summary || ''
@@ -486,6 +494,53 @@ export function renderHubDashboardHtml({ version = '1.5.0', port = 8793, authReq
         ).join('')
       } catch (e) { $('doctor-summary').textContent = '体检失败：' + e.message }
       finally { $('btn-doctor').disabled = false }
+    }
+    async function loadHistory() {
+      try {
+        const r = await api('/v1/hub/history')
+        const rows = (r.data?.data || []).filter(x => safeMediaSrc(x.url)).slice(0, 6)
+        if (!rows.length) { $('pg-history').innerHTML = ''; return }
+        $('pg-history').innerHTML = rows.map(it => {
+          const src = safeMediaSrc(it.url)
+          const media = it.kind === 'video'
+            ? '<video controls preload="metadata" src="' + escHtml(src) + '"></video>'
+            : '<img loading="lazy" src="' + escHtml(src) + '" />'
+          return '<div class="ab-cell"><div class="muted"><b>' + escHtml(it.model || it.kind) + '</b> · ' + escHtml(String(it.prompt || '').slice(0, 26)) + '</div>' + media + '</div>'
+        }).join('')
+      } catch {}
+    }
+    async function enhancePrompt() {
+      const prompt = $('pg-prompt').value.trim()
+      if (!prompt) { $('pg-msg').textContent = '请先输入简短想法再点 AI 扩写'; return }
+      $('btn-enhance').disabled = true
+      $('pg-msg').textContent = '正在调用零成本无痕豆包扩写电影级提示词…'
+      try {
+        const model = $('pg-model').value
+        const r = await api('/v1/prompt/enhance', {
+          method: 'POST',
+          body: JSON.stringify({ prompt, kind: model.includes('video') ? 'video' : 'image', aspect_ratio: $('pg-ratio').value }),
+        })
+        if (r.data?.enhanced) {
+          $('pg-prompt').value = r.data.enhanced
+          $('pg-msg').textContent = '提示词已扩写完成，可直接按 Ctrl+Enter 生成'
+        } else {
+          $('pg-msg').textContent = r.data?.error?.message || '扩写未返回结果'
+        }
+      } catch (e) { $('pg-msg').textContent = '扩写失败：' + e.message }
+      finally { $('btn-enhance').disabled = false }
+    }
+    const dropEl = $('vis-drop')
+    if (dropEl) {
+      dropEl.addEventListener('dragover', e => { e.preventDefault(); dropEl.className = 'dropzone active' })
+      dropEl.addEventListener('dragleave', () => { dropEl.className = 'dropzone' })
+      dropEl.addEventListener('drop', async e => {
+        e.preventDefault()
+        const file = [...(e.dataTransfer?.files || [])].find(f => f.type && f.type.startsWith('image/'))
+        if (!file) { dropEl.className = 'dropzone'; return }
+        pastedVisionDataUrl = await fileToDataUrl(file)
+        dropEl.textContent = '已拖入图片：' + file.name + '（' + Math.round(file.size / 1024) + ' KB），点击「开始免费识图」即可'
+        dropEl.className = 'dropzone active'
+      })
     }
     async function loadGptConfig() {
       try {
@@ -521,9 +576,11 @@ export function renderHubDashboardHtml({ version = '1.5.0', port = 8793, authReq
       } catch (e) { $('gpt-msg').textContent = '保存失败：' + e.message }
       finally { $('btn-gpt-save').disabled = false }
     }
-    $('btn-save-key').onclick = () => { apiKey = $('api-key').value.trim(); sessionStorage.setItem('doubao_hub_key', apiKey); loadAll(); checkStatus(); loadTasks(); loadGptConfig() }
+    $('btn-save-key').onclick = () => { apiKey = $('api-key').value.trim(); sessionStorage.setItem('doubao_hub_key', apiKey); loadAll(); checkStatus(); loadTasks(); loadGptConfig(); loadHistory() }
     $('btn-doctor').onclick = runDoctorUi
-    $('btn-refresh').onclick = () => { loadAll(); checkStatus(); loadTasks(); loadGptConfig() }
+    $('btn-doctor-copy').onclick = () => navigator.clipboard?.writeText(lastDoctorMarkdown).then(() => { const b = $('btn-doctor-copy'); const old = b.textContent; b.textContent = '已复制 ✓'; setTimeout(() => b.textContent = old, 1200) })
+    $('btn-enhance').onclick = enhancePrompt
+    $('btn-refresh').onclick = () => { loadAll(); checkStatus(); loadTasks(); loadGptConfig(); loadHistory() }
     $('btn-gpt-save').onclick = saveGptConfig
     $('pg-prompt').addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); runGen() } })
     $('btn-ck-status').onclick = checkStatus
@@ -539,7 +596,7 @@ export function renderHubDashboardHtml({ version = '1.5.0', port = 8793, authReq
     document.querySelectorAll('[data-copy]').forEach(b => {
       b.onclick = () => navigator.clipboard?.writeText($(b.dataset.copy).textContent).then(() => { const old = b.textContent; b.textContent = '已复制 ✓'; setTimeout(() => b.textContent = old, 1200) })
     })
-    loadAll(); checkStatus(); loadTasks(); loadGptConfig()
+    loadAll(); checkStatus(); loadTasks(); loadGptConfig(); loadHistory()
   </script>
 </body>
 </html>

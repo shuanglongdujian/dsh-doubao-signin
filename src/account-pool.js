@@ -17,6 +17,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { cookieHeaderOf, sessionReadiness } from './login.js'
 import { sealCredentialPayload, unsealCredentialPayload } from './dpapi.js'
+import { readJsonSafeWithBackup } from './hardening.js'
 
 /** 账号池文档版本。 */
 export const POOL_SCHEMA = 'doubao-signin/accounts/v1'
@@ -34,14 +35,10 @@ export function poolDir() {
  * @returns {{schema: string, accounts: Array<object>}} 账号池文档（没有时返回空池）。
  */
 export function loadPool() {
-  try {
-    const p = path.join(poolDir(), 'pool.json')
-    const parsed = JSON.parse(fs.readFileSync(p, 'utf8'))
-    if (!Array.isArray(parsed?.accounts)) return { schema: POOL_SCHEMA, accounts: [] }
-    return parsed
-  } catch {
-    return { schema: POOL_SCHEMA, accounts: [] }
-  }
+  const p = path.join(poolDir(), 'pool.json')
+  const { value: parsed } = readJsonSafeWithBackup(p, null)
+  if (!Array.isArray(parsed?.accounts)) return { schema: POOL_SCHEMA, accounts: [] }
+  return parsed
 }
 
 /**
@@ -67,7 +64,8 @@ export function savePool(pool) {
  */
 export function addAccount({ label, cookies, dirName }) {
   const pool = loadPool()
-  const dir = dirName || (label.replace(/[^\w.-]+/g, '_') || ('acct-' + Date.now()))
+  const asciiSlug = String(label ?? '').replace(/[^\w.-]+/g, '_').replace(/^_+|_+$/g, '')
+  const dir = dirName || asciiSlug || (`acct-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
   const accountDir = path.join(poolDir(), dir)
   fs.mkdirSync(accountDir, { recursive: true })
   fs.writeFileSync(
@@ -165,6 +163,8 @@ export function markAccountOk(id, quota) {
 export function pickAccount(accounts) {
   const usable = accounts.filter(a => a.enabled !== false && !a.disabledReason)
   if (!usable.length) return undefined
+  const preferred = usable.find(a => a.preferred === true)
+  if (preferred) return preferred
   const withQuota = usable.filter(a => typeof a.quota?.total === 'number')
   if (withQuota.length) {
     return withQuota.sort((x, y) => (y.quota.total - x.quota.total) || 0)[0]
@@ -172,6 +172,89 @@ export function pickAccount(accounts) {
   const never = usable.filter(a => !a.lastUsedAt)
   if (never.length) return never[0]
   return usable.sort((x, y) => String(x.lastUsedAt).localeCompare(String(y.lastUsedAt)))[0]
+}
+
+/**
+ * 返回脱敏后的多账号池可视化清单（绝不返回 Cookie 明文）。
+ * @returns {{ ok: boolean, totalCount: number, enabledCount: number, accounts: Array<object> }} 清单摘要。
+ */
+export function listPoolAccounts() {
+  const pool = loadPool()
+  const accounts = pool.accounts.map(a => ({
+    id: a.id,
+    label: a.label || a.id,
+    enabled: a.enabled !== false,
+    preferred: a.preferred === true,
+    hasCookie: Boolean(accountCookieHeader(a)),
+    quotaTotal: typeof a.quota?.total === 'number' ? a.quota.total : null,
+    lastUsedAt: a.lastUsedAt ?? null,
+    addedAt: a.addedAt ?? null,
+    lastError: a.lastError ?? null,
+    disabledReason: a.disabledReason ?? null,
+  }))
+  const enabledCount = accounts.filter(a => a.enabled && !a.disabledReason && a.hasCookie).length
+  return { ok: true, totalCount: accounts.length, enabledCount, accounts }
+}
+
+/** 启用或停用指定账号。 */
+export function setAccountEnabled(id, enabled) {
+  const pool = loadPool()
+  const a = pool.accounts.find(x => x.id === id)
+  if (!a) return { ok: false, error: `未找到账号：${id}` }
+  a.enabled = Boolean(enabled)
+  if (enabled) {
+    a.disabledReason = null
+    a.lastError = null
+  }
+  savePool(pool)
+  return { ok: true, account: a, ...listPoolAccounts() }
+}
+
+/** 将指定账号设为首选主力账号（同时清错并启用）。 */
+export function preferAccount(id) {
+  const pool = loadPool()
+  const target = pool.accounts.find(x => x.id === id)
+  if (!target) return { ok: false, error: `未找到账号：${id}` }
+  for (const a of pool.accounts) a.preferred = a.id === id
+  target.enabled = true
+  target.disabledReason = null
+  target.lastError = null
+  savePool(pool)
+  return { ok: true, account: target, ...listPoolAccounts() }
+}
+
+/** 清除账号异常状态并重新启用。 */
+export function clearAccountError(id) {
+  return setAccountEnabled(id, true)
+}
+
+/** 重命名账号标签。 */
+export function renameAccount(id, label) {
+  const clean = String(label ?? '').trim().slice(0, 40)
+  if (!clean) return { ok: false, error: '账号标签不能为空' }
+  const pool = loadPool()
+  const a = pool.accounts.find(x => x.id === id)
+  if (!a) return { ok: false, error: `未找到账号：${id}` }
+  a.label = clean
+  savePool(pool)
+  return { ok: true, account: a, ...listPoolAccounts() }
+}
+
+/** 从账号池移除账号并安全清理其独立凭据目录。 */
+export function removeAccount(id) {
+  const pool = loadPool()
+  const target = pool.accounts.find(x => x.id === id)
+  if (!target) return { ok: false, error: `未找到账号：${id}` }
+  pool.accounts = pool.accounts.filter(x => x.id !== id)
+  savePool(pool)
+  if (target.dir) {
+    const root = path.resolve(poolDir())
+    const full = path.resolve(root, String(target.dir))
+    if (full.startsWith(root + path.sep)) {
+      try { fs.rmSync(full, { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+  }
+  return { ok: true, removedId: id, ...listPoolAccounts() }
 }
 
 /**

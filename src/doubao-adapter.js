@@ -158,7 +158,7 @@ export function createDoubaoAdapter(deps) {
           name: m.name,
           description: m.desc,
           badge: m.badge,
-          inputModalities: ['text', 'image'],
+          inputModalities: m.smartRouter ? ['text'] : ['text', 'image'],
         }))
 
       const cloudModels = baseEntries.map(([id, m]) => ({

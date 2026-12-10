@@ -4,8 +4,12 @@ const NS_CANDIDATES = ['dsh-doubao-signin', 'include:dsh-doubao-signin', 'doubao
 const STATUS_PATH = '/plugins/dsh-doubao-signin/quota'
 const PLUGIN_STATUS_PATH = '/plugins/dsh-doubao-signin/status'
 const DOCTOR_PATH = '/plugins/dsh-doubao-signin/doctor'
+const ACTIVITY_PATH = '/plugins/dsh-doubao-signin/activity'
 const GPT_CONFIG_PATH = '/plugins/dsh-doubao-signin/gpt/config'
+const ACCOUNTS_PATH = '/plugins/dsh-doubao-signin/accounts'
+const ACCOUNTS_ACTION_PATH = '/plugins/dsh-doubao-signin/accounts/action'
 const CHECKIN_RUN_PATH = '/plugins/dsh-doubao-signin/checkin/run'
+const CHECKIN_ALL_PATH = '/plugins/dsh-doubao-signin/checkin/all'
 const CHECKIN_STATUS_PATH = '/plugins/dsh-doubao-signin/checkin/status'
 const CHECKIN_RISK_RESET_PATH = '/plugins/dsh-doubao-signin/checkin/risk/reset'
 const TASKS_PATH = '/plugins/dsh-doubao-signin/tasks'
@@ -62,6 +66,7 @@ const MODEL_CATALOG = [
 const ctxLabel = n => (n >= 1000 ? Math.round(n / 1000) + 'K' : String(n))
 
 const CREATIVE_CATALOG = [
+  { id: 'doubao-smart', name: '豆包 智能省流 (Auto)', mode: '省流路由', desc: '按意图、上下文长度与余额自动切换 0x 免费 / 0.01x 省流 / 0.46x 深度推理或 300K 长窗' },
   { id: 'doubao-image', name: '豆包 生图 Seedream', mode: '生图', desc: '文生图 / 参考图生图，自动下载无水印原图并内联展示' },
   { id: 'doubao-video', name: '豆包 生视频 Seedance', mode: '生视频', desc: '文生视频 / 首尾帧图生视频，自动换无水印直链、落盘 MP4 并内联播放' },
   { id: 'muse-image', name: 'Muse 生图（可选）', mode: 'Muse 生图', desc: '登录 Muse 后自动解锁，通过 muse.ai 生成图片或参考图编辑' },

@@ -163,7 +163,7 @@ test('Free Media Hub：/v1/hub/status、Base64 参考图生图/生视频、allow
     })
 
     assert.equal(lines.length, 3)
-    assert.equal(lines[0].result.serverInfo.version, '1.5.0')
+    assert.equal(lines[0].result.serverInfo.version, '1.6.0')
     assert.ok(lines[1].result.tools.some(t => t.name === 'doubao_hub_status'))
     assert.ok(lines[1].result.tools.some(t => t.name === 'doubao_vision'))
     assert.equal(lines[2].result.structuredContent.role, 'free-media-hub')

@@ -7,6 +7,7 @@ function DoubaoQuotaCapsule() {
     loaded: false,
     quotaOk: false,
     total: null,
+    expiringSoon: 0,
     checkinState: '',
     museUsable: 0,
     busy: false,
@@ -25,6 +26,7 @@ function DoubaoQuotaCapsule() {
         loaded: true,
         quotaOk: qRes?.ok === true,
         total: typeof qRes?.total === 'number' ? qRes.total : prev.total,
+        expiringSoon: typeof qRes?.expiringSoon === 'number' ? qRes.expiringSoon : 0,
         checkinState: String(cRes?.state ?? prev.checkinState ?? ''),
         museUsable: Number(mRes?.usableCount ?? prev.museUsable ?? 0),
         note: cRes?.message || qRes?.summary || '',
@@ -81,6 +83,7 @@ function DoubaoQuotaCapsule() {
   const fmtNum = n => (typeof n === 'number' && Number.isFinite(n) ? n.toLocaleString('en-US') : '—')
   const titleParts = []
   if (snap.quotaOk) titleParts.push(`豆包剩余额度: ${fmtNum(snap.total)}`)
+  if (snap.expiringSoon > 0) titleParts.push(`7 天内即将到期: ${fmtNum(snap.expiringSoon)}`)
   if (snap.museUsable > 0) titleParts.push(`Muse 可用账号: ${snap.museUsable}`)
   if (snap.note) titleParts.push(snap.note)
   titleParts.push(canSign ? '点击立即执行隐身每日签到' : '点击刷新豆包与 Muse 实时额度')
@@ -96,6 +99,7 @@ function DoubaoQuotaCapsule() {
     },
     h('span', { className: `dsm-doubao-capsule-dot ${dotCls}` }),
     snap.quotaOk ? h('span', null, `豆包 ${fmtNum(snap.total)}`) : null,
+    snap.expiringSoon > 0 ? h('span', { className: 'dsm-doubao-capsule-tag is-warn' }, `快过期 ${fmtNum(snap.expiringSoon)}`) : null,
     snap.quotaOk && snap.museUsable > 0 ? h('span', { className: 'dsm-doubao-capsule-sep' }, '·') : null,
     snap.museUsable > 0 ? h('span', null, `Muse ${snap.museUsable}号`) : null,
     snap.busy

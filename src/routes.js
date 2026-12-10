@@ -21,6 +21,7 @@ import { appendFileSync, createReadStream, mkdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path'
 import { mediaKindForPath } from './media.js'
+import { formatDiagnosticMarkdown } from './error-advisor.js'
 
 function logRejectedRoute(reason, req) {
   if (process.env.NODE_TEST_CONTEXT) return
@@ -59,6 +60,8 @@ export const QUOTA_ROUTE_PATH = '/plugins/dsh-doubao-signin/quota'
 
 /** 签到执行路由。 */
 export const CHECKIN_ROUTE_PATH = '/plugins/dsh-doubao-signin/checkin/run'
+/** 多账号一键批量签到路由（POST）。 */
+export const CHECKIN_ALL_ROUTE_PATH = '/plugins/dsh-doubao-signin/checkin/all'
 export const CHECKIN_STATUS_ROUTE_PATH = '/plugins/dsh-doubao-signin/checkin/status'
 /** 清除今日签到 710010702 本地风控计数路由（POST）。 */
 export const CHECKIN_RISK_RESET_ROUTE_PATH = '/plugins/dsh-doubao-signin/checkin/risk/reset'
@@ -82,8 +85,17 @@ export const STATUS_ROUTE_PATH = '/plugins/dsh-doubao-signin/status'
 /** 一键体检诊断路由（只读，GET）。 */
 export const DOCTOR_ROUTE_PATH = '/plugins/dsh-doubao-signin/doctor'
 
+/** 本地脱敏活动日志路由（GET 查询/筛异常，POST 清空）。 */
+export const ACTIVITY_ROUTE_PATH = '/plugins/dsh-doubao-signin/activity'
+
 /** 第三生图引擎（gpt-image）配置查询与保存路由（GET/POST）。 */
 export const GPT_CONFIG_ROUTE_PATH = '/plugins/dsh-doubao-signin/gpt/config'
+
+/** 豆包多账号池只读列表路由（GET，绝不返回 Cookie 明文）。 */
+export const ACCOUNTS_ROUTE_PATH = '/plugins/dsh-doubao-signin/accounts'
+
+/** 豆包多账号池管理路由（POST：enable/disable/prefer/rename/reset_errors/delete）。 */
+export const ACCOUNTS_ACTION_ROUTE_PATH = '/plugins/dsh-doubao-signin/accounts/action'
 
 /** 手动解除风控熔断冷却路由（用户在网页或中转浏览器完成滑块验证后调用）。 */
 export const CIRCUIT_RESET_ROUTE_PATH = '/plugins/dsh-doubao-signin/circuit/reset'
@@ -283,6 +295,7 @@ export function registerQuotaRoute(ctx, {
   readTasks,
   claimTask,
   runCheckin,
+  runBatchCheckin,
   startLogin,
   pollLogin,
   cancelLogin,
@@ -291,8 +304,12 @@ export function registerQuotaRoute(ctx, {
   cancelVerify,
   readStatus,
   readDoctor,
+  readActivity,
+  clearActivity,
   readGptConfig,
   saveGptConfig,
+  readAccounts,
+  actionAccount,
   resetCircuit,
   readModels,
   refreshModels,
@@ -365,6 +382,7 @@ export function registerQuotaRoute(ctx, {
           json(res, 200, {
             ok: data.ok === true,
             ...(data.ok === true ? { total: data.total, windows: data.windows ?? [] } : {}),
+            ...(typeof data.expiringSoon === 'number' && data.expiringSoon > 0 ? { expiringSoon: data.expiringSoon } : {}),
             ...(['pool', 'saved', 'client'].includes(data.source) ? { source: data.source } : {}),
             ...(typeof data.summary === 'string' ? { summary: data.summary } : {}),
           })
@@ -383,7 +401,8 @@ export function registerQuotaRoute(ctx, {
           if (!passLoopback(req, res)) return
           if (req.method !== 'GET') { json(res, 405, { error: 'method not allowed' }); return }
           try {
-            json(res, 200, await readDoctor())
+            const report = await readDoctor()
+            json(res, 200, { ...report, markdown: formatDiagnosticMarkdown(report) })
           } catch (error) {
             log.error?.(`doctor route 失败: ${error.message}`)
             json(res, 500, { ok: false, summary: '体检执行失败', checks: [] })
@@ -509,6 +528,43 @@ export function registerQuotaRoute(ctx, {
       })
     }
 
+    if (typeof readActivity === 'function' || typeof clearActivity === 'function') {
+      route({
+        kind: 'exact',
+        path: ACTIVITY_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method === 'GET' && typeof readActivity === 'function') {
+            try {
+              const u = new URL(req.url ?? ACTIVITY_ROUTE_PATH, 'http://localhost')
+              const errorsOnly = u.searchParams.get('errorsOnly') === '1' || u.searchParams.get('errorsOnly') === 'true'
+              const limit = Number(u.searchParams.get('limit') || 60)
+              json(res, 200, await readActivity({ errorsOnly, limit }))
+            } catch (error) {
+              log.error?.(`activity read 失败: ${error.message}`)
+              json(res, 500, { ok: false, entries: [], days: [], error: 'activity-read-failed' })
+            }
+            return
+          }
+          if (req.method === 'POST' && typeof clearActivity === 'function') {
+            try {
+              const body = await readJsonReqBody(req).catch(() => ({}))
+              if (body?.action === 'clear') {
+                json(res, 200, await clearActivity())
+                return
+              }
+              json(res, 400, { ok: false, error: 'unsupported-activity-action' })
+            } catch (error) {
+              log.error?.(`activity clear 失败: ${error.message}`)
+              json(res, 500, { ok: false, error: 'activity-clear-failed' })
+            }
+            return
+          }
+          json(res, 405, { error: 'method not allowed' })
+        },
+      })
+    }
+
     // —— 签到（POST，会动客户端）——
     if (typeof runCheckin === 'function') {
       route({
@@ -532,6 +588,67 @@ export function registerQuotaRoute(ctx, {
       })
     }
 
+    if (typeof runBatchCheckin === 'function') {
+      route({
+        kind: 'exact',
+        path: CHECKIN_ALL_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            const result = await runBatchCheckin()
+            json(res, 200, {
+              ok: result?.ok === true,
+              total: Number(result?.total ?? 0),
+              succeeded: Number(result?.succeeded ?? 0),
+              already: Number(result?.already ?? 0),
+              failed: Number(result?.failed ?? 0),
+              message: String(result?.message ?? ''),
+              results: Array.isArray(result?.results) ? result.results : [],
+            })
+          } catch (error) {
+            log.error?.(`batch checkin route 失败: ${error.message}`)
+            json(res, 500, { ok: false, total: 0, succeeded: 0, already: 0, failed: 0, results: [], message: 'batch checkin failed' })
+          }
+        },
+      })
+    }
+
+    if (typeof readAccounts === 'function') {
+      route({
+        kind: 'exact',
+        path: ACCOUNTS_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'GET') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            json(res, 200, await readAccounts())
+          } catch (error) {
+            log.error?.(`accounts route 失败: ${error.message}`)
+            json(res, 500, { ok: false, accounts: [], error: 'accounts-read-failed' })
+          }
+        },
+      })
+    }
+
+    if (typeof actionAccount === 'function') {
+      route({
+        kind: 'exact',
+        path: ACCOUNTS_ACTION_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            const body = await readJsonReqBody(req)
+            json(res, 200, await actionAccount(body ?? {}))
+          } catch (error) {
+            log.error?.(`accounts action 失败: ${error.message}`)
+            json(res, 500, { ok: false, error: error.message || 'accounts-action-failed' })
+          }
+        },
+      })
+    }
+
     // —— 扫码登录：start / poll / cancel ——
     if (typeof startLogin === 'function') {
       route({
@@ -541,7 +658,8 @@ export function registerQuotaRoute(ctx, {
           if (!passLoopback(req, res)) return
           if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
           try {
-            const result = await startLogin()
+            const body = await readJsonReqBody(req).catch(() => ({}))
+            const result = await startLogin(body ?? {})
             json(res, 200, result)
           } catch (error) {
             log.error?.(`login start 失败: ${error.message}`)
@@ -687,6 +805,7 @@ export function registerQuotaRoute(ctx, {
               accountCount: Number(info?.accountCount ?? 0),
               circuitOpen: info?.circuitOpen === true,
               circuitRemainingSec: Number(info?.circuitRemainingSec ?? 0),
+              theme: ['auto', 'light', 'dark'].includes(info?.theme) ? info.theme : 'auto',
             })
           } catch (error) {
             json(res, 500, { ok: false, error: 'status-read-failed' })
