@@ -131,8 +131,13 @@ test('findBrowser：环境变量缺失时靠兜底路径仍能找到 Edge/Chrome
   }
 })
 
-test('findBrowser：linux 候选路径不存在时返回 undefined', () => {
-  assert.equal(findBrowser({}, 'linux'), undefined)
+test('findBrowser：linux 平台按本机真实安装情况返回浏览器路径或 undefined', () => {
+  const r = findBrowser({}, 'linux')
+  if (process.platform === 'linux') {
+    if (r !== undefined) assert.ok(existsSync(r), `发现的 linux 浏览器路径应存在: ${r}`)
+  } else {
+    assert.equal(r, undefined)
+  }
 })
 
 test('resolveCookieHeader：优先已保存凭据', async () => {

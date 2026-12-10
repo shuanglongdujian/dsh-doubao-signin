@@ -63,7 +63,7 @@ function runProtectedData(mode, inputBuffer, exec = spawnSync, env = process.env
       encoding: 'utf8',
       maxBuffer: 1 << 20,
       windowsHide: true,
-      timeout: 8_000,
+      timeout: 20_000,
       input: inputBuffer.toString('base64'),
       env: childEnv(env),
     },
