@@ -1,59 +1,52 @@
 <div align="center">
 
-<img src="icon.svg" alt="dsh-doubao-signin" width="76" height="76" />
+<img src="icon.png" alt="dsh-doubao-signin" width="84" height="84" />
 
 # dsh-doubao-signin
 
-**Zero API Key · Zero npm Dependencies · 100% Open-Source Multimodal & Check-in Plugin for DeepSeek Harness**
+**Use Doubao for chat, image analysis, and media creation in DeepSeek Harness or a local browser dashboard.**
 
-[中文文档 (README.md)](README.md) · [Security & Data Boundaries](SECURITY.md) · [Changelog](CHANGELOG.md) · [Integrations](docs/integrations.md)
+[Quick start](#quick-start) · [Screenshots](README.md#-界面预览) · [Integrations](docs/integrations.md) · [Releases](https://github.com/shuanglongdujian/dsh-doubao-signin/releases) · [中文](README.md)
 
 </div>
 
----
+Use `doubao-smart` in a chat, extract text from a screenshot, or generate an image or video. The dashboard shows your remaining credits, and Doctor can help identify login or setup problems.
 
-`dsh-doubao-signin` wraps **Doubao** (15 chat/work models, `doubao-smart` credit-saving router, 8-mode free Vision, Seedream image generation with `cgen_wm0` watermark-free dedup & 8 style presets, Seedance watermark-free video generation, stealth daily & batch multi-account check-in, and visual account-pool failover) into a clean, zero-dependency **[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH)** plugin, with optional **OpenAI / Anthropic / MCP local gateway**, standalone `/ui` console, Muse / GPT third-engine extensions, and zero-dep ComfyUI nodes.
+> Doubao features use your own account. Model availability and credits depend on your account and the upstream service. Sign-in credentials are stored locally, and model requests are sent to the upstream service. [Data and security](SECURITY.md)
 
-## Key Capabilities
+## Quick start
 
-- **Engine Reliability**:
-  - **Repeated-Thinking Loop Guard**: Stops forwarding runaway repetitive reasoning chunks without cancelling the upstream turn so final answers and tool calls still complete.
-  - **Stale Continuation Recovery (`710020202`)**: Automatically drops a rejected stateful `conversation_id` and retries once with full history when no output has been emitted yet.
-  - **Stop-Generation on Cancel**: Sends a bounded 3s `/im/message/break_stream_msg` when a stream is aborted after ACK so Doubao stops consuming credits.
-  - **Corrupt JSON Safe Backup**: Automatically backs up corrupted local state files to `.broken-<timestamp>` instead of silently discarding user data.
-- **Smart Routing & Vision**:
-  - `doubao-smart` automatically selects between `0x` free, `0.01x` low-cost, `0.46x` deep-reasoning, and `300K` long-context models based on prompt intent, context size, and remaining credits.
-  - **8-Mode Vision (`doubao_vision`)**: `reverse_prompt`, `describe`, `ocr`, `ui_inspect`, `debug`, `compare`, `translate`, `extract_json` with SHA-256 local cache.
-- **Image & Video Creation**:
-  - **Seedream (`doubao-image`)**: `/rc_gen_image/<hash>` deduplication preferring watermark-free `cgen_wm0` originals + 8 built-in `STYLE_PRESETS` (`cinematic-cg`, `photorealistic`, `cyberpunk`, `chinese-ink`, `anime`, `3d-isometric`, `minimal-editorial`).
-  - **Seedance (`doubao-video`)**: Text-to-video, dual-message I2V, start/end-frame transitions, automatic watermark-free download link exchange, and local Range-206 playback.
-- **Credits, Check-in & Operations**:
-  - **7-Day Expiring Credits Alert**: Highlights incentive credits expiring within 7 days in both the DSH composer capsule and Overview panel.
-  - **Single & Batch Multi-Account Check-in**: Stealth check-in for one account or sequentially across all enabled pooled accounts, plus daily milestone tasks.
-  - **One-Click Doctor & Local Activity Log**: 9-check diagnostics (CLI / DSH UI / `/ui`) with redacted Markdown export and a Beijing-day grouped local activity log (200 entries / 1 MiB cap, zero secrets, "Errors only" filter).
-  - **Explicit Theme Mode**: Switch between `auto` (host-synced), `light`, and `dark` directly from the plugin header.
+### Install into DeepSeek Harness Desktop
 
-## Quick Install
+Start [DeepSeek Harness Desktop](https://github.com/deepseek-ai/deepseek-harness) at least once. For QR sign-in, have Chrome or Edge installed and the Douyin app on your phone.
 
-### Install into DeepSeek Harness (Recommended)
+1. Open the DSH plugin marketplace and add this custom index. Search for `dsh-doubao-signin` and install it.
+   ```text
+   https://raw.githubusercontent.com/shuanglongdujian/dsh-doubao-signin/main/market-index.json
+   ```
+2. Fully quit and restart DSH. Go to **Settings → Doubao → Login** and follow the browser's QR sign-in prompt.
+3. Start a chat, select `doubao-smart`, and send “Tell me what you can help with in one sentence.” A reply confirms that chat is connected.
+
+If the marketplace is unavailable, download and extract a source archive from [Releases](https://github.com/shuanglongdujian/dsh-doubao-signin/releases). The [local installation steps](README.md#安装桌面插件) show how to use the installer on Windows, macOS, and Linux.
+
+### Start the local dashboard
+
+With Node.js 22.19.0 or newer and Chrome or Edge installed, download and extract a source archive from [Releases](https://github.com/shuanglongdujian/dsh-doubao-signin/releases). Open a terminal in the project folder and run:
 
 ```bash
-git clone https://github.com/shuanglongdujian/dsh-doubao-signin.git
-cd dsh-doubao-signin
-node scripts/install-dsh.mjs
+npm run gateway
 ```
 
-Restart DeepSeek Harness, open **Settings → Doubao**, sign in via QR code, and run **Doctor** to verify all checks are green.
+Leave the terminal open. Open the [local dashboard](http://127.0.0.1:8793/ui) and click **扫码登录豆包** to sign in. To test image analysis, select OCR in **豆包之眼**, upload an image containing a short line of text, and check that the dashboard extracts it.
 
-### Standalone Local Gateway + `/ui` Console (No DSH Required)
+## What else can I use it for?
 
-```bash
-npm run setup     # 30s guided check + ready-to-paste Cursor / Claude Code / ComfyUI snippets
-npm run gateway   # Starts http://127.0.0.1:8793 (open /ui in browser)
-```
+- **Chat and image analysis.** Use the smart model router and scan screenshots for text, layouts, or errors.
+- **Media creation.** Generate images with Seedream and videos with Seedance. The media studio lets you check job history and preview results.
+- **Local integrations.** Set up OpenAI-compatible or Anthropic-compatible clients, MCP, and ComfyUI. [Integration guide](docs/integrations.md)
 
-## Security & License
+## Feedback
 
-- 100% transparent, un-obfuscated source code under the [MIT License](LICENSE).
-- All credentials stay strictly on your local machine (see [SECURITY.md](SECURITY.md)).
-- Never bypasses CAPTCHA / anti-bot challenges; intended strictly for personal learning and research.
+Run **Doctor** in the plugin settings or the local dashboard. Include your plugin version, the steps to reproduce the problem, and the redacted report in your issue. If the project helped you, a GitHub star helps others discover it. [Open an issue](https://github.com/shuanglongdujian/dsh-doubao-signin/issues/new/choose) · [GitHub repository](https://github.com/shuanglongdujian/dsh-doubao-signin)
+
+[MIT License](LICENSE) · [Changelog](CHANGELOG.md)

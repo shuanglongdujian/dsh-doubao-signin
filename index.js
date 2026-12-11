@@ -35,6 +35,12 @@ import { createOpenAIGateway } from './src/openai-gateway.js'
 import { createMediaStudio, defaultJobsPath } from './src/media-jobs.js'
 import { analyzeVision } from './src/doubao-vision.js'
 import { createMuseStore, parseMuseCookieInput } from './src/muse-store.js'
+import {
+  createMuseDirectStore,
+  mintMuseModelApiKey,
+  pollMuseDeviceToken,
+  requestMuseDeviceCode,
+} from './src/muse-direct.js'
 import { createMuseEngine, loginMuseWithBrowser } from './src/muse-engine.js'
 import { createGptImageEngine } from './src/gpt-image-engine.js'
 import { runDoctor } from './src/doctor.js'
@@ -104,6 +110,8 @@ export const DEFAULTS = {
    * - 标题请求全部本地拦截生成，不发往豆包。
    */
   ephemeral: true,
+  /** Muse 无痕反代模式（默认 true：每轮结束并落盘后自动删除/归档云端副对话；若 VM 不支持删除则复用单一槽位）。 */
+  museEphemeral: true,
   /** 服务端真会话（仅在 ephemeral: false 时生效）。 */
   statefulChat: false,
   /** 本机 OpenAI / Anthropic 兼容反代网关开关（供 Cursor / Cherry Studio / Claude Code 等外部软件直连）。 */
@@ -129,6 +137,12 @@ export const DEFAULTS = {
   theme: 'auto',
   /** 是否持久化本地脱敏活动日志（最多 200 条 / 1 MiB，不含 Cookie/正文）。 */
   persistActivityLog: true,
+  /** 模型上下文窗口档位：auto（按各模型真实上限）/ 32k / 64k / 128k / 200k / 256k / 300k / custom。 */
+  contextWindowPreset: 'auto',
+  /** 自定义上下文窗口 token 数（仅 contextWindowPreset === 'custom' 时生效）。 */
+  contextWindowCustom: 0,
+  /** 是否允许突破豆包模型默认上游上限（默认 false：按模型真实上限裁剪，避免豆包服务端截断）。 */
+  contextWindowAllowExceed: false,
 }
 
 /** 聊天工具的参数 JSON Schema（隐式根对象，逐属性写 required）。 */
@@ -577,13 +591,16 @@ export async function apply(ctx, rawConfig = {}) {
     log,
   })
 
-  // —— Muse 账号池与无头 CDP 引擎（muse.ai 生图/生视频/对话反代） ——
+  // —— Muse 账号池与引擎（直连 OAuth/API Key 零对话框优先 + muse.ai 无痕 Hatch 兜底） ——
   const museStore = createMuseStore({ persist: !process.env.NODE_TEST_CONTEXT })
+  const museDirectStore = createMuseDirectStore({ persist: !process.env.NODE_TEST_CONTEXT })
   const museEngine = createMuseEngine({
     store: museStore,
+    directStore: museDirectStore,
     mediaOutputDir: config.mediaOutputDir || undefined,
     browserPath: config.museBrowserPath || undefined,
     cdpPort: config.museCdpPort,
+    ephemeral: config.museEphemeral !== false && config.ephemeral !== false,
   })
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => () => void museEngine.close(), 'doubao: muse engine')
@@ -631,7 +648,7 @@ export async function apply(ctx, rawConfig = {}) {
     engine,
     museEngine,
     gptEngine,
-    isMuseReady: () => museStore.listAccounts().some(a => a.enabled && a.essentialOk),
+    isMuseReady: () => museEngine.isAnyReady(),
     isGptReady: () => gptEngine.isReady(),
     mediaStudio,
     downloadMedia: async (url, dlOpts) => {
@@ -1564,6 +1581,8 @@ export async function apply(ctx, rawConfig = {}) {
     let verifyState = { phase: 'idle' }
     let museLoginTask = null
     let museLoginState = { phase: 'idle' }
+    let museOAuthState = { phase: 'idle' }
+    let museOAuthAbort = null
 
     const runOnlineDiscovery = async (force = true) => {
       const id = getIdentity()?.identity ?? identityFromFingerprint()
@@ -1838,11 +1857,17 @@ export async function apply(ctx, rawConfig = {}) {
         }
         return res
       },
-      readMuseStatus: () => ({
-        accounts: museStore.listAccounts(),
-        usableCount: museStore.listAccounts().filter(a => a.enabled && a.essentialOk).length,
-        loginState: museLoginState,
-      }),
+      readMuseStatus: () => {
+        const directAccounts = museDirectStore.listAccounts()
+        return {
+          accounts: museStore.listAccounts(),
+          usableCount: museStore.listAccounts().filter(a => a.enabled && a.essentialOk).length,
+          directAccounts,
+          directUsableCount: directAccounts.filter(a => a.enabled).length,
+          loginState: museLoginState,
+          oauthState: museOAuthState,
+        }
+      },
       importMuseAccount: async body => {
         const parsed = parseMuseCookieInput(body?.cookies ?? body?.cookie ?? body?.raw ?? '')
         if (!Object.keys(parsed.cookies).length) {
@@ -1867,6 +1892,61 @@ export async function apply(ctx, rawConfig = {}) {
       actionMuseAccount: async body => {
         const action = String(body?.action ?? '').trim()
         const id = String(body?.id ?? '').trim()
+        if (action === 'directImportKey') {
+          const rawKey = String(body?.apiKey ?? body?.key ?? '').trim()
+          if (!rawKey) return { ok: false, error: '请填写 LLM|... 密钥' }
+          const acc = museDirectStore.addOrUpdateAccount({
+            apiKey: rawKey,
+            label: String(body?.label ?? '').trim(),
+            baseUrl: String(body?.baseUrl ?? '').trim() || undefined,
+            authMethod: 'apikey',
+          })
+          const tested = await museEngine.directClient.testAccount(acc.id).catch(e => ({ ok: false, error: e.message }))
+          activityLog.record({
+            action: 'muse-direct-key',
+            status: tested?.ok ? 'ok' : 'warn',
+            summary: tested?.message || tested?.error || '已导入 Muse 直连密钥',
+          })
+          return {
+            ok: true,
+            account: acc,
+            tested,
+            message: tested?.ok ? tested.message : `已保存直连密钥（校验提示：${tested?.error || '请检查网络/代理'}）`,
+            directAccounts: museDirectStore.listAccounts(),
+            accounts: museStore.listAccounts(),
+          }
+        }
+        if (action === 'directSyncCli') {
+          const synced = museDirectStore.syncFromCliAuth({ force: true })
+          if (!synced) {
+            return {
+              ok: false,
+              error: '未在本机检测到 ~/.config/muse/auth.json（请先点上方「OAuth 一键授权直连」或运行 muse login）',
+              directAccounts: museDirectStore.listAccounts(),
+            }
+          }
+          const tested = await museEngine.directClient.testAccount(synced.id).catch(e => ({ ok: false, error: e.message }))
+          return {
+            ok: true,
+            account: synced,
+            tested,
+            message: tested?.ok ? `已同步本机 muse login：${tested.message}` : `已同步本机 auth.json（校验提示：${tested?.error || '未知'}）`,
+            directAccounts: museDirectStore.listAccounts(),
+            accounts: museStore.listAccounts(),
+          }
+        }
+        if (action === 'directTest') {
+          const res = await museEngine.directClient.testAccount(id || undefined)
+          return { ...res, directAccounts: museDirectStore.listAccounts(), accounts: museStore.listAccounts() }
+        }
+        if (action === 'directToggle') {
+          const acc = museDirectStore.setEnabled(id, body?.enabled !== false)
+          return { ok: Boolean(acc), account: acc, directAccounts: museDirectStore.listAccounts(), accounts: museStore.listAccounts() }
+        }
+        if (action === 'directDelete') {
+          const ok = museDirectStore.deleteAccount(id)
+          return { ok, directAccounts: museDirectStore.listAccounts(), accounts: museStore.listAccounts() }
+        }
         if (action === 'keepaliveAll') {
           const results = []
           for (const acc of museStore.listAccounts()) {
@@ -1874,7 +1954,35 @@ export async function apply(ctx, rawConfig = {}) {
           }
           return { ok: true, results, accounts: museStore.listAccounts() }
         }
+        if (action === 'cleanupThreadsAll') {
+          const results = []
+          let cleaned = 0
+          let total = 0
+          for (const acc of museStore.listAccounts().filter(a => a.enabled && a.essentialOk)) {
+            const r = await museEngine.cleanupAccountThreads(acc.id).catch(err => ({
+              ok: false, total: 0, cleaned: 0, failed: 0, message: err.message,
+            }))
+            cleaned += Number(r?.cleaned || 0)
+            total += Number(r?.total || 0)
+            results.push({ id: acc.id, label: acc.label, ...r })
+          }
+          const summary = total > 0
+            ? `已批量清理 ${cleaned} / ${total} 条 Muse 副对话线程（已保护各号主对话）。`
+            : '所有可用 Muse 账号当前均无残留副对话。'
+          activityLog.record({ action: 'muse-cleanup', status: 'ok', summary })
+          return { ok: true, cleaned, total, message: summary, results, accounts: museStore.listAccounts() }
+        }
         if (!id) return { ok: false, error: '缺少账号 id' }
+        if (action === 'cleanupThreads') {
+          const res = await museEngine.cleanupAccountThreads(id)
+          activityLog.record({
+            action: 'muse-cleanup',
+            status: res?.ok ? 'ok' : 'warn',
+            summary: res?.message || 'Muse 副对话清理完成',
+            accountId: id,
+          })
+          return { ...res, accounts: museStore.listAccounts() }
+        }
         if (action === 'keepalive') {
           const res = await museStore.keepaliveAccount(id, { wakeVm: true })
           return { ...res, accounts: museStore.listAccounts() }
@@ -1910,6 +2018,108 @@ export async function apply(ctx, rawConfig = {}) {
       },
       pollMuseLogin: () => museLoginState,
       cancelMuseLogin: () => { museLoginState = { phase: 'idle' } },
+      startMuseOAuth: async body => {
+        if (museOAuthAbort) {
+          try { museOAuthAbort.abort() } catch { /* ignore */ }
+          museOAuthAbort = null
+        }
+        const label = String(body?.label ?? '').trim()
+        const ac = new AbortController()
+        museOAuthAbort = ac
+        try {
+          const dev = await requestMuseDeviceCode({ signal: ac.signal })
+          museOAuthState = {
+            phase: 'waiting',
+            userCode: dev.userCode,
+            verificationUri: dev.verificationUri,
+            verificationUriComplete: dev.verificationUriComplete,
+            expiresIn: dev.expiresIn,
+            message: `请在浏览器确认授权码 ${dev.userCode}（已自动尝试打开授权页）`,
+          }
+          // 自动在默认浏览器拉起 Meta OAuth 授权页（与 Qoder / WorkBuddy / Codex 一致）
+          if (!process.env.NODE_TEST_CONTEXT && dev.verificationUriComplete) {
+            try {
+              if (process.platform === 'win32') {
+                spawn('cmd.exe', ['/c', 'start', '', dev.verificationUriComplete], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+              } else if (process.platform === 'darwin') {
+                spawn('open', [dev.verificationUriComplete], { detached: true, stdio: 'ignore' }).unref()
+              } else {
+                spawn('xdg-open', [dev.verificationUriComplete], { detached: true, stdio: 'ignore' }).unref()
+              }
+            } catch { /* 手动点链接即可 */ }
+          }
+          const deadline = Date.now() + dev.expiresIn * 1000
+          let intervalMs = Math.max(3000, (dev.intervalSec || 5) * 1000)
+          ;(async () => {
+            try {
+              while (!ac.signal.aborted && Date.now() < deadline) {
+                await new Promise((resolve, reject) => {
+                  const t = setTimeout(resolve, intervalMs)
+                  ac.signal.addEventListener('abort', () => { clearTimeout(t); reject(new Error('aborted')) }, { once: true })
+                })
+                if (ac.signal.aborted) break
+                const polled = await pollMuseDeviceToken({ deviceCode: dev.deviceCode, signal: ac.signal })
+                if (polled.status === 'pending') continue
+                if (polled.status === 'slow_down') {
+                  intervalMs = Math.min(intervalMs + 5000, 15_000)
+                  continue
+                }
+                if (polled.status === 'ok' && polled.accessToken) {
+                  museOAuthState = { ...museOAuthState, phase: 'exchanging', message: '授权成功，正在向 api.meta.ai 签发纯模型直连密钥…' }
+                  const minted = await mintMuseModelApiKey({ accessToken: polled.accessToken, signal: ac.signal })
+                  const saved = museDirectStore.addOrUpdateAccount({
+                    apiKey: minted.apiKey,
+                    email: minted.email,
+                    label: label || minted.email || 'Muse OAuth 直连',
+                    authMethod: 'oauth',
+                    oauthAccessToken: polled.accessToken,
+                    subscriptionTier: minted.subscriptionTier,
+                    note: minted.subscriptionTier ? `OAuth 直连（${minted.subscriptionTier}）` : 'OAuth 纯模型直连',
+                  })
+                  const tested = await museEngine.directClient.testAccount(saved.id).catch(() => null)
+                  const msg = `Muse OAuth 直连成功：${saved.label}${minted.subscriptionTier ? `（${minted.subscriptionTier}）` : ''}${tested?.ok ? ` · ${tested.models?.length || 0} 个模型就绪` : ''}`
+                  museOAuthState = {
+                    phase: 'success',
+                    ok: true,
+                    account: saved,
+                    message: msg,
+                  }
+                  activityLog.record({ action: 'muse-oauth', status: 'ok', summary: msg })
+                  return
+                }
+                museOAuthState = { phase: 'error', ok: false, message: polled.error || 'OAuth 授权失败' }
+                return
+              }
+              if (!ac.signal.aborted) {
+                museOAuthState = { phase: 'error', ok: false, message: 'OAuth 授权超时，请重试' }
+              }
+            } catch (err) {
+              if (!ac.signal.aborted) {
+                museOAuthState = { phase: 'error', ok: false, message: err?.message || 'OAuth 授权异常' }
+                activityLog.record({ action: 'muse-oauth', status: 'error', summary: err?.message || 'Muse OAuth 失败' })
+              }
+            } finally {
+              if (museOAuthAbort === ac) museOAuthAbort = null
+            }
+          })()
+          return museOAuthState
+        } catch (err) {
+          museOAuthAbort = null
+          museOAuthState = { phase: 'error', ok: false, message: err?.message || '无法发起 Meta OAuth 授权' }
+          return { ok: false, ...museOAuthState }
+        }
+      },
+      pollMuseOAuth: () => ({
+        ...museOAuthState,
+        directAccounts: museDirectStore.listAccounts(),
+      }),
+      cancelMuseOAuth: () => {
+        if (museOAuthAbort) {
+          try { museOAuthAbort.abort() } catch { /* ignore */ }
+          museOAuthAbort = null
+        }
+        museOAuthState = { phase: 'idle' }
+      },
       analyzeVisionRoute: async body => analyzeVision(
         { engine, museEngine, defaultModel: config.defaultModel || 'doubao' },
         {

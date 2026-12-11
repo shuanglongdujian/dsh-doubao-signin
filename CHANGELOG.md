@@ -2,6 +2,18 @@
 
 All notable changes to `dsh-doubao-signin` are documented in this file.
 
+## [1.6.1] - 2026-12-11
+
+### Added
+- **Muse Direct Stateless Proxy via Meta OAuth Device Flow (`src/muse-direct.js`, `src/muse-net.js`)**: Pure Node.js RFC 8628 OAuth Device Flow (`https://auth.meta.com/oidc/device/authorization/` → `POST https://api.meta.ai/muse-code/key` → `LLM|...` key) + automatic `~/.config/muse/auth.json` sync + multi-account pool, enabling **zero-dialog-box** direct streaming to `https://api.meta.ai/v1` with native `tool_calls`, `reasoning_content`, 1M context (`muse-spark-1.3-contributor`, `muse-spark-1.3`, `muse-wonder-1.0`, `muse-ember-1.0`), and `muse-image-1.0` direct image generation.
+- **Muse Ephemeral Hatch Auto-Clean & 1-Click Thread Cleanup (`src/muse-hatch.js`, `src/muse-engine.js`)**: Automatically deletes/archives temporary Hatch side-chat sessions strictly after media downloads complete, falls back to reusing 1 pinned scratch slot if a VM disables deletion, sends `/chat/cancel` on abort, and adds 1-click 「清理副对话」 in DSH Settings (strictly protecting `is_primary === true` main chat).
+- **Context Window Presets & Custom Size (Issue #2, `src/doubao-adapter.js`, `client/src/settings-card.js`)**: Added `contextWindowPreset` (`auto` / `64k` / `128k` / `200k` / `256k` / `300k` / `custom`), `contextWindowCustom`, and safe upstream ceiling clamping (Doubao chat 128K / 2.1 256K / work models 300K / Muse Direct 1M) with optional experimental override toggle and clear model ceiling labels.
+- **Refreshed Doubao Avatar Icon (`icon.png`, `icon.svg`, `client/src/media-ui.js`)**: Updated README, DSH Marketplace inline SVG icon, and DSH Settings sidebar icon to the circular Doubao avatar.
+
+### Fixed
+- **Relative Media Path Truncation & ENOENT Cards (Issue #1, `client/src/media-ui.js`)**: Rewrote `MEDIA_REFERENCE_RE` to skip relative paths and remote URLs without slicing `/video/out/...`, limited 「豆包视频 / 豆包生图」 titles strictly to Doubao tool outputs, added lightweight `HEAD` existence verification to auto-hide non-existent prose paths, and added 1-click 「打开目录 / 打开所在文件夹」 fallback controls.
+- **Focused Quick-Start Docs & Market Index (`README.md`, `README.en.md`, `scripts/build-index.mjs`)**: Streamlined onboarding for DSH Desktop and standalone `/ui`, and removed the obsolete `needs-doubao-client` label.
+
 ## [1.6.0] - 2026-12-10
 
 ### Added

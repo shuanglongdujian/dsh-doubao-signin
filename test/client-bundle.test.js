@@ -165,6 +165,107 @@ test('沙箱实跑：卡片组件能渲染出元素', () => {
   assert.ok(el, '组件应返回元素')
 })
 
+test('媒体卡片保留完整绝对路径，跳过相对路径和远程链接，并保留工具来源', () => {
+  const { reg } = runBundle()
+  let definition, turnCard
+  reg.factory(name => name === 'react' ? ReactStub : undefined).apply({
+    uiConversation: { events: { register(value) { definition = value } } },
+    effect: fn => fn(),
+    locale: { register() {}, bind: () => key => key },
+    slots: {
+      inject(_name, fn) { fn(); return () => {} },
+      register(spec, component) {
+        if (spec.name === 'conversation.chat.turnTail') turnCard = component
+        return () => {}
+      },
+    },
+  })
+
+  const update = (state, type, data) => definition.update({ state }, { event: { type, data } })
+  const start = definition.start({}, { event: { data: { turn: 1 } } })
+  const state = update(start, 'assistant/message', {
+    message: { role: 'assistant', content: [{ type: 'text', text: [
+      '[成片](<第4期/video/out/降低购房利率4个办法_16x9.mp4>)',
+      '[成片](<第4期 /video/out/b.mp4>)',
+      '[远程预览](https://example.com/video/out/c.mp4)',
+      '[本机预览](</Users/example/project/第4期/final cut.mp4>)',
+      '本机保存："C:\\Project Files\\preview.mp4"',
+      '[本机图片](file:///C:/project/still.png)',
+    ].join('\n') }] },
+  })
+  assert.deepEqual(Array.from(state.items, item => item.path), [
+    '/Users/example/project/第4期/final cut.mp4',
+    'C:\\Project Files\\preview.mp4',
+    'C:/project/still.png',
+  ])
+
+  const called = update(state, 'tool/call', { callId: 'video', name: 'doubao_video' })
+  const completed = update(called, 'tool/result', {
+    message: { source: { callId: 'video' }, content: [{ type: 'text', text: '本机保存："/project/doubao.mp4"' }] },
+  })
+  const tail = turnCard({ turn: { data: new Map([['doubao-media-shown', { items: completed.items }]]) } })
+  assert.deepEqual(Array.from(tail.children, row => row.children[0].children[0].children[0]), [
+    'final cut.mp4', 'preview.mp4', 'still.png', '豆包视频',
+  ])
+})
+
+test('媒体卡片在浏览器环境下对非工具路径发起 HEAD 校验，404 自动隐藏不弹 ENOENT', async () => {
+  const states = []
+  const effects = []
+  let idx = 0
+  const StatefulReact = {
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+    useState: init => {
+      const i = idx++
+      if (!(i in states)) states[i] = typeof init === 'function' ? init() : init
+      return [states[i], next => { states[i] = typeof next === 'function' ? next(states[i]) : next }]
+    },
+    useEffect: fn => { effects.push(fn) },
+    useMemo: fn => fn(),
+    useRef: () => ({ current: null }),
+    useCallback: fn => fn,
+    Fragment: 'Fragment',
+  }
+  const headCalls = []
+  const { reg } = runBundle({
+    URL,
+    document: { baseURI: 'http://127.0.0.1:3000/', head: { appendChild() {} }, getElementById: () => ({}), querySelector: () => null, createElement: () => ({ dataset: {} }) },
+    fetch: async (url, opts) => {
+      headCalls.push({ url, method: opts?.method })
+      return { ok: String(url).includes('exists.mp4'), status: String(url).includes('exists.mp4') ? 200 : 404 }
+    },
+  })
+  let turnCard
+  reg.factory(name => name === 'react' ? StatefulReact : undefined).apply({
+    uiConversation: { events: { register() {} } },
+    effect: fn => fn(),
+    locale: { register() {}, bind: () => key => key },
+    slots: {
+      inject(_name, fn) { fn(); return () => {} },
+      register(spec, component) {
+        if (spec.name === 'conversation.chat.turnTail') turnCard = component
+        return () => {}
+      },
+    },
+  })
+  const items = [
+    { callId: 'a', path: '/tmp/missing.mp4', kind: 'video' },
+    { callId: 'b', path: '/tmp/exists.mp4', kind: 'video' },
+    { callId: 'c', path: '/tmp/tool.mp4', kind: 'video', tool: 'doubao_video' },
+  ]
+  const props = { turn: { data: new Map([['doubao-media-shown', { items }]]) } }
+  idx = 0
+  turnCard(props)
+  for (const fn of effects) fn()
+  await new Promise(r => setTimeout(r, 15))
+  assert.equal(headCalls.length, 2, '仅对非工具正文路径发起 HEAD 校验')
+  assert.ok(headCalls.every(c => c.method === 'HEAD'))
+  idx = 0
+  const rendered = turnCard(props)
+  const shownPaths = rendered.children.map(row => row.children[2].children[0])
+  assert.deepEqual(shownPaths, ['/tmp/exists.mp4', '/tmp/tool.mp4'], '404 的正文路径必须自动隐藏，不渲染 ENOENT 坏卡片')
+})
+
 test('额度默认可见，定时刷新倒计时，失败清除旧额度，签到查询只发 GET', async () => {
   const state = []
   const effects = new Map()

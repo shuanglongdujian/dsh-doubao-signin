@@ -100,9 +100,7 @@ const index = {
     categories: {
       'model-proxy': { title: { en: 'Model proxy', 'zh': '模型反代' } },
     },
-    labels: {
-      'needs-doubao-client': { title: { en: 'Requires the Doubao desktop client', 'zh': '需要豆包桌面客户端' } },
-    },
+    labels: {},
     sortKeys: {},
   },
   plugins: [
@@ -117,7 +115,7 @@ const index = {
       metadata: {
         category: 'model-proxy',
         keywords: pkg.keywords ?? [],
-        labels: ['needs-doubao-client'],
+        labels: [],
         sortKeys: {},
       },
       versions: [

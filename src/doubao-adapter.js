@@ -82,6 +82,49 @@ function extractRefImagesFromMessages(messages) {
 /** 注册到选择器的 provider id。 */
 export const PROVIDER = 'doubao'
 
+/** 可选上下文窗口预设档位（token 数）。 */
+export const CONTEXT_WINDOW_PRESETS = Object.freeze({
+  '32k': 32_768,
+  '64k': 65_536,
+  '128k': 131_072,
+  '200k': 200_000,
+  '256k': 256_000,
+  '300k': 300_000,
+  '512k': 524_288,
+  '1m': 1_048_576,
+})
+
+/**
+ * 计算模型上报给 DSH 的有效上下文窗口大小。
+ * 默认受模型真实上游上限约束（豆包对话 128K / 2.1 系列 256K / 工作面 300K / Muse 直连 1M），
+ * 往下调档可提前触发压缩省积分；仅当显式开启 `contextWindowAllowExceed: true` 时允许超限覆写。
+ * @param {number} nativeWindow - 模型真实上游上限（tokens）。
+ * @param {object} [config] - 插件配置。
+ * @returns {number} 生效上下文窗口（tokens）。
+ */
+export function resolveEffectiveContextWindow(nativeWindow, config = {}) {
+  const ceiling = Number.isFinite(nativeWindow) && nativeWindow > 0 ? Math.trunc(nativeWindow) : 131_072
+  const preset = String(config?.contextWindowPreset ?? 'auto').trim().toLowerCase()
+  if (!preset || preset === 'auto') return ceiling
+  let requested = 0
+  if (preset === 'custom') {
+    const raw = Number(config?.contextWindowCustom)
+    if (Number.isFinite(raw) && raw >= 4_096) {
+      requested = Math.min(2_000_000, Math.trunc(raw))
+    }
+  } else if (CONTEXT_WINDOW_PRESETS[preset]) {
+    requested = CONTEXT_WINDOW_PRESETS[preset]
+  }
+  if (!requested) return ceiling
+  return config?.contextWindowAllowExceed === true ? requested : Math.min(requested, ceiling)
+}
+
+function formatCtxTag(tokens) {
+  const n = Number(tokens) || 131_072
+  if (n >= 1_000_000) return `${Math.round(n / 1_000_000)}M`
+  return `${Math.round(n / 1000)}K`
+}
+
 /**
  * 创建豆包 adapter。
  * @param {object} deps - 依赖（可传入共享 engine，或传入基础依赖由本工厂构造）。
@@ -144,10 +187,12 @@ export function createDoubaoAdapter(deps) {
       }
 
       const showAllCreative = config.showAllCreativeModels === true
-      const museEnabled = showAllCreative || (Boolean(museEngine) && (typeof isMuseReady === 'function' ? Boolean(isMuseReady()) : true))
+      const museDirectEnabled = showAllCreative || Boolean(museEngine?.isDirectReady?.())
+      const museEnabled = showAllCreative || museDirectEnabled || (Boolean(museEngine) && (typeof isMuseReady === 'function' ? Boolean(isMuseReady()) : true))
       const gptEnabled = showAllCreative || (typeof isGptReady === 'function' ? Boolean(isGptReady()) : Boolean(gptEngine?.isReady?.()))
       const creativeModels = Object.entries(CREATIVE_MODELS)
-        .filter(([id]) => {
+        .filter(([id, m]) => {
+          if (m.museDirectOnly) return museDirectEnabled
           if (isMuseModel(id)) return museEnabled
           if (isGptImageModel(id)) return gptEnabled
           return true
@@ -161,14 +206,17 @@ export function createDoubaoAdapter(deps) {
           inputModalities: m.smartRouter ? ['text'] : ['text', 'image'],
         }))
 
-      const cloudModels = baseEntries.map(([id, m]) => ({
-        provider,
-        id,
-        name: formatModelDisplayName(m.name ?? id, '云端', m),
-        description: `豆包云端能力：支持生图、生视频与云端表格/文档/PPT生成（${m.desc ?? '云端运行'}）`,
-        badge: { text: { en: 'Cloud', zh: '云端' }, tone: 'info' },
-        inputModalities: ['text'],
-      }))
+      const cloudModels = baseEntries.map(([id, m]) => {
+        const ctxTag = formatCtxTag(m.contextWindow ?? 131_072)
+        return {
+          provider,
+          id,
+          name: formatModelDisplayName(m.name ?? id, '云端', m),
+          description: `豆包云端能力（真实上限 ${ctxTag}）：支持生图、生视频与云端表格/文档/PPT生成（${m.desc ?? '云端运行'}）`,
+          badge: { text: { en: 'Cloud', zh: '云端' }, tone: 'info' },
+          inputModalities: ['text'],
+        }
+      })
 
       if (!includeLocal) return [...creativeModels, ...cloudModels]
 
@@ -197,6 +245,8 @@ export function createDoubaoAdapter(deps) {
       const displayName = known?.name
         ? (creative ? known.name : formatModelDisplayName(known.name, modeLabel, known))
         : model
+      const nativeWindow = known?.contextWindow ?? 131_072
+      const effectiveWindow = resolveEffectiveContextWindow(nativeWindow, config)
       return {
         provider,
         id: model,
@@ -204,7 +254,7 @@ export function createDoubaoAdapter(deps) {
         ...(known?.desc ? { description: known.desc } : {}),
         inputModalities: creative ? ['text', 'image'] : ['text'],
         ...(reasoning ? { reasoning } : {}),
-        context: { contextWindow: known?.contextWindow ?? 131_072 },
+        context: { contextWindow: effectiveWindow },
         defaultMaxTokens: 32_768,
       }
     },
@@ -366,10 +416,15 @@ export function createDoubaoAdapter(deps) {
             return
           }
           if (!museEngine?.streamChat) {
-            throw new Error('Muse 对话引擎尚未就绪，请先在设置页「Muse 引擎」登录或导入 Cookie')
+            throw new Error('Muse 对话引擎尚未就绪，请先在设置页「Muse 引擎」一键 OAuth 授权或导入 Cookie')
           }
           yield* museEngine.streamChat({
+            model: baseId,
             messages: options?.messages,
+            system: options?.system,
+            tools: options?.tools,
+            reasoningEffort: options?.reasoningEffort,
+            maxTokens: options?.maxTokens,
             signal: options?.signal,
           })
           return

@@ -19,6 +19,7 @@ const LOGIN_POLL_PATH = '/plugins/dsh-doubao-signin/login/poll'
 const LOGIN_CANCEL_PATH = '/plugins/dsh-doubao-signin/login/cancel'
 const CIRCUIT_RESET_PATH = '/plugins/dsh-doubao-signin/circuit/reset'
 const MEDIA_ROUTE_PATH = '/plugins/dsh-doubao-signin/media'
+const MEDIA_REVEAL_PATH = '/plugins/dsh-doubao-signin/media/reveal'
 const MEDIA_JOBS_PATH = '/plugins/dsh-doubao-signin/media/jobs'
 const MEDIA_RESUME_PATH = '/plugins/dsh-doubao-signin/media/resume'
 const MEDIA_CANCEL_PATH = '/plugins/dsh-doubao-signin/media/cancel'
@@ -32,6 +33,9 @@ const MUSE_ACTION_PATH = '/plugins/dsh-doubao-signin/muse/accounts/action'
 const MUSE_LOGIN_START_PATH = '/plugins/dsh-doubao-signin/muse/login/start'
 const MUSE_LOGIN_POLL_PATH = '/plugins/dsh-doubao-signin/muse/login/poll'
 const MUSE_LOGIN_CANCEL_PATH = '/plugins/dsh-doubao-signin/muse/login/cancel'
+const MUSE_OAUTH_START_PATH = '/plugins/dsh-doubao-signin/muse/oauth/start'
+const MUSE_OAUTH_POLL_PATH = '/plugins/dsh-doubao-signin/muse/oauth/poll'
+const MUSE_OAUTH_CANCEL_PATH = '/plugins/dsh-doubao-signin/muse/oauth/cancel'
 const MEDIA_TOOLS = new Set(['doubao_image', 'doubao_video', 'doubao_show_media'])
 const MEDIA_KIND_BY_EXT = {
   png: 'image', jpg: 'image', jpeg: 'image', webp: 'image', gif: 'image', avif: 'image', bmp: 'image',
@@ -71,7 +75,11 @@ const CREATIVE_CATALOG = [
   { id: 'doubao-video', name: '豆包 生视频 Seedance', mode: '生视频', desc: '文生视频 / 首尾帧图生视频，自动换无水印直链、落盘 MP4 并内联播放' },
   { id: 'muse-image', name: 'Muse 生图（可选）', mode: 'Muse 生图', desc: '登录 Muse 后自动解锁，通过 muse.ai 生成图片或参考图编辑' },
   { id: 'muse-video', name: 'Muse 生视频（可选）', mode: 'Muse 视频', desc: '登录 Muse 后自动解锁，支持横竖屏文生/图生视频' },
-  { id: 'muse-spark', name: 'Muse Spark（可选）', mode: 'Muse 对话', desc: '登录 Muse 后自动解锁的原生对话通道' },
+  { id: 'muse-spark-1.3-contributor', name: 'Muse Spark 1.3 直连（可选）', mode: 'Muse 直连', desc: '通过 Meta OAuth 授权或 LLM|... 密钥直连 api.meta.ai/v1，零对话框、原生工具调用、1M 上下文' },
+  { id: 'muse-spark-1.3', name: 'Muse Spark 1.3 旗舰直连（可选）', mode: 'Muse 直连', desc: 'Meta Model API 旗舰纯模型直连（零对话框）' },
+  { id: 'muse-wonder-1.0', name: 'Muse Wonder 1.0 直连（可选）', mode: 'Muse 直连', desc: 'Meta 长程软件工程旗舰直连（零对话框）' },
+  { id: 'muse-ember-1.0', name: 'Muse Ember 1.0 直连（可选）', mode: 'Muse 直连', desc: 'Meta 高速低耗直连模型（零对话框）' },
+  { id: 'muse-spark', name: 'Muse Spark（可选）', mode: 'Muse 对话', desc: '有 OAuth/直连密钥时自动走纯模型直连（零对话框），否则走无痕 Hatch 通道' },
   { id: 'gpt-image', name: 'GPT Image（可选）', mode: '第三引擎', desc: '配置 OpenAI 兼容端点或本机浏览器后自动解锁的第三生图引擎' },
 ]
 

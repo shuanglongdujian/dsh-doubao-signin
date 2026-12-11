@@ -155,7 +155,7 @@ export function explainError(err) {
  * @returns {string} Markdown 报告正文。
  */
 export function formatDiagnosticMarkdown(report, meta = {}) {
-  const version = String(meta.version || '1.6.0')
+  const version = String(meta.version || '1.6.1')
   const nodeVer = String(meta.nodeVersion || process.versions.node)
   const plat = String(meta.platform || process.platform)
   const arch = String(meta.arch || process.arch)

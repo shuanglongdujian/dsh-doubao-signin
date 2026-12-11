@@ -17,8 +17,8 @@
  * @param {object} [opts] - `{ version, port, authRequired }`。
  * @returns {string} 完整 HTML 文档。
  */
-export function renderHubDashboardHtml({ version = '1.6.0', port = 8793, authRequired = false } = {}) {
-  const safeVer = String(version || '1.6.0').replace(/[<>&"]/g, '')
+export function renderHubDashboardHtml({ version = '1.6.1', port = 8793, authRequired = false } = {}) {
+  const safeVer = String(version || '1.6.1').replace(/[<>&"]/g, '')
   const safePort = Number(port) || 8793
   return `<!doctype html>
 <html lang="zh-CN">

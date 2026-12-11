@@ -683,7 +683,7 @@ test('回归修复: adapter 与网关 gpt-image 路由、/v1/hub/status v1.5.0�
   const { port } = server.address()
   try {
     const st = await fetch(`http://127.0.0.1:${port}/v1/hub/status`).then(r => r.json())
-    assert.equal(st.version, '1.6.0')
+    assert.equal(st.version, '1.6.1')
     assert.equal(st.gptImageAvailable, true)
     assert.ok(st.creativeModels.includes('gpt-image'))
     assert.equal(st.endpoints.vision, '/v1/vision/analyze')

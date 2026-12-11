@@ -1189,8 +1189,140 @@ export async function downloadMuseMediaAsset({
 }
 
 /**
+ * Hatch DAEMON 侧会话清理候选路由（按「彻底删除 → 归档隐藏」优先级排列）。
+ * 命中首个 2xx 路由后会缓存在连接上，后续每轮无痕清理只需 1 次 RPC。
+ */
+export const MUSE_SESSION_CLEANUP_ROUTES = Object.freeze([
+  Object.freeze({ name: 'session-delete-post', method: 'POST', path: () => '/api/session/delete', body: id => ({ session_id: id }) }),
+  Object.freeze({ name: 'session-delete-rest', method: 'DELETE', path: id => `/api/session/${encodeURIComponent(id)}`, body: () => undefined }),
+  Object.freeze({ name: 'sessions-delete-rest', method: 'DELETE', path: id => `/api/sessions/${encodeURIComponent(id)}`, body: () => undefined }),
+  Object.freeze({ name: 'chat-sessions-delete', method: 'DELETE', path: id => `/chat/sessions/${encodeURIComponent(id)}`, body: () => undefined }),
+  Object.freeze({ name: 'session-archive-post', method: 'POST', path: () => '/api/session/archive', body: id => ({ session_id: id }) }),
+])
+
+/**
+ * 中断进行中的 Muse 会话生成（限时 3 秒，不阻塞取消路径）。
+ * @param {HatchConnection} conn - 活跃 Hatch 连接。
+ * @param {string} sessionId - 目标 session_id。
+ * @param {object} [opts] - `{ timeoutMs }`。
+ * @returns {Promise<boolean>} 是否成功送达取消请求。
+ */
+export async function cancelMuseSession(conn, sessionId, opts = {}) {
+  const sid = String(sessionId ?? '').trim()
+  if (!sid || !conn?.alive) return false
+  const timeoutMs = Math.max(1000, Number(opts.timeoutMs) || 3_000)
+  try {
+    const resp = await conn.request({
+      method: 'POST',
+      path: '/chat/cancel',
+      service: HATCH_SERVICE.DAEMON,
+      body: { session_id: sid },
+      timeoutMs,
+    })
+    return resp.status >= 200 && resp.status < 300
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 列出当前 Muse 账号云端 VM 的所有会话/副对话（`GET /api/session/list`）。
+ * @param {HatchConnection} conn - 活跃 Hatch 连接。
+ * @param {object} [opts] - `{ timeoutMs, signal }`。
+ * @returns {Promise<{ ok: boolean, sessions: Array<object>, status?: number }>} 会话清单。
+ */
+export async function listMuseSessions(conn, opts = {}) {
+  if (!conn?.alive) return { ok: false, sessions: [] }
+  const timeoutMs = Math.max(3000, Number(opts.timeoutMs) || 12_000)
+  try {
+    const resp = await conn.request({
+      method: 'GET',
+      path: '/api/session/list',
+      service: HATCH_SERVICE.DAEMON,
+      timeoutMs,
+      signal: opts.signal,
+    })
+    if (resp.status < 200 || resp.status >= 300) {
+      return { ok: false, sessions: [], status: resp.status }
+    }
+    const parsed = JSON.parse(resp.body.toString('utf8') || '{}')
+    const rawList = Array.isArray(parsed)
+      ? parsed
+      : (parsed?.sessions || parsed?.items || parsed?.threads || parsed?.result?.sessions || parsed?.result || [])
+    const sessions = (Array.isArray(rawList) ? rawList : [])
+      .filter(s => s && typeof s === 'object' && typeof (s.session_id || s.id) === 'string')
+      .map(s => ({
+        session_id: String(s.session_id || s.id),
+        title: typeof s.title === 'string' ? s.title : '',
+        is_primary: s.is_primary === true,
+        is_thread: s.is_thread !== false && s.is_primary !== true,
+        status: typeof s.status === 'string' ? s.status : '',
+        created_at: Number(s.created_at) || 0,
+        updated_at: Number(s.updated_at) || 0,
+      }))
+    return { ok: true, sessions, status: resp.status }
+  } catch {
+    return { ok: false, sessions: [] }
+  }
+}
+
+/**
+ * 清理反代产生的临时 Muse 会话（优先彻底删除，若 VM 仅支持归档则自动归档隐藏），
+ * 让 Muse 账号侧边栏不残留「对话框」。命中首个 2xx 路由后会缓存于连接实例上。
+ * @param {HatchConnection} conn - 活跃 Hatch 连接。
+ * @param {string} sessionId - 待清理的 session_id。
+ * @param {object} [opts] - `{ timeoutMs, signal }`。
+ * @returns {Promise<{ ok: boolean, via?: string, unsupported?: boolean, status?: number }>} 清理结果。
+ */
+export async function cleanupMuseSession(conn, sessionId, opts = {}) {
+  const sid = String(sessionId ?? '').trim()
+  if (!sid || !conn?.alive) return { ok: false }
+  const timeoutMs = Math.max(1500, Number(opts.timeoutMs) || 6_000)
+  const cached = conn._sessionCleanupRoute
+  const candidates = cached
+    ? [cached, ...MUSE_SESSION_CLEANUP_ROUTES.filter(r => r.name !== cached.name)]
+    : MUSE_SESSION_CLEANUP_ROUTES
+
+  let sawUnsupportedCount = 0
+  let lastStatus
+  for (const route of candidates) {
+    if (!conn.alive) break
+    try {
+      const resp = await conn.request({
+        method: route.method,
+        path: route.path(sid),
+        service: HATCH_SERVICE.DAEMON,
+        body: route.body(sid),
+        timeoutMs,
+        signal: opts.signal,
+      })
+      lastStatus = resp.status
+      if (resp.status >= 200 && resp.status < 300) {
+        conn._sessionCleanupRoute = route
+        return { ok: true, via: route.name, status: resp.status }
+      }
+      if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
+        sawUnsupportedCount += 1
+        continue
+      }
+      // 409 通常表示尝试删除主对话，绝不强删
+      if (resp.status === 409) {
+        return { ok: false, status: 409 }
+      }
+    } catch {
+      // 网络抖动不判定为协议不支持，继续尝试下一个候选
+    }
+  }
+  return {
+    ok: false,
+    ...(lastStatus !== undefined ? { status: lastStatus } : {}),
+    ...(sawUnsupportedCount === candidates.length ? { unsupported: true } : {}),
+  }
+}
+
+/**
  * 创建纯 Hatch 协议客户端池，按账号复用 Noise/WebSocket 连接，执行生图/生视频/文本对话。
- * @param {object} opts - `{ store, mediaOutputDir, siteUrl, gatewayUrl, imageTimeoutMs, videoTimeoutMs, chatTimeoutMs, timezone }`。
+ * @param {object} opts - `{ store, mediaOutputDir, siteUrl, gatewayUrl, imageTimeoutMs, videoTimeoutMs, chatTimeoutMs, timezone, ephemeral }`。
  * @returns {object} Hatch 客户端接口。
  */
 export function createMuseHatchClient(opts = {}) {
@@ -1203,10 +1335,23 @@ export function createMuseHatchClient(opts = {}) {
     videoTimeoutMs = 600_000,
     chatTimeoutMs = 240_000,
     timezone = DEFAULT_TIMEZONE,
+    ephemeral = true,
+    bootstrapFn = bootstrapMuseVm,
+    connectFn = connectHatch,
   } = opts
 
   const pool = new Map() // accountId -> { gate, conn, sess, sessAt, nodeId, fp }
+  const scratchState = new Map() // accountId -> { sessionId: string, cleanupUnsupported: boolean }（跨空闲清理持久化）
   let closed = false
+
+  function getScratch(accountId) {
+    let st = scratchState.get(accountId)
+    if (!st) {
+      st = { sessionId: '', cleanupUnsupported: false }
+      scratchState.set(accountId, st)
+    }
+    return st
+  }
 
   const janitor = setInterval(() => {
     const now = Date.now()
@@ -1237,6 +1382,7 @@ export function createMuseHatchClient(opts = {}) {
     }
     if (!entry) {
       entry = {
+        accountId: acc.id,
         gate: Promise.resolve(),
         conn: null,
         sess: null,
@@ -1270,7 +1416,7 @@ export function createMuseHatchClient(opts = {}) {
         let lastErr = null
         for (let attempt = 0; attempt < 2; attempt++) {
           if (!entry.sess || attempt > 0 || Date.now() - entry.sessAt > 180_000) {
-            const boot = await bootstrapMuseVm({
+            const boot = await bootstrapFn({
               cookies: acc.cookies,
               cookiesExp: acc.cookiesExp,
               proxy: acc.proxy || '',
@@ -1295,7 +1441,7 @@ export function createMuseHatchClient(opts = {}) {
           }
 
           try {
-            const conn = await connectHatch(entry.sess, {
+            const conn = await connectFn(entry.sess, {
               gatewayUrl,
               origin: siteUrl,
               proxy: acc.proxy || '',
@@ -1335,12 +1481,15 @@ export function createMuseHatchClient(opts = {}) {
     }
   }
 
-  async function runTurn(lease, { prompt, attachments = [], wantKind = '', timeoutMs, onDelta, onProgress, signal }) {
+  async function runTurn(lease, { prompt, attachments = [], wantKind = '', timeoutMs, onDelta, onProgress, onSessionCreated, sessionId: explicitSessionId, useEphemeral = ephemeral, signal }) {
     const conn = lease.conn
     const items = await prepareMuseImageItems(attachments, { proxy: lease.entry.sess?.proxy || '', signal })
     items.push({ type: 'text', text: prompt })
 
-    const sessionId = randomUUID()
+    const scratch = getScratch(lease.entry.accountId)
+    const reusedScratch = Boolean(useEphemeral && !explicitSessionId && scratch.cleanupUnsupported && scratch.sessionId)
+    const sessionId = explicitSessionId || (reusedScratch ? scratch.sessionId : randomUUID())
+    onSessionCreated?.(sessionId, { reusedScratch })
     const stream = await conn.openStream({
       method: 'POST',
       path: '/chat/stream',
@@ -1592,8 +1741,23 @@ export function createMuseHatchClient(opts = {}) {
 
       throw new Error(`Muse 等待${wantKind === 'video' ? '视频' : wantKind === 'image' ? '图片' : '对话'}生成超时（${Math.round(timeoutMs / 1000)}s）`)
     } finally {
+      if (signal?.aborted) {
+        await cancelMuseSession(conn, sessionId, { timeoutMs: 3_000 }).catch(() => {})
+      }
       stream.close()
     }
+  }
+
+  async function finalizeEphemeralSession(lease, sessionId, { reusedScratch = false, useEphemeral = ephemeral } = {}) {
+    if (!useEphemeral || !sessionId || reusedScratch || !lease?.conn?.alive) return { ok: false, skipped: true }
+    const res = await cleanupMuseSession(lease.conn, sessionId, { timeoutMs: 6_000 }).catch(() => ({ ok: false }))
+    if (res?.unsupported) {
+      // 若当前 VM 版本暂未开放删除/归档接口，退回复用单一隐藏工作槽，避免账号侧边栏被无限对话框刷屏
+      const scratch = getScratch(lease.entry.accountId)
+      scratch.cleanupUnsupported = true
+      if (!scratch.sessionId) scratch.sessionId = sessionId
+    }
+    return res
   }
 
   async function runWithAccountFailover(taskFn) {
@@ -1623,14 +1787,17 @@ export function createMuseHatchClient(opts = {}) {
   }
 
   return {
-    async generateMedia({ kind = 'image', prompt, referenceImage, referenceImages, outputDir, onProgress, signal, timeoutMs } = {}) {
+    async generateMedia({ kind = 'image', prompt, referenceImage, referenceImages, outputDir, onProgress, signal, timeoutMs, ephemeral: callEphemeral } = {}) {
       const expect = kind === 'video' ? 'video' : 'image'
       const budget = timeoutMs ?? (expect === 'video' ? videoTimeoutMs : imageTimeoutMs)
       const refs = referenceImages?.length ? referenceImages : (referenceImage ? [referenceImage] : [])
+      const useEphemeral = callEphemeral !== undefined ? callEphemeral !== false : ephemeral !== false
 
       return await runWithAccountFailover(async acc => {
         onProgress?.(10, '正在连接/唤醒 Muse 云端实例')
         const lease = await acquireLease(acc, signal)
+        let createdSessionId = ''
+        let reusedScratch = false
         try {
           onProgress?.(15, '通道已就绪，提交指令中')
           const turn = await runTurn(lease, {
@@ -1639,6 +1806,11 @@ export function createMuseHatchClient(opts = {}) {
             wantKind: expect,
             timeoutMs: budget,
             onProgress,
+            useEphemeral,
+            onSessionCreated: (sid, meta) => {
+              createdSessionId = sid
+              reusedScratch = Boolean(meta?.reusedScratch)
+            },
             signal,
           })
 
@@ -1702,12 +1874,15 @@ export function createMuseHatchClient(opts = {}) {
             summary: `${actualKind === 'video' ? 'Muse 视频' : 'Muse 图片'}已保存: "${localPath}"`,
           }
         } finally {
+          // 必须等媒体文件落盘后再清理临时会话，确保账号侧边栏不残留对话框
+          await finalizeEphemeralSession(lease, createdSessionId, { reusedScratch, useEphemeral }).catch(() => {})
           lease.release()
         }
       })
     },
 
-    async *streamChat({ prompt, attachments = [], signal, timeoutMs } = {}) {
+    async *streamChat({ prompt, attachments = [], signal, timeoutMs, ephemeral: callEphemeral } = {}) {
+      const useEphemeral = callEphemeral !== undefined ? callEphemeral !== false : ephemeral !== false
       const queue = []
       let finished = false
       let turnErr = null
@@ -1723,6 +1898,8 @@ export function createMuseHatchClient(opts = {}) {
 
       const task = runWithAccountFailover(async acc => {
         const lease = await acquireLease(acc, signal)
+        let createdSessionId = ''
+        let reusedScratch = false
         try {
           const turn = await runTurn(lease, {
             prompt,
@@ -1730,6 +1907,11 @@ export function createMuseHatchClient(opts = {}) {
             wantKind: '',
             timeoutMs: timeoutMs ?? chatTimeoutMs,
             onDelta: delta => push({ type: 'text', text: delta }),
+            useEphemeral,
+            onSessionCreated: (sid, meta) => {
+              createdSessionId = sid
+              reusedScratch = Boolean(meta?.reusedScratch)
+            },
             signal,
           })
           const textErr = classifyTurnTextError(turn.text)
@@ -1766,6 +1948,7 @@ export function createMuseHatchClient(opts = {}) {
           }
           push({ type: 'finish', reason: 'stop', text: turn.text || '' })
         } finally {
+          await finalizeEphemeralSession(lease, createdSessionId, { reusedScratch, useEphemeral }).catch(() => {})
           lease.release()
         }
       }).catch(err => {
@@ -1788,6 +1971,88 @@ export function createMuseHatchClient(opts = {}) {
       }
       await task
       if (turnErr) throw turnErr
+    },
+
+    /**
+     * 一键清理指定 Muse 账号残留的副对话线程（严格跳过 `is_primary === true` 主对话）。
+     * @param {string} accountId - Muse 账号 ID（不传则使用当前选中账号）。
+     * @param {object} [opts] - `{ signal }`。
+     * @returns {Promise<{ ok: boolean, total: number, cleaned: number, failed: number, via?: string, message: string }>} 清理汇总。
+     */
+    async cleanupAccountThreads(accountId, opts = {}) {
+      const acc = accountId
+        ? store?.getAccount?.(accountId)
+        : store?.pickAccount?.()
+      if (!acc) {
+        return { ok: false, total: 0, cleaned: 0, failed: 0, message: '未找到可用的 Muse 账号' }
+      }
+      const lease = await acquireLease(acc, opts.signal)
+      try {
+        const listed = await listMuseSessions(lease.conn, { signal: opts.signal })
+        if (!listed.ok) {
+          return { ok: false, total: 0, cleaned: 0, failed: 0, message: `无法读取 Muse 会话列表（HTTP ${listed.status ?? 'unknown'}）` }
+        }
+        const sideThreads = listed.sessions.filter(s => s.is_primary !== true && s.session_id)
+        if (!sideThreads.length) {
+          return { ok: true, total: 0, cleaned: 0, failed: 0, message: '账号当前没有残留的副对话线程。' }
+        }
+        let cleaned = 0
+        let failed = 0
+        let via = ''
+        for (const row of sideThreads) {
+          const r = await cleanupMuseSession(lease.conn, row.session_id, { signal: opts.signal })
+          if (r.ok) {
+            cleaned += 1
+            if (r.via) via = r.via
+          } else {
+            failed += 1
+            if (r.unsupported) break
+          }
+        }
+        if (cleaned === 0 && failed > 0) {
+          const scratch = getScratch(lease.entry.accountId)
+          scratch.cleanupUnsupported = true
+          if (!scratch.sessionId && sideThreads[0]?.session_id) {
+            scratch.sessionId = sideThreads[0].session_id
+          }
+          return {
+            ok: false,
+            total: sideThreads.length,
+            cleaned: 0,
+            failed: sideThreads.length,
+            message: `当前 Muse VM 未开放删除/归档接口，后续反代将自动复用单个隐藏槽位，不再新增对话框。`,
+          }
+        }
+        return {
+          ok: failed === 0,
+          total: sideThreads.length,
+          cleaned,
+          failed,
+          ...(via ? { via } : {}),
+          message: `已清理 ${cleaned} / ${sideThreads.length} 条副对话线程（已保护主对话${via ? ` · ${via}` : ''}）。`,
+        }
+      } finally {
+        lease.release()
+      }
+    },
+
+    /**
+     * 清理指定账号的单个临时会话（供 CDP 降级通道或外部工具在落盘后按需调用）。
+     * @param {string} accountId - Muse 账号 ID。
+     * @param {string} sessionId - 目标 session_id。
+     * @param {object} [opts] - `{ signal }`。
+     */
+    async cleanupAccountSession(accountId, sessionId, opts = {}) {
+      const sid = String(sessionId ?? '').trim()
+      if (!sid) return { ok: false, skipped: true }
+      const acc = accountId ? store?.getAccount?.(accountId) : store?.pickAccount?.()
+      if (!acc) return { ok: false, skipped: true }
+      const lease = await acquireLease(acc, opts.signal)
+      try {
+        return await finalizeEphemeralSession(lease, sid, { reusedScratch: false, useEphemeral: true })
+      } finally {
+        lease.release()
+      }
     },
 
     async close() {

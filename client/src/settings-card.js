@@ -16,6 +16,7 @@ function Doubaocard(props) {
   const loginPollTimer = react.useRef(null)
   const verifyPollTimer = react.useRef(null)
   const musePollTimer = react.useRef(null)
+  const museOAuthPollTimer = react.useRef(null)
   const [tab, setTab] = react.useState('credits')
   const [tasks, setTasks] = react.useState(null)
   const [tasksLoading, setTasksLoading] = react.useState(false)
@@ -25,13 +26,18 @@ function Doubaocard(props) {
   const [selectedFields, setSelectedFields] = react.useState(['office'])
   const [login, setLogin] = react.useState({ phase: 'idle' })
   const [verify, setVerify] = react.useState({ phase: 'idle' })
-  const [museStatus, setMuseStatus] = react.useState({ accounts: [], usableCount: 0 })
+  const [museStatus, setMuseStatus] = react.useState({ accounts: [], usableCount: 0, directAccounts: [], directUsableCount: 0 })
   const [museLoading, setMuseLoading] = react.useState(false)
   const [museLabel, setMuseLabel] = react.useState('')
   const [museCookieText, setMuseCookieText] = react.useState('')
   const [museNotice, setMuseNotice] = react.useState('')
   const [museImporting, setMuseImporting] = react.useState(false)
   const [museLoginState, setMuseLoginState] = react.useState({ phase: 'idle' })
+  const [museOAuthState, setMuseOAuthState] = react.useState({ phase: 'idle' })
+  const [museDirectKey, setMuseDirectKey] = react.useState('')
+  const [museDirectLabel, setMuseDirectLabel] = react.useState('')
+  const [museDirectNotice, setMuseDirectNotice] = react.useState('')
+  const [museDirectBusy, setMuseDirectBusy] = react.useState(false)
   const [checkinResult, setCheckinResult] = react.useState(null)
   const [copiedKey, setCopiedKey] = react.useState('')
   const [resettingCircuit, setResettingCircuit] = react.useState(false)
@@ -486,6 +492,7 @@ function Doubaocard(props) {
       if (loginPollTimer.current !== null) clearTimeout(loginPollTimer.current)
       if (verifyPollTimer.current !== null) clearTimeout(verifyPollTimer.current)
       if (musePollTimer.current !== null) clearTimeout(musePollTimer.current)
+      if (museOAuthPollTimer.current !== null) clearTimeout(museOAuthPollTimer.current)
       quotaRequest.current?.abort()
       quotaRequest.current = null
     }
@@ -733,9 +740,14 @@ function Doubaocard(props) {
         setMuseStatus({
           accounts: Array.isArray(data.accounts) ? data.accounts : [],
           usableCount: Number(data.usableCount ?? 0),
+          directAccounts: Array.isArray(data.directAccounts) ? data.directAccounts : [],
+          directUsableCount: Number(data.directUsableCount ?? 0),
         })
         if (data.loginState?.phase && data.loginState.phase !== 'idle') {
           setMuseLoginState(data.loginState)
+        }
+        if (data.oauthState?.phase && data.oauthState.phase !== 'idle') {
+          setMuseOAuthState(data.oauthState)
         }
       }
     } catch {
@@ -790,16 +802,22 @@ function Doubaocard(props) {
         body: JSON.stringify({ action, id, ...extra }),
       })
       const data = await response.json().catch(() => ({}))
-      if (Array.isArray(data?.accounts)) {
-        setMuseStatus({
-          accounts: data.accounts,
-          usableCount: data.accounts.filter(a => a.enabled && a.essentialOk).length,
-        })
+      if (Array.isArray(data?.accounts) || Array.isArray(data?.directAccounts)) {
+        setMuseStatus(prev => ({
+          accounts: Array.isArray(data.accounts) ? data.accounts : (prev.accounts ?? []),
+          usableCount: Array.isArray(data.accounts) ? data.accounts.filter(a => a.enabled && a.essentialOk).length : (prev.usableCount ?? 0),
+          directAccounts: Array.isArray(data.directAccounts) ? data.directAccounts : (prev.directAccounts ?? []),
+          directUsableCount: Array.isArray(data.directAccounts) ? data.directAccounts.filter(a => a.enabled).length : (prev.directUsableCount ?? 0),
+        }))
       } else {
         void refreshMuseStatus()
       }
       if (action === 'keepalive' || action === 'keepaliveAll') {
         setMuseNotice(data?.ok === false ? `续签提示: ${data.error || '失败'}` : 'Muse 会话续签与 VM 保活完成')
+      } else if (action === 'cleanupThreads' || action === 'cleanupThreadsAll') {
+        setMuseNotice(data?.message || (data?.ok === false ? `清理失败: ${data.error || '未知错误'}` : 'Muse 副对话清理完成'))
+      } else if (action.startsWith('direct')) {
+        setMuseDirectNotice(data?.message || (data?.ok === false ? `直连操作失败: ${data.error || '未知错误'}` : 'Muse 直连凭据已更新'))
       }
     } catch (err) {
       setMuseNotice(`操作失败: ${err?.message ?? err}`)
@@ -858,6 +876,83 @@ function Doubaocard(props) {
     try {
       await fetch(MUSE_LOGIN_CANCEL_PATH, { method: 'POST', credentials: 'same-origin' })
     } catch { /* ignore */ }
+  }
+
+  const pollMuseOAuth = () => {
+    if (!quotaMounted.current) return
+    if (museOAuthPollTimer.current !== null) clearTimeout(museOAuthPollTimer.current)
+    museOAuthPollTimer.current = setTimeout(async () => {
+      try {
+        const response = await fetch(MUSE_OAUTH_POLL_PATH, {
+          credentials: 'same-origin',
+          headers: { accept: 'application/json' },
+          signal: AbortSignal.timeout(10_000),
+        })
+        const data = await response.json().catch(() => ({}))
+        if (!quotaMounted.current) return
+        setMuseOAuthState(data)
+        if (Array.isArray(data.directAccounts)) {
+          setMuseStatus(prev => ({
+            ...prev,
+            directAccounts: data.directAccounts,
+            directUsableCount: data.directAccounts.filter(a => a.enabled).length,
+          }))
+        }
+        if (data.phase === 'waiting' || data.phase === 'exchanging') {
+          pollMuseOAuth()
+        } else {
+          void refreshMuseStatus()
+        }
+      } catch {
+        if (quotaMounted.current) pollMuseOAuth()
+      }
+    }, LOGIN_POLL_INTERVAL_MS)
+  }
+
+  const startMuseOAuthAction = async () => {
+    if (museOAuthPollTimer.current !== null) clearTimeout(museOAuthPollTimer.current)
+    setMuseDirectNotice('')
+    setMuseOAuthState({ phase: 'starting', message: '正在向 auth.meta.com 申请 OAuth 设备授权码…' })
+    try {
+      const response = await fetch(MUSE_OAUTH_START_PATH, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ label: museDirectLabel }),
+      })
+      const data = await response.json().catch(() => ({}))
+      setMuseOAuthState(data)
+      if (data.phase === 'waiting' || data.phase === 'exchanging') {
+        pollMuseOAuth()
+      }
+    } catch (err) {
+      setMuseOAuthState({ phase: 'error', message: err?.message ?? '无法发起 Meta OAuth 授权' })
+    }
+  }
+
+  const cancelMuseOAuthAction = async () => {
+    if (museOAuthPollTimer.current !== null) clearTimeout(museOAuthPollTimer.current)
+    setMuseOAuthState({ phase: 'idle' })
+    try {
+      await fetch(MUSE_OAUTH_CANCEL_PATH, { method: 'POST', credentials: 'same-origin' })
+    } catch { /* ignore */ }
+  }
+
+  const importMuseDirectKeyAction = async () => {
+    const raw = String(museDirectKey ?? '').trim()
+    if (!raw) {
+      setMuseDirectNotice('请先填入 LLM|... 格式的 Meta Model API Key。')
+      return
+    }
+    setMuseDirectBusy(true)
+    setMuseDirectNotice('')
+    try {
+      await runMuseAccountAction('directImportKey', '', { apiKey: raw, label: museDirectLabel })
+      setMuseDirectKey('')
+      setMuseDirectLabel('')
+    } finally {
+      if (quotaMounted.current) setMuseDirectBusy(false)
+    }
   }
 
   const save = () => {
@@ -1102,7 +1197,38 @@ function Doubaocard(props) {
               placeholder: 'workbuddy-ai/hy-image-3.5',
               value: value.fallbackImageModel ?? '',
               onChange: e => setField('fallbackImageModel', e.target.value),
-            })))),
+            }))),
+        h('div', { key: 'f-ctx-preset', className: 'dsm-doubao-signin-field' },
+          h('label', { className: 'dsm-doubao-signin-field-label' }, '模型上下文窗口档位（向下调档可更早压缩省积分）'),
+          h('div', { className: 'dsm-doubao-signin-bar-actions', style: { flexWrap: 'wrap' } },
+            ...[['auto', '自动(上限)'], ['64k', '64K'], ['128k', '128K'], ['200k', '200K'], ['256k', '256K'], ['300k', '300K'], ['custom', '自定义']].map(([k, lbl]) =>
+              button(`ctx-${k}`, lbl, () => setField('contextWindowPreset', k), (value.contextWindowPreset || 'auto') === k ? 'primary' : 'outline')))),
+        (value.contextWindowPreset || 'auto') === 'custom'
+          ? h('div', { key: 'f-ctx-custom', className: 'dsm-doubao-signin-field' },
+              h('label', { className: 'dsm-doubao-signin-field-label' }, '自定义上下文大小（tokens，如 131072 / 300000 / 1048576）'),
+              h('div', { className: 'dsm-doubao-signin-field-control' },
+                h('input', {
+                  className: 'dsm-doubao-signin-input',
+                  type: 'number',
+                  min: 4096,
+                  max: 2000000,
+                  step: 1024,
+                  placeholder: '300000',
+                  value: value.contextWindowCustom || 300000,
+                  onChange: e => setField('contextWindowCustom', Math.max(4096, Number(e.target.value) || 0)),
+                })))
+          : null,
+        (value.contextWindowPreset || 'auto') !== 'auto'
+          ? switchRow(
+              'sw-ctx-exceed',
+              '允许突破模型默认上游上限（实验性）',
+              '关闭时自动按各模型真实上限裁剪，避免豆包服务端静默截断；仅 Muse 直连原生支持 1M',
+              value.contextWindowAllowExceed === true,
+              v => setField('contextWindowAllowExceed', v),
+            )
+          : null,
+        h('p', { key: 'f-ctx-hint', className: 'dsm-doubao-signin-hint' },
+          '上游真实上限：豆包对话 128K · 豆包 2.1 为 256K · 工作面（DeepSeek / Qwen / Kimi / GLM）为 300K（豆包服务端限制，并非插件限制）；如需 1M 上下文，请在「Muse 引擎」一键 OAuth 授权直连 muse-spark-1.3 / muse-wonder-1.0。')),
     ]))
   }
   gatewayPanel.push(group('g-gpt', t('group.gptEngine'), [
@@ -1393,10 +1519,85 @@ function Doubaocard(props) {
   ))
 
   const museAccounts = Array.isArray(museStatus?.accounts) ? museStatus.accounts : []
+  const museDirectAccounts = Array.isArray(museStatus?.directAccounts) ? museStatus.directAccounts : []
   const musePhase = museLoginState?.phase ?? 'idle'
   const museBusy = musePhase === 'starting' || musePhase === 'waiting'
+  const oauthPhase = museOAuthState?.phase ?? 'idle'
+  const oauthBusy = oauthPhase === 'starting' || oauthPhase === 'waiting' || oauthPhase === 'exchanging'
   const musePanel = []
-  musePanel.push(group('g-muse-login', t('group.museLogin'), h('div', { key: 'muse-login-box', className: 'dsm-doubao-signin-box' }, ...(() => {
+  musePanel.push(group('g-muse-direct', 'Muse 纯模型直连反代（OAuth 授权 · 零对话框 · 推荐）', h('div', { key: 'muse-direct-box', className: 'dsm-doubao-signin-box' }, ...(() => {
+    const items = []
+    items.push(h('p', { key: 'md-desc', className: 'dsm-doubao-signin-hint' },
+      '与 Qoder / WorkBuddy / Codex 同款的无状态 OAuth 直连方案：通过 auth.meta.com 授权并签发 LLM|... 密钥，直接反代 api.meta.ai/v1 纯模型（支持 1M 上下文、原生工具调用与思考链），绝不在 muse.ai 账号里生成任何对话框。'))
+    items.push(h('div', { key: 'md-bar', className: 'dsm-doubao-signin-bar' },
+      h('span', { className: `dsm-doubao-signin-badge${museDirectAccounts.some(a => a.enabled) ? ' dsm-doubao-signin-badge-ok' : ' dsm-doubao-signin-badge-mute'}` },
+        `直连凭据 ${museStatus?.directUsableCount ?? museDirectAccounts.filter(a => a.enabled).length} 个`),
+      h('div', { className: 'dsm-doubao-signin-bar-actions' },
+        oauthBusy
+          ? button('muse-oauth-cancel', '取消 OAuth 授权', cancelMuseOAuthAction, 'outline')
+          : button('muse-oauth-start', oauthPhase === 'success' ? '✓ OAuth 直连成功（可再加号）' : '一键 OAuth 授权直连（零对话框）', startMuseOAuthAction, 'primary'),
+        button('muse-sync-cli', '同步本机 muse login', () => runMuseAccountAction('directSyncCli', ''), 'outline', museLoading || museDirectBusy))))
+    if (oauthPhase === 'waiting' || oauthPhase === 'exchanging') {
+      items.push(h('div', { key: 'md-oauth-card', className: 'dsm-doubao-signin-wcard' },
+        h('p', { className: 'dsm-doubao-signin-note' }, museOAuthState?.message || '等待浏览器确认 OAuth 授权…'),
+        museOAuthState?.userCode
+          ? copyRow('muse-oauth-code', '授权码（User Code）', museOAuthState.userCode)
+          : null,
+        museOAuthState?.verificationUriComplete
+          ? copyRow('muse-oauth-url', '授权页链接（如未自动弹出请复制打开）', museOAuthState.verificationUriComplete)
+          : null))
+    } else if (oauthPhase === 'error') {
+      items.push(h('p', { key: 'md-oauth-err', className: 'dsm-doubao-signin-error' }, museOAuthState?.message ?? ''))
+    } else if (oauthPhase === 'success') {
+      items.push(h('p', { key: 'md-oauth-ok', className: 'dsm-doubao-signin-note' }, museOAuthState?.message ?? ''))
+    }
+    items.push(h('div', { key: 'md-key-form', className: 'dsm-doubao-signin-field' },
+      h('input', {
+        key: 'md-label-input',
+        type: 'text',
+        className: 'dsm-doubao-signin-input',
+        style: { textAlign: 'left' },
+        placeholder: '可选备注名（如 Meta主号）',
+        value: museDirectLabel,
+        onChange: e => setMuseDirectLabel(e.target.value),
+      }),
+      h('input', {
+        key: 'md-key-input',
+        type: 'password',
+        className: 'dsm-doubao-signin-input',
+        style: { textAlign: 'left' },
+        placeholder: '或直接粘贴 LLM|... Model API Key（来自 muse login 或 dev.meta.ai）',
+        value: museDirectKey,
+        onChange: e => setMuseDirectKey(e.target.value),
+      }),
+      h('div', { className: 'dsm-doubao-signin-bar' },
+        button('md-key-save', museDirectBusy ? '校验并保存中…' : '保存并测试直连密钥', importMuseDirectKeyAction, 'outline', museDirectBusy))))
+    if (museDirectNotice) {
+      items.push(h('p', { key: 'md-notice', className: 'dsm-doubao-signin-note' }, museDirectNotice))
+    }
+    if (museDirectAccounts.length) {
+      for (const acc of museDirectAccounts) {
+        items.push(h('div', { key: `md-acc-${acc.id}`, className: 'dsm-doubao-signin-wcard' },
+          h('div', { className: 'dsm-doubao-signin-bar' },
+            h('span', { className: `dsm-doubao-signin-badge${acc.ok !== false && acc.enabled ? ' dsm-doubao-signin-badge-ok' : ' dsm-doubao-signin-badge-warn'}` },
+              `${acc.label}${acc.ok === false ? ' · 异常' : acc.enabled ? ' · 直连就绪' : ' · 停用'}`),
+            acc.maskedKey ? h('span', { className: 'dsm-doubao-signin-note' }, acc.maskedKey) : null,
+            acc.subscriptionTier ? h('span', { className: 'dsm-doubao-signin-badge' }, acc.subscriptionTier) : null,
+            acc.modelsCount ? h('span', { className: 'dsm-doubao-signin-badge' }, `${acc.modelsCount} 模型`) : null,
+            h('div', { className: 'dsm-doubao-signin-bar-actions' },
+              button(`md-test-${acc.id}`, '测试连通', () => runMuseAccountAction('directTest', acc.id), 'outline', museLoading),
+              acc.authMethod !== 'env'
+                ? button(`md-tog-${acc.id}`, acc.enabled ? '停用' : '启用', () => runMuseAccountAction('directToggle', acc.id, { enabled: !acc.enabled }), 'outline', museLoading)
+                : null,
+              acc.authMethod !== 'env'
+                ? button(`md-del-${acc.id}`, '删除', () => runMuseAccountAction('directDelete', acc.id), 'outline', museLoading)
+                : null)),
+          acc.note ? h('p', { className: 'dsm-doubao-signin-hint' }, acc.note) : null))
+      }
+    }
+    return items.filter(Boolean)
+  })())))
+  musePanel.push(group('g-muse-login', `${t('group.museLogin')}（网页通道：生视频 / 备用生图）`, h('div', { key: 'muse-login-box', className: 'dsm-doubao-signin-box' }, ...(() => {
     const items = []
     items.push(h('div', { key: 'muse-login-bar', className: 'dsm-doubao-signin-bar' },
       museBusy
@@ -1441,6 +1642,7 @@ function Doubaocard(props) {
     rows.push(h('div', { key: 'muse-pool-bar', className: 'dsm-doubao-signin-bar' },
       h('span', { className: 'dsm-doubao-signin-badge dsm-doubao-signin-badge-ok' }, `可用账号 ${museStatus?.usableCount ?? 0} / ${museAccounts.length}`),
       h('div', { className: 'dsm-doubao-signin-bar-actions' },
+        button('muse-clean-all', museLoading ? t('action.checking') : '一键清理副对话', () => runMuseAccountAction('cleanupThreadsAll'), 'outline', museLoading || museAccounts.length === 0),
         button('muse-ka-all', museLoading ? t('action.checking') : '全部 48h 续签保活', () => runMuseAccountAction('keepaliveAll'), 'outline', museLoading || museAccounts.length === 0))))
     if (!museAccounts.length) {
       rows.push(h('p', { key: 'muse-pool-empty', className: 'dsm-doubao-signin-hint' }, '暂无 Muse 账号；请点击上方「打开浏览器登录 Muse」或粘贴 Cookie 导入。'))
@@ -1454,6 +1656,7 @@ function Doubaocard(props) {
             expHours !== null ? h('span', { className: 'dsm-doubao-signin-note' }, `约 ${expHours}h 后到期${acc.expiresEstimated ? '(估)' : ''}`) : null,
             acc.vmState ? h('span', { className: 'dsm-doubao-signin-badge' }, `VM:${acc.vmState}`) : null,
             h('div', { className: 'dsm-doubao-signin-bar-actions' },
+              button(`muse-clean-${acc.id}`, '清理副对话', () => runMuseAccountAction('cleanupThreads', acc.id), 'outline', museLoading),
               button(`muse-ka-${acc.id}`, '续签保活', () => runMuseAccountAction('keepalive', acc.id), 'outline', museLoading),
               button(`muse-tog-${acc.id}`, acc.enabled ? '停用' : '启用', () => runMuseAccountAction('toggle', acc.id, { enabled: !acc.enabled }), 'outline', museLoading),
               button(`muse-del-${acc.id}`, '删除', () => runMuseAccountAction('delete', acc.id), 'outline', museLoading))),
@@ -1464,11 +1667,15 @@ function Doubaocard(props) {
   })()))
 
   musePanel.push(group('g-muse-usage', t('group.museUsage'), h('div', { key: 'muse-usage-box', className: 'dsm-doubao-signin-box' },
-    copyRow('muse-img-model', '1. 生图模型名（DSH 选择器 / 工具 doubao_image / 网关 /v1/images/generations）', 'muse-image'),
-    copyRow('muse-vid-model', '2. 生视频模型名（DSH 选择器 / 工具 doubao_video / 网关 /v1/videos）', 'muse-video'),
-    copyRow('muse-chat-model', '3. 文本对话模型名（DSH 选择器 / /v1/chat/completions）', 'muse-spark'),
+    copyRow('muse-direct-spark-c', '1. 纯模型直连（免费/贡献档 · 零对话框 · 推荐）', 'muse-spark-1.3-contributor'),
+    copyRow('muse-direct-spark', '2. 纯模型直连（旗舰推理/编程 · 1M 上下文）', 'muse-spark-1.3'),
+    copyRow('muse-direct-wonder', '3. 纯模型直连（长程软件工程旗舰）', 'muse-wonder-1.0'),
+    copyRow('muse-direct-ember', '4. 纯模型直连（高速轻量执行）', 'muse-ember-1.0'),
+    copyRow('muse-chat-model', '5. 通用对话别名（有直连凭据自动直连，零对话框）', 'muse-spark'),
+    copyRow('muse-img-model', '6. 生图模型（有直连凭据优先 muse-image-1.0 无痕直出）', 'muse-image'),
+    copyRow('muse-vid-model', '7. 生视频模型（网页无痕通道，落盘后自动清理副对话）', 'muse-video'),
     h('p', { key: 'muse-usage-hint', className: 'dsm-doubao-signin-hint' },
-      '生成的 Muse 图片与 MP4 视频会自动落盘到 ~/.dsh/doubao-signin/media，可在「创作」画廊查看并通过本地网关 GET /v1/media/<文件名> 访问。'))))
+      '配置上方 OAuth 直连或 LLM|... 密钥后，对话/编程/工具调用全部直连 https://api.meta.ai/v1，彻底无对话框、无 VM 延迟；网页通道仅用于生视频或备用生图，且默认自动清理副对话。'))))
 
   const modelPanel = []
   modelPanel.push(group(
@@ -1490,6 +1697,8 @@ function Doubaocard(props) {
     (() => {
       const items = []
       items.push(h('p', { key: 'catalog-desc', className: 'dsm-doubao-signin-hint' }, t('catalog.desc')))
+      items.push(h('p', { key: 'catalog-ctx-note', className: 'dsm-doubao-signin-hint' },
+        '各模型真实上下文上限：豆包对话面 128K · 豆包 2.1 系列 256K · 豆包工作面外部模型 300K（服务端硬上限）· Muse OAuth 直连模型 1M。可在「网关」页自定义档位。'))
       items.push(h('div', { key: 'catalog-table', className: 'dsm-doubao-signin-table' },
         h('div', { key: 'th', className: 'dsm-doubao-signin-table-row' },
           h('span', { key: 'n', className: 'dsm-doubao-signin-table-name' }, t('catalog.col.name')),

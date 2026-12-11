@@ -11,7 +11,14 @@ import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
 import tls from 'node:tls'
-import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib'
+import {
+  brotliDecompressSync,
+  createBrotliDecompress,
+  createGunzip,
+  createInflate,
+  gunzipSync,
+  inflateSync,
+} from 'node:zlib'
 
 let cachedCa
 let winProxyCache = { at: 0, info: null }
@@ -615,6 +622,125 @@ export async function museRequest(targetUrl, opts = {}) {
         }
       })
       res.on('error', finishErr)
+    })
+
+    req.on('error', finishErr)
+    if (body !== undefined && body !== null) {
+      req.write(typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body))
+    }
+    req.end()
+  }))
+}
+
+/**
+ * 发起支持代理与系统 CA 的流式 HTTP(S) 请求（首包响应头到达即 resolve，适合 SSE 逐字流式反代）。
+ * @param {string} targetUrl - 请求 URL。
+ * @param {object} [opts] - `{ method, headers, body, proxy, timeoutMs, signal }`。
+ * @returns {Promise<{ status: number, headers: object, stream: import('node:stream').Readable, close: () => void }>} 流式响应对象。
+ */
+export async function museRequestStream(targetUrl, opts = {}) {
+  const {
+    method = 'POST',
+    headers = {},
+    body,
+    proxy = '',
+    timeoutMs = 30_000,
+    signal,
+  } = opts
+
+  return await withProxyFallback(targetUrl, proxy, timeoutMs, proxyUrl => new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(makeAbortError(signal))
+      return
+    }
+    const u = new URL(targetUrl)
+    const isTls = u.protocol === 'https:'
+    const port = Number(u.port || (isTls ? 443 : 80))
+    const mod = isTls ? https : http
+
+    let socket = null
+    let settled = false
+    const timer = setTimeout(() => finishErr(new Error(`HTTP 响应头超时: ${method} ${u.pathname}`)), timeoutMs)
+    const onAbortBeforeRes = () => finishErr(makeAbortError(signal))
+    signal?.addEventListener('abort', onAbortBeforeRes, { once: true })
+
+    function cleanupWait() {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbortBeforeRes)
+    }
+    function finishErr(err) {
+      if (settled) return
+      settled = true
+      cleanupWait()
+      try { req.destroy() } catch { /* ignore */ }
+      if (socket && !socket.destroyed) {
+        try { socket.destroy() } catch { /* ignore */ }
+      }
+      reject(err)
+    }
+
+    const reqHeaders = { 'accept-encoding': 'identity', ...headers }
+    const req = mod.request({
+      hostname: u.hostname,
+      port,
+      path: `${u.pathname}${u.search}`,
+      method: method.toUpperCase(),
+      headers: reqHeaders,
+      createConnection: (_reqOpts, onConn) => {
+        connectSocket({
+          host: u.hostname,
+          port,
+          useTls: isTls,
+          proxyUrl,
+          servername: u.hostname,
+          timeoutMs,
+          signal,
+        })
+          .then(sock => {
+            socket = sock
+            onConn(null, sock)
+          })
+          .catch(err => onConn(err))
+      },
+    }, res => {
+      if (settled) return
+      settled = true
+      cleanupWait()
+
+      const enc = String(res.headers['content-encoding'] ?? '').trim().toLowerCase()
+      let outStream = res
+      if (enc === 'gzip' || enc === 'x-gzip') outStream = res.pipe(createGunzip())
+      else if (enc === 'deflate') outStream = res.pipe(createInflate())
+      else if (enc === 'br') outStream = res.pipe(createBrotliDecompress())
+
+      const close = () => {
+        try { req.destroy() } catch { /* ignore */ }
+        try { res.destroy() } catch { /* ignore */ }
+        if (outStream !== res) {
+          try { outStream.destroy() } catch { /* ignore */ }
+        }
+        if (socket && !socket.destroyed) {
+          try { socket.destroy() } catch { /* ignore */ }
+        }
+      }
+      if (signal) {
+        if (signal.aborted) close()
+        else signal.addEventListener('abort', close, { once: true })
+      }
+
+      const headerGet = name => {
+        const val = res.headers[String(name).toLowerCase()]
+        return Array.isArray(val) ? val.join(', ') : (val ?? null)
+      }
+      resolve({
+        status: res.statusCode ?? 0,
+        headers: {
+          ...res.headers,
+          get: headerGet,
+        },
+        stream: outStream,
+        close,
+      })
     })
 
     req.on('error', finishErr)

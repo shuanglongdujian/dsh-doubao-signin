@@ -1,75 +1,79 @@
 <div align="center">
 
-<img src="icon.svg" alt="dsh-doubao-signin" width="76" height="76" />
+<img src="icon.png" alt="dsh-doubao-signin" width="84" height="84" />
 
 # dsh-doubao-signin
 
-**把豆包全家桶变成你的免费 AI 算力中台 —— 零 API Key · 零第三方依赖 · 100% 源码透明可审计**
+**在 DeepSeek Harness 里用豆包对话、识图和创作，也可以单独启动本机控制台。**
 
-[![Release](https://img.shields.io/badge/release-v1.6.0-5686fe.svg)](CHANGELOG.md)
+[快速开始](#快速开始) · [界面预览](#-界面预览) · [接入其他客户端](docs/integrations.md) · [版本下载](https://github.com/shuanglongdujian/dsh-doubao-signin/releases) · [English](README.en.md)
+
 [![CI](https://github.com/shuanglongdujian/dsh-doubao-signin/actions/workflows/ci.yml/badge.svg)](https://github.com/shuanglongdujian/dsh-doubao-signin/actions/workflows/ci.yml)
-[![Node.js >= 22.19](https://img.shields.io/badge/node-%3E%3D22.19.0-brightgreen.svg)](https://nodejs.org/)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-blue.svg)](package.json)
-[![Tests](https://img.shields.io/badge/tests-417%20passing-22a06b.svg)](test/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
-
-[核心卖点](#-为什么选它6-大核心亮点) · [界面预览](#-界面预览) · [30 秒安装](#-30-秒极速安装) · [能力分层](#-能力分层主力核心-vs-可选扩展) · [生态接入](#-外部客户端与-apimcp-接入) · [安全边界](SECURITY.md) · [English](README.en.md) · [更新日志](CHANGELOG.md)
 
 </div>
 
----
+在 DSH 的模型选择器里选 `doubao-smart` 就可以发起对话。也可以打开本机控制台，用「豆包之眼」提取截图里的文字，或生成图片和视频。设置页里的额度看板能查看账号余量，遇到问题可以先跑「体检」。
 
-将 **豆包（15 对话/工作模型 · `doubao-smart` 智能省流 · 豆包之眼 8 模式免费识图 · Seedream 无水印生图与 8 套风格预设 · Seedance 无水印生视频 · 隐身每日/全号批量签到与里程碑领奖 · 7 天到期额度提醒）** 封装为轻量克制的 **[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）原生插件**，并按需扩展 **OpenAI / Anthropic / MCP 开放网关、`/ui` 独立控制台、Muse / GPT 第三引擎与零依赖 ComfyUI 节点**。
+> 豆包功能使用你自己的账号。模型可用性和额度取决于账号与上游服务。插件在本机保存登录凭据，模型请求会发送给上游。详见 [数据与安全说明](SECURITY.md)。
 
-> [!IMPORTANT]
-> **开源透明与合规声明**
-> - **100% 纯明文开源**：所有服务端、协议适配与前端源码（`src/`、`client/src/`、`scripts/`）均完全公开、零混淆、零远程遥测；你的 Cookie / 设备指纹仅保存在本机 `~/.dsh/doubao-signin/`（Windows DPAPI / `0600` 权限隔离），详见 [SECURITY.md](SECURITY.md)。
-> - **仅限学习研究**：本项目遵循 MIT 协议，仅用于个人学习、技术研究与接口兼容性探索，**严禁用于违法违规、商业转售或批量自动化滥用**；遇到人机/滑块验证时严格交由用户手动完成，不提供任何验证码绕过能力；使用风险与合规责任由使用者自行承担。
+## 快速开始
 
----
+| 你已经在用什么 | 从哪里开始 |
+| --- | --- |
+| DeepSeek Harness 桌面端 | [安装桌面插件](#安装桌面插件)，在新对话里试一条消息 |
+| 浏览器或 ComfyUI | [启动本机控制台](#启动本机控制台)，先试一次截图识字 |
 
-## 🔥 为什么选它？6 大核心亮点
+### 安装桌面插件
 
-| | |
-|---|---|
-| **🧠 `doubao-smart` 智能省流 + 硬核稳态引擎**<br/>按提问意图、上下文长度（>40K 自动切 300K 长窗）与余量自动权衡 `0x` 免费 / `0.01x` 省流 / `0.46x` 深度推理；内置**重复思考循环保护**、**续聊 `710020202` 自动新建恢复**与**取消生成 3 秒止损停流**。 | **👁 「豆包之眼」零成本 8 模式免费识图**<br/>让纯文本模型免费看图：支持通用分析、OCR 表格、UI 走查、报错 Debug、多图对比、反推提示词、保留排版翻译与结构化 JSON 提取；内置 24h **SHA-256 秒回缓存**。 |
-| **🎨 Seedream 无水印生图 + Seedance 无水印生视频**<br/>按 `/rc_gen_image/<hash>` 跨帧去重并**优先 `cgen_wm0` 无水印原图**，内置 8 套视觉风格预设；支持文生视频、双消息 I2V 与**首尾帧过渡**，自动换取无水印 MP4 直链并在聊天窗直接播放。 | **⚡ 免桌面端隐身签到 + 一键全号签到 + 到期提醒**<br/>无需安装豆包电脑版即可完成隐身每日签到、任务与 `500/2000/5000` 里程碑一键领完；多账号池支持**一键全号批量签到**、失效自动切号，并在总览与输入框胶囊高亮 **7 天内即将到期额度**。 |
-| **🩺 三端一键体检 Doctor + 本机脱敏活动日志**<br/>覆盖终端、DSH 设置页与 `/ui`，红/黄项自带一键修复与**脱敏 Issue 报告复制**；内置按北京时间归日的本机活动日志（可筛异常/一键清空，零凭据落盘）及**跟随宿主/深色/浅色**配色切换。 | **🔌 一套账号，打通全生态（零第三方依赖）**<br/>不装 DSH 也能独立运行：自带 `/ui` 控制台、OpenAI/Anthropic 网关（Cursor / Claude Code / Cherry Studio）、标准 `stdio`/HTTP MCP 与零依赖 ComfyUI 节点包。 |
+先启动过一次 [DeepSeek Harness 桌面端](https://github.com/deepseek-ai/deepseek-harness)。扫码登录需要本机的 Chrome 或 Edge 和手机抖音 App。
 
----
+1. 打开 DSH 的**插件市场**，添加以下自定义索引，搜索 `dsh-doubao-signin` 并安装。
+   ```text
+   https://raw.githubusercontent.com/shuanglongdujian/dsh-doubao-signin/main/market-index.json
+   ```
+2. 完全退出并重启 DSH。打开**设置 → 豆包 → 登录 → 扫码登录**，按照弹出的浏览器提示完成登录。
+3. 新建对话，在模型选择器里选择 `doubao-smart`，发送「请用一句话介绍你能帮我做什么」。收到正文回复就说明对话已接通。
 
-## ✨ 架构总览
+<details>
+<summary>插件市场打不开时，从本地目录安装</summary>
 
-```mermaid
-flowchart LR
-  subgraph Entry["使用入口（按需任选）"]
-    DSH["DeepSeek Harness 插件<br/>模型选择器 · 11 工具 · 胶囊 · 设置页"]
-    UI["独立 Web 控制台 /ui<br/>扫码 · 签到 · 识图 · 试跑 · AI 扩写"]
-    EXT["外部客户端<br/>Cursor · Claude Code · Cherry Studio"]
-    COMFY["ComfyUI 零依赖节点<br/>5 个云端节点 + 3 套工作流"]
-  end
+从 [GitHub Releases](https://github.com/shuanglongdujian/dsh-doubao-signin/releases) 下载所需版本的 **Source code (zip)** 并解压，或用 Git 克隆仓库。在解压或克隆后的项目根目录打开终端。
 
-  subgraph Core["主力核心（零依赖 · 默认即用）"]
-    SMART["doubao-smart 智能省流<br/>0x 免费 / 0.01x 省流 / 300K 长窗"]
-    VISION["豆包之眼 Vision (8 模式)<br/>OCR · UI · Debug · 翻译 · JSON · SHA-256 缓存"]
-    MEDIA["Seedream 生图 & Seedance 视频<br/>双消息 I2V · 首尾帧 · 无水印直链"]
-    SIGN["隐身签到 · 任务里程碑 · 多账号池<br/>优先主力 + 失效自动切号 + 日报"]
-    DOC["三端一键体检 Doctor<br/>CLI · DSH 设置页 · /ui · 脱敏报告"]
-  end
+**Windows PowerShell**
 
-  subgraph Opt["可选扩展（配置后自动解锁，默认隐藏）"]
-    MUSE["Muse 引擎<br/>muse-image / video / spark"]
-    GPT["第三生图引擎 gpt-image<br/>OpenAI 兼容 API / 本机浏览器"]
-  end
-
-  DSH --> Core
-  UI --> Core
-  EXT --> Core
-  COMFY --> Core
-  Core -. 按需解锁 .-> Opt
+```powershell
+$dshNode = "$env:USERPROFILE\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe"
+if (-not (Test-Path $dshNode)) { $dshNode = "node" }
+& $dshNode scripts/install-dsh.mjs
 ```
 
----
+**macOS / Linux**
+
+```bash
+DSH_NODE="$HOME/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node"
+[ -x "$DSH_NODE" ] || DSH_NODE="node"
+"$DSH_NODE" scripts/install-dsh.mjs
+```
+
+找不到 DSH 内置 Node 时，命令会使用系统的 Node.js，需要 22.19.0 或更新版本。看到安装完成提示后，完全退出并重启 DSH。卸载时在安装命令末尾加上 `--uninstall`。
+
+</details>
+
+### 启动本机控制台
+
+准备 Node.js 22.19.0 或更新版本，以及 Chrome 或 Edge。从 [GitHub Releases](https://github.com/shuanglongdujian/dsh-doubao-signin/releases) 下载源码 ZIP 并解压，在项目根目录运行：
+
+```bash
+npm run gateway
+```
+
+保持终端打开，访问 [本机控制台](http://127.0.0.1:8793/ui)。点击**扫码登录豆包**。准备一张只写着「今天天气很好」的测试图片，在「豆包之眼」选择 OCR 模式并上传。页面显示读出的文字就说明识图已接通。接下来可按 [接入说明](docs/integrations.md) 配置 ComfyUI 或其他客户端。
+
+**卡在哪一步？** DSH 用户可以打开**设置 → 豆包 → 体检**，控制台用户可以点击**一键体检**。提交问题时请附上插件版本、使用入口和脱敏体检结果。 [提交反馈](https://github.com/shuanglongdujian/dsh-doubao-signin/issues/new/choose)
+
+如果这个项目帮到了你，欢迎点个 Star，让更多有同样需求的人找到它。 [GitHub 仓库](https://github.com/shuanglongdujian/dsh-doubao-signin)
+
 
 ## 🖼 界面预览
 
@@ -80,58 +84,6 @@ flowchart LR
 | 本机网关（OpenAI / Anthropic / MCP）与防护设置 | 智能省流 + 生图/生视频 + 15 云端模型 |
 | :---: | :---: |
 | ![反代网关与运行设置](docs/screenshots/03-gateway-and-settings.png) | ![模型清单](docs/screenshots/04-models-catalog.png) |
-
----
-
-## 🚀 30 秒极速安装
-
-> **前置条件**：本机有 Chrome 或 Edge 即可（用于扫码登录与隐身签到），**无需安装豆包桌面客户端**；DSH 桌面端自带 Node，无需单独安装全局 Node（独立跑网关需 Node `>= 22.19.0`）。
-
-### 方式 1：一键安装到 DeepSeek Harness 桌面端（最稳 · 国内免代理）
-
-**Windows (PowerShell)：**
-```powershell
-git clone https://github.com/shuanglongdujian/dsh-doubao-signin.git
-cd dsh-doubao-signin
-$dshNode = "$env:USERPROFILE\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe"
-if (-not (Test-Path $dshNode)) { $dshNode = "node" }
-& $dshNode scripts/install-dsh.mjs
-```
-
-<details>
-<summary>macOS / Linux 一键安装与卸载命令</summary>
-
-```bash
-git clone https://github.com/shuanglongdujian/dsh-doubao-signin.git
-cd dsh-doubao-signin
-DSH_NODE="$HOME/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node"
-[ -x "$DSH_NODE" ] || DSH_NODE="node"
-"$DSH_NODE" scripts/install-dsh.mjs
-
-# 卸载：加上 --uninstall
-# 离线 .tgz 安装：加上 --source /path/to/dsh-doubao-signin.tgz
-```
-</details>
-
-安装后**完全退出并重启 DSH**：左侧设置栏会出现 **「豆包」**，先点 **「登录」→「扫码登录」**，或直接点 **「体检」** 确认所有项目绿灯即可开始使用。
-
-### 方式 2：通过 DSH 自定义插件市场索引安装
-
-打开 DSH → **插件市场** → 添加自定义索引地址（需能访问 `raw.githubusercontent.com`）：
-```text
-https://raw.githubusercontent.com/shuanglongdujian/dsh-doubao-signin/main/market-index.json
-```
-*(若遇国内网络 5 秒探活超时，直接使用方式 1 即可秒装。)*
-
-### 方式 3：不装 DSH，独立启动中台 + `/ui` 控制台
-
-```bash
-git clone https://github.com/shuanglongdujian/dsh-doubao-signin.git
-cd dsh-doubao-signin
-
-npm run setup     # 30 秒接入向导：自动体检 + 打印 Cursor/Claude Code/ComfyUI 现成配置
-npm run gateway   # 启动本机网关 http://127.0.0.1:8793（打开 /ui 即可扫码/签到/识图/生图）
-```
 
 ---
 
@@ -215,7 +167,7 @@ curl -s http://127.0.0.1:8793/mcp -H "Content-Type: application/json" -d '{"json
 
 1. **全链路明文可审计**：零混淆、零加密黑盒、零外部 npm 依赖，CI 在 Ubuntu / Windows / macOS 三平台自动跑完整单测与前端构建同步校验。
 2. **双层本机路由防护**：全部插件 HTTP 路由强制接入 DSH 宿主 `connection.requestRejection` 校验，并拒绝非回环 `Host`、跨站 `Sec-Fetch-Site: cross-site / same-site`、`Origin: null` 与跨站 `Referer`（防 DNS rebinding 与 CSRF）。
-3. **凭据零出机、日志零明文、损坏留证备份**：Cookie / 凭据仅存于 `~/.dsh/doubao-signin/`（Windows 走 DPAPI 保护），前端页面永不接触 Cookie 明文；状态文件损坏自动重命名为 `.broken-<timestamp>` 留证；本机活动日志采用白名单字段（最多 200 条 / 1 MiB）且经 `sanitizeUpstreamSnippet` 脱敏，`doctor --markdown` 自动抹除用户路径、设备 ID 与密钥。
+3. **凭据本机保存，诊断报告脱敏**。豆包登录凭据保存在 `~/.dsh/doubao-signin/`，Windows 使用 DPAPI 保护。请求豆包时，上游会收到所需的账号会话信息。状态文件损坏时自动备份到 `.broken-<timestamp>`。本机活动日志使用白名单字段并脱敏，最多保留 200 条或 1 MiB。
 4. **上传魔数与体积硬上限**：参考图与识图输入强制校验文件头魔数（PNG/JPEG/WebP/GIF/BMP）与 `20 MiB` 上限，杜绝伪装扩展名读取敏感文件。
 5. **四重消费防护 + 取消止损**：支持 `dryRun` 预检、`allowSpend` / `allowVideoSpend` 开关、`minCreditsToKeep` 余额保护底线，以及用户中断生成时自动发送 3 秒限时 `break_stream_msg` 停止上游计费。
 

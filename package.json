@@ -1,6 +1,6 @@
 {
   "name": "dsh-doubao-signin",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "零 API Key 的豆包(Seedream/Seedance) + Muse 免费多模态创作算力中台（Free Media Hub）：内置 ComfyUI 云端节点、OpenAI/Anthropic/MCP 网关、多账号容灾与 DeepSeek Harness 原生插件（仅限个人学习研究，禁止违法用途，后果自负）",
   "type": "module",
   "main": "./index.js",
@@ -32,6 +32,7 @@
     "integrations/comfyui",
     "docs/integrations.md",
     "docs/screenshots",
+    "icon.png",
     "icon.svg",
     "cordis.patch.yml",
     "screenshots.json",

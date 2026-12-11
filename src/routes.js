@@ -137,6 +137,10 @@ export const MUSE_ACTION_ROUTE_PATH = '/plugins/dsh-doubao-signin/muse/accounts/
 export const MUSE_LOGIN_START_ROUTE_PATH = '/plugins/dsh-doubao-signin/muse/login/start'
 export const MUSE_LOGIN_POLL_ROUTE_PATH = '/plugins/dsh-doubao-signin/muse/login/poll'
 export const MUSE_LOGIN_CANCEL_ROUTE_PATH = '/plugins/dsh-doubao-signin/muse/login/cancel'
+/** Muse Code OAuth Device Flow 直连授权路由（类似 Qoder / WorkBuddy，签发 LLM|... 纯模型密钥，零对话框）。 */
+export const MUSE_OAUTH_START_ROUTE_PATH = '/plugins/dsh-doubao-signin/muse/oauth/start'
+export const MUSE_OAUTH_POLL_ROUTE_PATH = '/plugins/dsh-doubao-signin/muse/oauth/poll'
+export const MUSE_OAUTH_CANCEL_ROUTE_PATH = '/plugins/dsh-doubao-signin/muse/oauth/cancel'
 
 /**
  * 解析 HTTP `Range: bytes=start-end` 头。
@@ -330,6 +334,9 @@ export function registerQuotaRoute(ctx, {
   startMuseLogin,
   pollMuseLogin,
   cancelMuseLogin,
+  startMuseOAuth,
+  pollMuseOAuth,
+  cancelMuseOAuth,
   analyzeVisionRoute,
   webServer,
   log = {},
@@ -1230,6 +1237,50 @@ export function registerQuotaRoute(ctx, {
           if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
           try {
             await cancelMuseLogin?.()
+            json(res, 200, { ok: true, phase: 'idle' })
+          } catch (error) {
+            json(res, 500, { ok: false, phase: 'error', message: error.message })
+          }
+        },
+      })
+    }
+    if (typeof startMuseOAuth === 'function') {
+      route({
+        kind: 'exact',
+        path: MUSE_OAUTH_START_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            const body = await readJsonReqBody(req).catch(() => ({}))
+            const state = await startMuseOAuth(body)
+            json(res, state?.ok === false ? 400 : 200, { ok: state?.ok !== false, ...(state ?? {}) })
+          } catch (error) {
+            json(res, 500, { ok: false, phase: 'error', message: error.message })
+          }
+        },
+      })
+      route({
+        kind: 'exact',
+        path: MUSE_OAUTH_POLL_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'GET') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            json(res, 200, { ok: true, ...(await pollMuseOAuth?.() ?? { phase: 'idle' }) })
+          } catch (error) {
+            json(res, 500, { ok: false, phase: 'error', message: error.message })
+          }
+        },
+      })
+      route({
+        kind: 'exact',
+        path: MUSE_OAUTH_CANCEL_ROUTE_PATH,
+        handler: async (req, res) => {
+          if (!passLoopback(req, res)) return
+          if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
+          try {
+            await cancelMuseOAuth?.()
             json(res, 200, { ok: true, phase: 'idle' })
           } catch (error) {
             json(res, 500, { ok: false, phase: 'error', message: error.message })

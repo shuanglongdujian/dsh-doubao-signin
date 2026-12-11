@@ -27,6 +27,7 @@ import { CdpClient, listTargets } from './checkin.js'
 import { cleanForWire } from './hardening.js'
 import { findBrowser } from './login.js'
 import { defaultMediaDir, detectMediaExtension } from './media.js'
+import { createMuseDirectClient, isMuseDirectOnlyModel } from './muse-direct.js'
 import { createMuseHatchClient } from './muse-hatch.js'
 import {
   MUSE_ESSENTIAL_COOKIES,
@@ -428,7 +429,15 @@ export function createMuseEngine(opts = {}) {
     chatTimeoutMs = 240_000,
     loginWaitMs = 90_000,
     transport = process.env.MUSE_TRANSPORT ?? 'hatch',
+    ephemeral = true,
+    directStore,
+    directClient: injectedDirectClient,
   } = opts
+
+  const directClient = injectedDirectClient ?? createMuseDirectClient({
+    store: directStore,
+    mediaOutputDir,
+  })
 
   const hatchClient = createMuseHatchClient({
     store,
@@ -436,6 +445,7 @@ export function createMuseEngine(opts = {}) {
     imageTimeoutMs,
     videoTimeoutMs,
     chatTimeoutMs,
+    ephemeral: ephemeral !== false,
   })
 
   let proc = null
@@ -1007,7 +1017,25 @@ export function createMuseEngine(opts = {}) {
      * @param {object} params - 生成参数。
      * @returns {Promise<object>} `{ ok, kind, localPath, url, bytes, ext, mime, via, items, localPaths, urls, summary }`。
      */
-    generateMedia(params = {}) {
+    async generateMedia(params = {}) {
+      const expect = params.kind === 'video' ? 'video' : 'image'
+      const hasRef = Boolean(params.referenceImage || params.referenceImages?.length)
+      // 无参考图生图时优先走 Meta Model API 纯无状态直连（muse-image-1.0，零对话框）
+      if (expect === 'image' && !hasRef && directClient?.isReady?.()) {
+        try {
+          return await directClient.generateImage({
+            prompt: params.prompt,
+            size: params.size,
+            outputDir: params.outputDir,
+            signal: params.signal,
+            timeoutMs: params.timeoutMs,
+          })
+        } catch (err) {
+          // 若当前 OAuth 订阅档位暂不支持 muse-image-1.0，且配置了 muse.ai 网页号，自动平滑降级到 Hatch 通道
+          const hasWebAcc = Boolean(store?.listAccounts?.().some(a => a.enabled && a.essentialOk))
+          if (!hasWebAcc) throw err
+        }
+      }
       if (transport !== 'cdp') {
         const {
           kind = 'image',
@@ -1040,6 +1068,7 @@ export function createMuseEngine(opts = {}) {
           onProgress,
           signal,
           timeoutMs,
+          ...(params.ephemeral !== undefined ? { ephemeral: params.ephemeral !== false } : {}),
         })
       }
       return runExclusive(() => runWithFailover(async acc => {
@@ -1205,6 +1234,15 @@ export function createMuseEngine(opts = {}) {
           throw new Error(`Muse 期望生成视频，但取回产物为图片 (.${ext})，已拦截交付`)
         }
 
+        const useEphemeral = params.ephemeral !== undefined ? params.ephemeral !== false : ephemeral !== false
+        if (useEphemeral) {
+          const curPath = await page.evaluate('window.location.pathname || ""', 3000).catch(() => '')
+          const m = typeof curPath === 'string' ? curPath.match(/^\/thread\/([0-9a-f-]{16,})/i) : null
+          if (m?.[1]) {
+            await hatchClient.cleanupAccountSession(acc.id, m[1]).catch(() => {})
+          }
+        }
+
         const fileUrl = `file://${localPath.replace(/\\/g, '/')}`
         const item = {
           kind: expect,
@@ -1235,8 +1273,41 @@ export function createMuseEngine(opts = {}) {
      * Muse Spark 流式文本对话（用于 DSH 选择器或 OpenAI/Anthropic 网关的 `muse-spark`）。
      * @param {object} opts - `{ messages, system, signal, timeoutMs }`。
      */
-    async *streamChat({ messages = [], signal, timeoutMs } = {}) {
-      // 彻底忽略宿主 system / developer / 人格预设与 <system-reminder>，只把用户的真实对话发给 Muse
+    async *streamChat({
+      model,
+      messages = [],
+      system = '',
+      tools,
+      toolChoice,
+      reasoningEffort,
+      maxTokens,
+      temperature,
+      topP,
+      signal,
+      timeoutMs,
+      ephemeral: callEphemeral,
+    } = {}) {
+      // 优先走 Meta Model API 纯无状态直连（https://api.meta.ai/v1，零对话框 + 原生工具调用 + 思考链）
+      if (directClient?.isReady?.()) {
+        yield* directClient.streamChat({
+          model: model || 'muse-spark',
+          messages,
+          system,
+          tools,
+          toolChoice,
+          reasoningEffort,
+          maxTokens,
+          temperature,
+          topP,
+          signal,
+          timeoutMs,
+        })
+        return
+      }
+      if (isMuseDirectOnlyModel(model)) {
+        throw new Error(`模型 ${model} 需要 Muse 纯模型直连凭据（零对话框）。请在 DSH 设置页 ->「Muse 引擎」点击「OAuth 一键授权直连」或填入 LLM|... 密钥。`)
+      }
+      // 降级：未配置直连密钥时走 muse.ai Hatch 无痕通道（彻底剥离宿主 system / 人格预设）
       const promptParts = []
       const attachments = []
       for (const m of messages) {
@@ -1264,7 +1335,13 @@ export function createMuseEngine(opts = {}) {
       }
       const prompt = promptParts.join('\n\n').trim() || '你好'
       if (transport !== 'cdp') {
-        yield* hatchClient.streamChat({ prompt, attachments, signal, timeoutMs })
+        yield* hatchClient.streamChat({
+          prompt,
+          attachments,
+          signal,
+          timeoutMs,
+          ...(callEphemeral !== undefined ? { ephemeral: callEphemeral !== false } : {}),
+        })
         return
       }
 
@@ -1311,6 +1388,14 @@ export function createMuseEngine(opts = {}) {
           }
         }
         await syncCookiesBack(acc.id)
+        const useEphemeral = callEphemeral !== undefined ? callEphemeral !== false : ephemeral !== false
+        if (useEphemeral) {
+          const curPath = await page.evaluate('window.location.pathname || ""', 3000).catch(() => '')
+          const m = typeof curPath === 'string' ? curPath.match(/^\/thread\/([0-9a-f-]{16,})/i) : null
+          if (m?.[1]) {
+            await hatchClient.cleanupAccountSession(acc.id, m[1]).catch(() => {})
+          }
+        }
         streamResult = collected.join('')
       }))
 
@@ -1320,10 +1405,42 @@ export function createMuseEngine(opts = {}) {
 
     async chatOnce(opts) {
       let text = ''
+      let thinking = ''
+      let toolCalls = []
+      let usage = null
       for await (const chunk of this.streamChat(opts)) {
         if (chunk.type === 'text' && chunk.text) text += chunk.text
+        else if (chunk.type === 'think' && chunk.text) thinking += chunk.text
+        else if (chunk.type === 'tool-calls' && Array.isArray(chunk.calls)) toolCalls = toolCalls.concat(chunk.calls)
+        else if (chunk.type === 'meta' && chunk.usage) usage = chunk.usage
       }
-      return { text, model: 'muse-spark', media: [], notes: [] }
+      return {
+        text,
+        thinking,
+        toolCalls,
+        usage,
+        model: opts?.model || 'muse-spark',
+        media: [],
+        notes: [],
+      }
+    },
+
+    directClient,
+
+    isDirectReady() {
+      return Boolean(directClient?.isReady?.())
+    },
+
+    isAnyReady() {
+      return Boolean(directClient?.isReady?.() || store?.listAccounts?.().some(a => a.enabled && a.essentialOk))
+    },
+
+    listDirectModels(listOpts) {
+      return directClient.listModels(listOpts)
+    },
+
+    cleanupAccountThreads(accountId, cleanupOpts) {
+      return hatchClient.cleanupAccountThreads(accountId, cleanupOpts)
     },
 
     async close() {
