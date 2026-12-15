@@ -220,7 +220,7 @@ export function renderHubDashboardHtml({ version = '1.6.3', port = 8793, authReq
     const escHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
     const safeMediaSrc = u => {
       const s = String(u ?? '').trim()
-      if (/^(?:https?:\/\/|\/v1\/media\/|data:image\/[a-z0-9.+-]+;base64,)/i.test(s)) return s
+      if (/^(?:https?:\\/\\/|\\/v1\\/media\\/|data:image\\/[a-z0-9.+-]+;base64,)/i.test(s)) return s
       return ''
     }
     let apiKey = sessionStorage.getItem('doubao_hub_key') || ''
