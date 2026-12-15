@@ -275,7 +275,14 @@ test('registerQuotaRoute：扫码 start → poll → cancel 全链路', async ()
   const cancel = h.registered.find(r => r.path.endsWith('/login/cancel')).handler
 
   let res = h.makeRes()
-  await start(h.makeReq('POST', { host: 'localhost:1' }), res)
+  const req = h.makeReq('POST', { host: 'localhost:1' })
+  req[Symbol.asyncIterator] = async function* () { yield Buffer.from('{') }
+  await start(req, res)
+  assert.equal(res.statusCode, 400)
+  assert.equal(phase, 'idle')
+  res = h.makeRes()
+  req[Symbol.asyncIterator] = async function* () {}
+  await start(req, res)
   assert.equal(res.statusCode, 200)
   assert.equal(res.body.phase, 'waiting')
 

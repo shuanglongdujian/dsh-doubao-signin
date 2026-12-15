@@ -418,9 +418,10 @@ window.__ModuleLoader__.load({
         'group.login': '浏览器扫码登录（可脱离桌面端）',
         'group.accounts': '多账号池与轮换管理（失效自动切号）',
         'accounts.refresh': '刷新账号池',
-        'accounts.empty': '当前尚无多账号池记录；上方填写标签（如「主号」「备用1」）后点击「扫码登录」即可独立入池，凭据失效时自动轮换。',
-        'accounts.labelPlaceholder': '可选：输入账号标签（如 主号 / 备用1），留空则覆盖默认登录态',
+        'accounts.empty': '扫码登录后，账号会出现在这里。可继续扫码添加其他账号。',
+        'accounts.labelPlaceholder': '账号备注（选填），留空自动命名',
         'accounts.prefer': '设为优先',
+        'accounts.enablePrimary': '启用并设为优先',
         'accounts.preferred': '优先主力',
         'accounts.enable': '启用',
         'accounts.disable': '停用',
@@ -448,7 +449,7 @@ window.__ModuleLoader__.load({
         'action.saved': '已保存',
         'hint.saveUnsaved': '有未保存的更改',
         'hint.credits': '每 30 秒自动刷新；读取失败会明确提示，不会静默显示 0。',
-        'hint.login': '扫码后 Cookie 与网页指纹保存在本机 ~/.dsh/doubao-signin/，可脱离豆包桌面客户端直接生图/对话/生视频。',
+        'hint.login': '换号时请用另一个账号扫码。重复扫描同一账号会更新登录状态，原备注和优先设置会保留。',
         'hint.checkin': '优先使用隐身无头浏览器（零 JS 注入 + 对齐 Chromium Client Hints + 官方 bdms.js 真签名）免豆包桌面客户端直接签到；若本机装有桌面端也保留 CDP 兜底，并带每日防猛点保护。',
         'hint.gateway': '支持 Cursor、Cherry Studio、Cline、Roo Code、Claude Code 等外部软件接入（含 /v1/chat/completions、/v1/messages、/v1/images/generations、/v1/videos 与 /v1/vision/analyze）。',
         'gw.openai': 'OpenAI 兼容地址（Base URL）',
@@ -567,9 +568,10 @@ window.__ModuleLoader__.load({
         'group.login': 'Browser QR Sign-in (Client-optional)',
         'group.accounts': 'Multi-Account Pool & Auto-Failover',
         'accounts.refresh': 'Refresh pool',
-        'accounts.empty': 'No pooled accounts yet. Enter an optional label above (e.g. main / alt-1) and sign in to add isolated accounts for automatic failover.',
-        'accounts.labelPlaceholder': 'Optional label (e.g. main / alt-1); leave empty to update default login',
+        'accounts.empty': 'Sign in to see your accounts here. Scan again to add another account.',
+        'accounts.labelPlaceholder': 'Optional account name (assigned automatically if blank)',
         'accounts.prefer': 'Set primary',
+        'accounts.enablePrimary': 'Enable and set primary',
         'accounts.preferred': 'Primary',
         'accounts.enable': 'Enable',
         'accounts.disable': 'Disable',
@@ -597,7 +599,7 @@ window.__ModuleLoader__.load({
         'action.saved': 'Saved',
         'hint.saveUnsaved': 'Unsaved changes',
         'hint.credits': 'Auto-refreshes every 30s. Failed reads show unavailable instead of 0.',
-        'hint.login': 'QR credentials & web fingerprint persist in ~/.dsh/doubao-signin/, so chat/gateway/media work even without the desktop app.',
+        'hint.login': 'Scan with a different account to add it. Scanning the same account refreshes its session and keeps its name and priority.',
         'hint.checkin': 'Uses stealth headless browser (zero JS hooks + matched Chromium Client Hints + official bdms.js signature) for desktop-free check-in, with desktop CDP fallback and daily anti-spam throttling.',
         'hint.gateway': 'Connect ComfyUI, Cherry Studio, Cursor, Cline, or Claude Code (/v1/chat/completions, /v1/messages, /v1/images/generations, /v1/videos, /v1/vision/analyze, /ui).',
         'gw.openai': 'OpenAI Base URL',
@@ -671,6 +673,8 @@ window.__ModuleLoader__.load({
       const quotaRequest = react.useRef(null)
       const quotaMounted = react.useRef(false)
       const loginPollTimer = react.useRef(null)
+      const loginAttempt = react.useRef(0)
+      const accountRequest = react.useRef(0)
       const verifyPollTimer = react.useRef(null)
       const musePollTimer = react.useRef(null)
       const museOAuthPollTimer = react.useRef(null)
@@ -836,6 +840,7 @@ window.__ModuleLoader__.load({
       }
 
       const refreshAccounts = react.useCallback(async () => {
+        const request = ++accountRequest.current
         setAccountsLoading(true)
         try {
           const response = await fetch(ACCOUNTS_PATH, {
@@ -843,16 +848,18 @@ window.__ModuleLoader__.load({
             headers: { accept: 'application/json' },
           })
           const data = await response.json().catch(() => null)
-          if (quotaMounted.current && data && Array.isArray(data.accounts)) {
+          if (!response.ok || !Array.isArray(data?.accounts)) throw new Error('读取账号列表失败，请刷新重试。')
+          if (quotaMounted.current && request === accountRequest.current) {
             setAccountPool({
               accounts: data.accounts,
               enabledCount: Number(data.enabledCount ?? 0),
               totalCount: Number(data.totalCount ?? data.accounts.length),
             })
           }
-        } catch { /* ignore */ }
-        finally {
-          if (quotaMounted.current) setAccountsLoading(false)
+        } catch (error) {
+          if (quotaMounted.current && request === accountRequest.current) setAccountNotice('✗ ' + error.message)
+        } finally {
+          if (quotaMounted.current && request === accountRequest.current) setAccountsLoading(false)
         }
       }, [])
 
@@ -868,8 +875,10 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({ action, id, ...extra }),
           })
           const data = await response.json().catch(() => null)
-          if (!response.ok || data?.ok === false) throw new Error(data?.error || `HTTP ${response.status}`)
+          if (!response.ok || data?.ok !== true) throw new Error(data?.error || `HTTP ${response.status}`)
           if (quotaMounted.current) {
+            accountRequest.current++
+            setAccountsLoading(false)
             if (Array.isArray(data.accounts)) {
               setAccountPool({
                 accounts: data.accounts,
@@ -887,8 +896,7 @@ window.__ModuleLoader__.load({
                     ? '✓ 已停用该账号'
                     : '✓ 账号状态已更新',
             )
-            void refreshStatus(true)
-            void refreshPluginStatus()
+            refreshAfterAccountChange()
           }
         } catch (error) {
           if (quotaMounted.current) setAccountNotice(`✗ 操作失败：${error?.message ?? error}`)
@@ -1069,8 +1077,9 @@ window.__ModuleLoader__.load({
       }, [])
 
       const refreshTasks = react.useCallback(async () => {
-        if (tasksLoadingRef.current === true) return
-        tasksLoadingRef.current = true
+        if (tasksLoadingRef.current) return
+        const request = {}
+        tasksLoadingRef.current = request
         setTasksLoading(true)
         try {
           const response = await fetch(TASKS_PATH, {
@@ -1080,7 +1089,7 @@ window.__ModuleLoader__.load({
             signal: AbortSignal.timeout(15_000),
           })
           const data = await response.json().catch(() => null)
-          if (quotaMounted.current) {
+          if (quotaMounted.current && tasksLoadingRef.current === request) {
             setTasks(data || { ok: false, tasks: [], message: `任务面板响应异常（HTTP ${response.status}）` })
             const wf = Array.isArray(data?.tasks) ? data.tasks.find(x => x.code === 'select_work_fields') : null
             if (Array.isArray(wf?.selectedIds) && wf.selectedIds.length > 0) {
@@ -1088,10 +1097,12 @@ window.__ModuleLoader__.load({
             }
           }
         } catch {
-          if (quotaMounted.current) setTasks({ ok: false, tasks: [], message: '任务面板读取失败' })
+          if (quotaMounted.current && tasksLoadingRef.current === request) setTasks({ ok: false, tasks: [], message: '任务面板读取失败' })
         } finally {
-          tasksLoadingRef.current = false
-          if (quotaMounted.current) setTasksLoading(false)
+          if (tasksLoadingRef.current === request) {
+            tasksLoadingRef.current = false
+            if (quotaMounted.current) setTasksLoading(false)
+          }
         }
       }, [])
 
@@ -1219,32 +1230,45 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const pollLogin = async () => {
-        if (!quotaMounted.current) return
+      const refreshAfterAccountChange = () => {
+        setStatus(null)
+        setCheckinResult(null)
+        setTaskAction(null)
+        setTasks(null)
+        setSelectedFields(['office'])
+        tasksLoadingRef.current = false
+        void refreshStatus(true)
+        void refreshPluginStatus()
+        void refreshTasks()
+      }
+
+      const pollLogin = async attempt => {
+        if (!quotaMounted.current || attempt !== loginAttempt.current) return
         try {
           const response = await fetch(LOGIN_POLL_PATH, {
             credentials: 'same-origin',
             headers: { accept: 'application/json' },
           })
           const data = await response.json()
-          const phase = data?.phase ?? 'waiting'
-          if (!quotaMounted.current) return
+          if (!response.ok || !data?.phase) throw new Error(data?.message || '无法获取登录进度，请重试。')
+          const phase = data.phase
+          if (!quotaMounted.current || attempt !== loginAttempt.current) return
           setLogin({ phase, message: data?.message ?? '' })
           if (phase === 'waiting' || phase === 'starting') {
-            loginPollTimer.current = setTimeout(() => { void pollLogin() }, LOGIN_POLL_INTERVAL_MS)
+            loginPollTimer.current = setTimeout(() => { void pollLogin(attempt) }, LOGIN_POLL_INTERVAL_MS)
           } else if (phase === 'success') {
             setCircuitNotice('')
             setNewAccountLabel('')
-            void refreshStatus(true)
-            void refreshPluginStatus()
+            refreshAfterAccountChange()
             void refreshAccounts()
           }
         } catch (error) {
-          if (quotaMounted.current) setLogin({ phase: 'error', message: String(error?.message ?? error) })
+          if (quotaMounted.current && attempt === loginAttempt.current) setLogin({ phase: 'error', message: String(error?.message ?? error) })
         }
       }
 
       const startLogin = async () => {
+        const attempt = ++loginAttempt.current
         if (loginPollTimer.current !== null) clearTimeout(loginPollTimer.current)
         setLogin({ phase: 'starting', message: t('action.starting') })
         try {
@@ -1259,26 +1283,33 @@ window.__ModuleLoader__.load({
             ...(cleanLabel ? { body: JSON.stringify({ label: cleanLabel }) } : {}),
           })
           const data = await response.json()
-          setLogin({ phase: data?.phase ?? 'waiting', message: data?.message ?? '' })
-          void pollLogin()
+          if (!quotaMounted.current || attempt !== loginAttempt.current) return
+          if (!response.ok || data?.ok === false || !data?.phase) throw new Error(data?.message || '启动登录失败，请重试。')
+          setLogin({ phase: data.phase, message: data.message ?? '' })
+          void pollLogin(attempt)
         } catch (error) {
-          setLogin({ phase: 'error', message: String(error?.message ?? error) })
+          if (quotaMounted.current && attempt === loginAttempt.current) setLogin({ phase: 'error', message: String(error?.message ?? error) })
         }
       }
 
       const cancelLogin = async () => {
+        const attempt = ++loginAttempt.current
         if (loginPollTimer.current !== null) {
           clearTimeout(loginPollTimer.current)
           loginPollTimer.current = null
         }
-        setLogin({ phase: 'idle' })
+        setLogin({ phase: 'waiting', message: '正在关闭扫码窗口…' })
         try {
-          await fetch(LOGIN_CANCEL_PATH, {
+          const response = await fetch(LOGIN_CANCEL_PATH, {
             method: 'POST',
             credentials: 'same-origin',
             headers: { accept: 'application/json' },
           })
-        } catch { /* 取消失败不影响后续 */ }
+          if (!response.ok) throw new Error('取消扫码失败，请重试。')
+          if (quotaMounted.current && attempt === loginAttempt.current) setLogin({ phase: 'idle' })
+        } catch (error) {
+          if (quotaMounted.current && attempt === loginAttempt.current) setLogin({ phase: 'waiting', message: error.message })
+        }
       }
 
       const pollVerify = async () => {
@@ -1993,7 +2024,7 @@ window.__ModuleLoader__.load({
             onChange: e => setNewAccountLabel(e.target.value),
           }))
           items.push(h('div', { key: 'login-more-bar', className: 'dsm-doubao-signin-bar' },
-            button('login-add-more', newAccountLabel.trim() ? `继续扫码加入（${newAccountLabel.trim()}）` : '继续扫码添加 / 重登账号', startLogin, 'outline')))
+            button('login-add-more', newAccountLabel.trim() ? `继续扫码加入（${newAccountLabel.trim()}）` : '扫码添加另一个账号', startLogin, 'outline')))
         } else {
           items.push(h('p', { key: 'login-err', className: 'dsm-doubao-signin-error' }, login?.message ?? t('unavailable')))
           items.push(h('input', {
@@ -2045,8 +2076,8 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'dsm-doubao-signin-kv-copy' },
                   h('span', { className: 'dsm-doubao-signin-table-name' },
                     acct.label || acct.id,
-                    acct.preferred ? h('span', { className: 'dsm-doubao-signin-badge dsm-doubao-signin-badge-ok' }, t('accounts.preferred')) : null,
-                    h('span', { className: 'dsm-doubao-signin-table-name-id' }, acct.id)),
+                    acct.selected ? h('span', { className: 'dsm-doubao-signin-badge dsm-doubao-signin-badge-ok' }, acct.preferred ? t('accounts.preferred') : '当前选用') : null,
+                    !acct.enabled ? h('span', { className: 'dsm-doubao-signin-badge' }, '已停用') : null),
                   h('span', { className: hasErr ? 'dsm-doubao-signin-error' : 'dsm-doubao-signin-hint' },
                     hasErr
                       ? `异常：${acct.disabledReason || acct.lastError}`
@@ -2055,12 +2086,13 @@ window.__ModuleLoader__.load({
                           acct.hasCookie ? 'Cookie 就绪' : '缺少 Cookie',
                         ].join(' · '))),
                 h('div', { className: 'dsm-doubao-signin-task-actions' },
-                  !acct.preferred && acct.enabled
-                    ? button('acct-prefer-' + acct.id, t('accounts.prefer'), () => runAccountAction('prefer', acct.id), 'outline', Boolean(accountBusy))
+                  (!acct.preferred || !acct.enabled) && acct.hasCookie
+                    ? button('acct-prefer-' + acct.id, t(acct.enabled ? 'accounts.prefer' : 'accounts.enablePrimary'), () => runAccountAction('prefer', acct.id), 'outline', Boolean(accountBusy))
                     : null,
-                  hasErr
+                  hasErr && acct.enabled
                     ? button('acct-reset-' + acct.id, t('accounts.resetErr'), () => runAccountAction('reset_errors', acct.id), 'primary', Boolean(accountBusy))
-                    : button('acct-toggle-' + acct.id, acct.enabled ? t('accounts.disable') : t('accounts.enable'), () => runAccountAction(acct.enabled ? 'disable' : 'enable', acct.id), 'outline', Boolean(accountBusy)),
+                    : null,
+                  button('acct-toggle-' + acct.id, acct.enabled ? t('accounts.disable') : t('accounts.enable'), () => runAccountAction(acct.enabled ? 'disable' : 'enable', acct.id), 'outline', Boolean(accountBusy)),
                   button(
                     'acct-del-' + acct.id,
                     isDelConfirm ? t('accounts.confirmDelete') : t('accounts.delete'),

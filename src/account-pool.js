@@ -15,12 +15,20 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { cookieHeaderOf, sessionReadiness } from './login.js'
-import { sealCredentialPayload, unsealCredentialPayload } from './dpapi.js'
+import { randomUUID } from 'node:crypto'
+import {
+  accountCredentialsPath, accountStateDir, browserProfileDir, clearCredentials, cookieHeaderOf, credentialsPath,
+  loadCredentials, loginWithBrowser, readAccountCookies, saveCredentials, sessionReadiness,
+} from './login.js'
 import { readJsonSafeWithBackup } from './hardening.js'
 
 /** 账号池文档版本。 */
 export const POOL_SCHEMA = 'doubao-signin/accounts/v1'
+export const SAVED_ACCOUNT_ID = '@saved'
+
+function userId(cookies) {
+  return cookies?.find(c => c?.name === 'uid_tt')?.value
+}
 
 /**
  * 账号池目录（每个账号一个子目录：credentials.json + browser-profile/）。
@@ -37,8 +45,17 @@ export function poolDir() {
 export function loadPool() {
   const p = path.join(poolDir(), 'pool.json')
   const { value: parsed } = readJsonSafeWithBackup(p, null)
-  if (!Array.isArray(parsed?.accounts)) return { schema: POOL_SCHEMA, accounts: [] }
-  return parsed
+  const pool = Array.isArray(parsed?.accounts) ? parsed : { schema: POOL_SCHEMA, accounts: [] }
+  // 单号版的凭据仍在原处，管理列表只挂载一条引用。旧号池已有账号时保留原来的使用顺序。
+  const saved = loadCredentials()
+  const uid = userId(saved?.cookies)
+  if (uid && !pool.accounts.some(a => userId(readAccountCookies(a.dir)) === uid)) {
+    pool.accounts.push({
+      label: '默认账号', addedAt: saved.savedAt, enabled: !pool.accounts.length,
+      ...pool.savedAccount, id: SAVED_ACCOUNT_ID, dir: null,
+    })
+  }
+  return pool
 }
 
 /**
@@ -50,7 +67,15 @@ export function savePool(pool) {
   const dir = poolDir()
   fs.mkdirSync(dir, { recursive: true })
   const p = path.join(dir, 'pool.json')
-  fs.writeFileSync(p, JSON.stringify(pool, null, 2), 'utf8')
+  const savedAccount = pool.accounts.find(a => a.id === SAVED_ACCOUNT_ID)
+  const accounts = pool.accounts.filter(a => a.id !== SAVED_ACCOUNT_ID)
+  const temp = p + '.' + randomUUID() + '.tmp'
+  try {
+    fs.writeFileSync(temp, JSON.stringify({ ...pool, accounts, savedAccount }, null, 2), { mode: 0o600, flag: 'wx' })
+    fs.renameSync(temp, p)
+  } finally {
+    fs.rmSync(temp, { force: true })
+  }
   return p
 }
 
@@ -59,20 +84,13 @@ export function savePool(pool) {
  * @param {object} opts - 参数。
  * @param {string} opts.label - 账号标签（显示用）。
  * @param {Array<{name: string, value: string}>} opts.cookies - cookie 列表。
- * @param {string} [opts.dirName] - 该账号的独立目录名（缺省按标签生成）。
+ * @param {string} [opts.dirName] - 该账号的独立目录名，默认随机生成。
  * @returns {object} 写入的账号条目。
  */
 export function addAccount({ label, cookies, dirName }) {
   const pool = loadPool()
-  const asciiSlug = String(label ?? '').replace(/[^\w.-]+/g, '_').replace(/^_+|_+$/g, '')
-  const dir = dirName || asciiSlug || (`acct-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
-  const accountDir = path.join(poolDir(), dir)
-  fs.mkdirSync(accountDir, { recursive: true })
-  fs.writeFileSync(
-    path.join(accountDir, 'credentials.json'),
-    JSON.stringify(sealCredentialPayload({ savedAt: new Date().toISOString(), cookies }), null, 2),
-    { mode: 0o600 },
-  )
+  const dir = dirName || 'acct-' + randomUUID()
+  saveCredentials(cookies, dir)
   const entry = {
     id: dir,
     label,
@@ -90,6 +108,89 @@ export function addAccount({ label, cookies, dirName }) {
   return entry
 }
 
+/** 先用独立窗口扫码，再按实际账号去重。用户输入的标签只用于显示。 */
+export async function loginAccount(opts = {}, launch = loginWithBrowser) {
+  const label = String(opts.label ?? '').trim().slice(0, 40)
+  const useDefault = !label && !fs.existsSync(credentialsPath()) && !fs.existsSync(browserProfileDir()) && !loadPool().accounts.length
+  const accountId = useDefault ? undefined : 'acct-' + randomUUID()
+  let keepProfile = false
+  try {
+    return await launch({
+      ...opts, accountId,
+      persist(cookies) {
+        if (opts.signal?.aborted) return { ok: false, message: '已取消扫码登录。' }
+        const pool = loadPool()
+        const uid = userId(cookies)
+        if (!uid || !sessionReadiness(cookies).ok) throw new Error('登录信息不完整，请重新扫码。')
+        const existing = pool.accounts.find(a => userId(readAccountCookies(a.dir)) === uid)
+        if (existing) {
+          const file = saveCredentials(cookies, existing.dir)
+          existing.lastError = null
+          if (existing.disabledReason && existing.disabledReason !== '用户停用') {
+            existing.disabledReason = null
+            existing.enabled = true
+          }
+          savePool(pool)
+          const note = existing.enabled === false ? '该账号处于停用状态，可在列表中启用。' : ''
+          return { path: file, accountId: existing.id, message: '已更新已有账号「' + existing.label + '」的登录状态。' + note }
+        }
+        if (useDefault) {
+          if (fs.existsSync(credentialsPath())) throw new Error('默认账号已变更，请重新扫码添加。')
+          return { path: saveCredentials(cookies), accountId: SAVED_ACCOUNT_ID, message: '默认账号登录成功。' }
+        }
+        const base = label || '账号 ' + (pool.accounts.length + 1)
+        const labels = new Set(pool.accounts.map(a => a.label))
+        let name = base
+        for (let i = 2; labels.has(name); i++) name = base + ' (' + i + ')'
+        addAccount({ label: name, cookies, dirName: accountId })
+        keepProfile = true
+        return { path: accountCredentialsPath(accountId), accountId, message: '已添加账号「' + name + '」。可在账号列表中设为主力。' }
+      },
+    })
+  } finally {
+    // 只清理这次登录新建且未入池的临时目录。
+    if (accountId && !keepProfile) {
+      const dir = path.resolve(accountStateDir(accountId))
+      if (path.dirname(dir) === path.resolve(poolDir()) && path.basename(dir) === accountId) {
+        try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }) } catch { /* 窗口退出时可能短暂占用 */ }
+      }
+    }
+  }
+}
+
+/** 设置页与独立控制台共用的扫码任务。取消后旧任务无法更新新任务的进度。 */
+export function createLoginSession({ login = loginAccount, successPhase = 'success', onResult } = {}) {
+  let current
+  let state = { phase: 'idle' }
+  return {
+    start({ label } = {}) {
+      if (current) return { ...state, ok: true, message: '已有扫码窗口，请完成或取消本次登录。' }
+      const controller = new AbortController()
+      current = controller
+      state = { phase: 'starting', message: '正在打开扫码窗口…' }
+      const onProgress = message => {
+        if (current === controller) state = { phase: 'waiting', message }
+      }
+      void login({ label, signal: controller.signal, onProgress }).then(result => {
+        if (current !== controller) return
+        state = { phase: result.ok ? successPhase : 'error', ok: result.ok, message: result.message }
+        onResult?.(result)
+      }).catch(error => {
+        if (current === controller) state = { phase: 'error', ok: false, message: error.message }
+      }).finally(() => {
+        if (current === controller) current = null
+      })
+      return { ok: true, ...state }
+    },
+    poll: () => ({ ...state }),
+    cancel() {
+      current?.abort()
+      current = null
+      state = { phase: 'idle', message: '已取消扫码登录。' }
+    },
+  }
+}
+
 /**
  * 列出可用账号（enabled 且没被标记失效）。
  * @returns {Array<object>} 账号条目。
@@ -104,15 +205,22 @@ export function listEnabledAccounts() {
  * @returns {string} cookie 头；没有则空串。
  */
 export function accountCookieHeader(account) {
-  try {
-    const p = path.join(poolDir(), account.dir, 'credentials.json')
-    const raw = JSON.parse(fs.readFileSync(p, 'utf8'))
-    const parsed = unsealCredentialPayload(raw)
-    const ready = sessionReadiness(parsed?.cookies ?? [])
-    return ready.ok ? cookieHeaderOf(parsed.cookies) : ''
-  } catch {
-    return ''
+  if (!account?.dir && account?.id !== SAVED_ACCOUNT_ID) return ''
+  const cookies = readAccountCookies(account.dir)
+  return sessionReadiness(cookies).ok ? cookieHeaderOf(cookies) : ''
+}
+
+export function resolvePoolCookie() {
+  const { accounts } = loadPool()
+  if (!accounts.length) return undefined
+  let candidates = accounts
+  let account
+  while ((account = pickAccount(candidates))) {
+    const header = accountCookieHeader(account)
+    if (header) return { header, account, source: account.id === SAVED_ACCOUNT_ID ? 'saved' : 'pool', ready: true }
+    candidates = candidates.filter(a => a !== account)
   }
+  return { header: '', source: 'pool', ready: false, blocked: true }
 }
 
 /**
@@ -146,6 +254,7 @@ export function markAccountOk(id, quota) {
   const pool = loadPool()
   const a = pool.accounts.find(x => x.id === id)
   if (!a) return null
+  if (a.enabled === false && (!a.disabledReason || a.disabledReason === '用户停用')) return a
   a.lastError = null
   a.disabledReason = null
   a.enabled = true
@@ -192,6 +301,9 @@ export function listPoolAccounts() {
     lastError: a.lastError ?? null,
     disabledReason: a.disabledReason ?? null,
   }))
+  const ready = pool.accounts.filter((_, index) => accounts[index].hasCookie)
+  const active = pickAccount(ready)
+  for (const row of accounts) row.selected = row.id === active?.id
   const enabledCount = accounts.filter(a => a.enabled && !a.disabledReason && a.hasCookie).length
   return { ok: true, totalCount: accounts.length, enabledCount, accounts }
 }
@@ -215,6 +327,7 @@ export function preferAccount(id) {
   const pool = loadPool()
   const target = pool.accounts.find(x => x.id === id)
   if (!target) return { ok: false, error: `未找到账号：${id}` }
+  if (!accountCookieHeader(target)) return { ok: false, error: '该账号凭据缺失或损坏，请重新扫码。' }
   for (const a of pool.accounts) a.preferred = a.id === id
   target.enabled = true
   target.disabledReason = null
@@ -245,6 +358,7 @@ export function removeAccount(id) {
   const pool = loadPool()
   const target = pool.accounts.find(x => x.id === id)
   if (!target) return { ok: false, error: `未找到账号：${id}` }
+  if (id === SAVED_ACCOUNT_ID) clearCredentials()
   pool.accounts = pool.accounts.filter(x => x.id !== id)
   savePool(pool)
   if (target.dir) {
@@ -277,7 +391,7 @@ export async function withAccountFailover({ call, accounts } = {}) {
   }
 
   const tried = []
-  const ordered = [picked, ...list.filter(a => a.id !== picked.id)]
+  const ordered = [picked, ...list.filter(a => a.id !== picked.id && a.enabled !== false && !a.disabledReason)]
   let lastMessage = ''
   for (const account of ordered) {
     const cookie = accountCookieHeader(account)

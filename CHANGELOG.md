@@ -2,6 +2,14 @@
 
 All notable changes to `dsh-doubao-signin` are documented in this file.
 
+## [1.6.2] - 2026-12-15
+
+### Fixed
+- Show the previously saved default Doubao account alongside other accounts. When another account is already configured, the default stays disabled until explicitly enabled.
+- Isolate new QR sign-ins in separate browser profiles. Scanning the same account refreshes its session, and duplicate labels no longer overwrite another account.
+- Ignore stale sign-in results after cancellation and refresh the settings panel when switching accounts.
+- Preserve manual account disabling and prevent failed account requests from falling back to an unrelated browser session.
+
 ## [1.6.1] - 2026-12-11
 
 ### Added

@@ -490,6 +490,79 @@ test('设置卡一键体检面板：点击「体检」标签拉取 /doctor 并�
   for (const dispose of effects.values()) dispose?.()
 })
 
+test('登录面板可以直接启用默认账号并设为优先，已取消的扫码结果不会覆盖下次登录', async () => {
+  let cursor = 0
+  const state = []
+  const effects = new Map()
+  const react = {
+    ...ReactStub,
+    useState(init) {
+      const i = cursor++
+      if (!(i in state)) state[i] = typeof init === 'function' ? init() : init
+      return [state[i], value => { state[i] = typeof value === 'function' ? value(state[i]) : value }]
+    },
+    useRef(init) { return react.useState(() => ({ current: init }))[0] },
+    useEffect(fn) {
+      const i = cursor++
+      if (!effects.has(i)) effects.set(i, fn())
+    },
+  }
+  let card, finishOldPoll, action
+  const starts = []
+  const reply = data => ({ ok: true, status: 200, json: async () => data })
+  const { reg } = runBundle({
+    async fetch(url, init) {
+      if (url.endsWith('/accounts/action')) action = JSON.parse(init.body)
+      if (url.endsWith('/accounts') || url.endsWith('/accounts/action')) {
+        return reply({ ok: true, accounts: [
+          { id: '@saved', label: '默认账号', enabled: Boolean(action), preferred: Boolean(action), selected: Boolean(action), hasCookie: true },
+          { id: 'other', label: '备用', enabled: true, hasCookie: true },
+        ] })
+      }
+      if (url.endsWith('/login/start')) {
+        starts.push(JSON.parse(init.body || '{}'))
+        return reply({ phase: 'waiting' })
+      }
+      if (url.endsWith('/login/poll')) {
+        if (starts.length === 1) return new Promise(resolve => { finishOldPoll = resolve })
+        return reply({ phase: 'success', message: '新扫码已完成' })
+      }
+      return reply({ ok: true, total: 10, windows: [], tasks: [] })
+    },
+  })
+  reg.factory(name => name === 'react' ? react : undefined).apply({
+    effect: fn => fn(),
+    locale: { register() {}, bind: () => key => key },
+    slots: {
+      inject: (_name, fn) => fn(),
+      register(spec, component) { if (spec.name === 'settings.section') card = component; return () => {} },
+    },
+  })
+  const render = () => { cursor = 0; return card({ t: key => key, surface: 'settings' }) }
+  const find = (node, key) => {
+    if (node?.props?.key === key) return node
+    return node?.children?.map(child => find(child, key)).find(Boolean)
+  }
+  const settle = () => new Promise(resolve => setImmediate(resolve))
+  find(render(), 'tab-login').props.onClick()
+  await settle()
+  const primary = find(render(), 'acct-prefer-@saved')
+  assert.equal(primary.children[0], 'accounts.enablePrimary')
+  await primary.props.onClick()
+  assert.deepEqual(action, { action: 'prefer', id: '@saved' })
+  assert.equal(find(render(), 'acct-prefer-@saved'), undefined)
+  await find(render(), 'login-start').props.onClick()
+  await find(render(), 'login-cancel').props.onClick()
+  find(render(), 'login-label-input').props.onChange({ target: { value: '新账号' } })
+  await find(render(), 'login-start').props.onClick()
+  await settle()
+  finishOldPoll(reply({ phase: 'error', message: '旧扫码失败' }))
+  await settle()
+  assert.deepEqual(starts, [{}, { label: '新账号' }])
+  assert.equal(find(render(), 'login-msg').children[0], '新扫码已完成')
+  for (const dispose of effects.values()) dispose?.()
+})
+
 test('设置卡任务面板：透传 taskId、完成态隐藏领奖按钮、刷新列表不抹掉操作结果', async () => {
   const posted = []
   let taskStatus = 2

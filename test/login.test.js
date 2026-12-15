@@ -66,6 +66,7 @@ test('sessionReadiness：有核心缺辅助仍算已登录（辅助项不阻塞�
 test('sessionReadiness：空列表/undefined 安全', () => {
   assert.equal(sessionReadiness([]).ok, false)
   assert.equal(sessionReadiness(undefined).ok, false)
+  assert.equal(sessionReadiness(fullCookies.map(c => c.name === 'sessionid' ? { ...c, value: '' } : c)).ok, false)
 })
 
 test('cookieHeaderOf 拼成请求头', () => {

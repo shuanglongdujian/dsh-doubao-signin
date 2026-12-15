@@ -64,6 +64,33 @@ test('conversation-delete：直连失败时通过 signer.postJson 兜底清理',
   assert.equal(relayCalls[0].p, IM_BATCH_DELETE_PATH)
 })
 
+test('账号池停用或凭据失效时不使用其他浏览器中的默认身份', async () => {
+  const request = { model: 'doubao', messages: [{ role: 'user', content: '账号隔离检查' }] }
+  let networkCalls = 0
+  let desktopCalls = 0
+  const deps = {
+    config: { directFirst: true, allowBridgeFallback: true, minIntervalMs: 0 },
+    getIdentity: () => VALID_IDENTITY,
+    listAccounts: () => [],
+    ensureSigner: async () => { desktopCalls++; throw new Error('不应使用桌面账号') },
+    fetchImpl: async () => { networkCalls++; return new Response('', { status: 401 }) },
+  }
+  const disabled = createDoubaoEngine({
+    ...deps,
+    cookieSource: async () => ({ header: '', ready: false, source: 'pool', blocked: true }),
+  })
+  await assert.rejects(disabled.chatOnce(request), /没有可用账号/)
+  assert.equal(networkCalls, 0)
+  const invalid = createDoubaoEngine({
+    ...deps,
+    listAccounts: () => [{ id: 'named' }],
+    cookieSource: async () => ({ header: FULL_COOKIE, source: 'pool', account: { id: 'named' } }),
+  })
+  await assert.rejects(invalid.chatOnce(request), /失效|401/)
+  assert.equal(networkCalls, 1)
+  assert.equal(desktopCalls, 0)
+})
+
 test('DoubaoEngine：对话面默认走原生无痕 /samantha/chat/completion (memory_type=2) 且逐字流式', async () => {
   const fetches = []
   const deleted = []

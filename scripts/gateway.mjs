@@ -23,8 +23,8 @@ import { installSystemCaCertificates } from '../src/direct.js'
 
 installSystemCaCertificates()
 import { findClientIdentity, toIdentity } from '../src/identity.js'
-import { resolveCookieHeader, loginWithBrowser } from '../src/login.js'
-import { accountCookieHeader, listEnabledAccounts, pickAccount } from '../src/account-pool.js'
+import { resolveCookieHeader } from '../src/login.js'
+import { createLoginSession, listEnabledAccounts, resolvePoolCookie } from '../src/account-pool.js'
 import { ClientSigner } from '../src/signer.js'
 import { QUOTA_PATH, parseQuotaSummary, renderQuota } from '../src/quota.js'
 import { buildDirectQuery } from '../src/direct.js'
@@ -76,12 +76,7 @@ const ensureSigner = async () => {
 
 const cookieSource = async () => resolveCookieHeader({
   fromClient: async () => (await ensureSigner()).cookieHeader(),
-  fromPool: () => {
-    const picked = pickAccount(listEnabledAccounts())
-    if (!picked) return undefined
-    const header = accountCookieHeader(picked)
-    return header ? { header, source: 'pool', account: picked, ready: true } : undefined
-  },
+  fromPool: resolvePoolCookie,
 })
 
 const engine = createDoubaoEngine({
@@ -108,8 +103,7 @@ const museDirectStore = createMuseDirectStore({ persist: true })
 const museEngine = createMuseEngine({ store: museStore, directStore: museDirectStore, ephemeral })
 const gptEngine = createGptImageEngine()
 
-let loginState = { phase: 'idle', message: '' }
-let loginAbort = null
+const login = createLoginSession({ successPhase: 'done' })
 
 const hubActions = {
   readQuota: async signal => {
@@ -178,31 +172,9 @@ const hubActions = {
     if (!cookie.header) return { ok: false, message: '尚未登录，请先扫码登录。' }
     return claimTaskReward({ cookieHeader: cookie.header, taskId: opts?.taskId, taskCode: opts?.taskCode, fields: opts?.fields, ids: getIdentity().identity ?? {} })
   },
-  startLogin: async () => {
-    if (loginState.phase === 'waiting') return { ok: true, ...loginState }
-    loginAbort?.abort()
-    loginAbort = new AbortController()
-    loginState = { phase: 'waiting', message: '浏览器登录窗口已打开，请用豆包 / 抖音 App 扫码登录…' }
-    void loginWithBrowser({
-      signal: loginAbort.signal,
-      log: msg => console.log(`[login] ${msg}`),
-    }).then(() => {
-      loginState = { phase: 'done', message: '扫码登录成功！Cookie 已保存到本机 ~/.dsh/doubao-signin/。' }
-    }).catch(err => {
-      if (loginAbort?.signal.aborted) {
-        loginState = { phase: 'idle', message: '已取消扫码登录。' }
-      } else {
-        loginState = { phase: 'error', message: `扫码登录失败: ${err?.message || err}` }
-      }
-    })
-    return { ok: true, ...loginState }
-  },
-  pollLogin: () => ({ ...loginState }),
-  cancelLogin: () => {
-    loginAbort?.abort()
-    loginAbort = null
-    loginState = { phase: 'idle', message: '已取消扫码登录。' }
-  },
+  startLogin: login.start,
+  pollLogin: login.poll,
+  cancelLogin: login.cancel,
 }
 
 const server = createOpenAIGateway({
@@ -218,7 +190,7 @@ const server = createOpenAIGateway({
 
 server.listen(port, host, () => {
   const displayHost = host === '0.0.0.0' ? '127.0.0.1' : host
-  console.log(`豆包 + Muse + GPT 免费多模态算力中台（Free Media Hub v1.6.1）已启动：http://${displayHost}:${port}`)
+  console.log(`豆包 + Muse + GPT 免费多模态算力中台（Free Media Hub v1.6.2）已启动：http://${displayHost}:${port}`)
   console.log(`  Web 控制台（扫码/签到/识图）: http://${displayHost}:${port}/ui`)
   console.log(`  OpenAI / Toonflow Base URL : http://${displayHost}:${port}/v1  (doubao-image / doubao-video / muse-image / muse-video / muse-spark / gpt-image)`)
   console.log(`  Vision 豆包之眼识图接口     : http://${displayHost}:${port}/v1/vision/analyze`)

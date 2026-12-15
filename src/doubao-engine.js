@@ -498,13 +498,17 @@ export function createDoubaoEngine(deps) {
     let activeCookie = ''
     let lastDirectErr = null
     const pooled = config.directFirst !== false ? listAccounts() : []
-    const cookiePre = pooled.length <= 1 ? await cookieSource().catch(() => ({ header: '' })) : null
-    const primaryAccountKey = pooled.length > 1
+    const usePool = config.accountFailover !== false && pooled.length > 1
+    const cookiePre = usePool ? null : await cookieSource().catch(() => ({ header: '' }))
+    if (cookiePre?.blocked) throw new Error('没有可用账号，请在登录页启用账号或重新扫码。')
+    // 默认浏览器和桌面客户端可能登录了另一个账号，不能用它们代发账号池中的请求。
+    const pooledRequest = usePool || cookiePre?.source === 'pool'
+    const primaryAccountKey = usePool
       ? 'pool'
       : String(cookiePre?.account?.id ?? 'default')
 
     const relaySwitchAllowed = () => (
-      config.allowBrowserRelay !== false
+      !pooledRequest && config.allowBrowserRelay !== false
       && process.env.DSH_DOUBAO_BROWSER_RELAY !== '0'
       && canBrowserRelay()
       && Boolean(prepared.promptText)
@@ -554,7 +558,7 @@ export function createDoubaoEngine(deps) {
       }
 
       let directRes
-      if (config.accountFailover !== false && pooled.length > 1) {
+      if (usePool) {
         const failover = await withFailover({
           accounts: pooled,
           call: async (cookieHeader, account) => {
@@ -563,12 +567,12 @@ export function createDoubaoEngine(deps) {
             return r
           },
         })
+        if (!failover.ok && !failover.result) throw new Error(failover.message || '没有可用账号，请重新扫码。')
         directRes = failover.ok
           ? failover.result
           : { ok: false, kind: failover.result?.kind ?? 'http', code: failover.result?.code, message: failover.message ?? '所有账号都失败了' }
       } else {
-        const cookie = cookiePre ?? await cookieSource().catch(() => ({ header: '' }))
-        directRes = await attemptDirect(cookie.header)
+        directRes = await attemptDirect(cookiePre.header)
       }
 
       if (directRes.ok) {
@@ -582,6 +586,9 @@ export function createDoubaoEngine(deps) {
       }
 
       // 单号过期时尝试静默续期并重试一次直连
+      if (directRes.kind === 'auth' && cookiePre?.source === 'pool') {
+        throw new Error('所选账号的登录状态已失效，请在登录页重新扫码。')
+      }
       if (directRes.kind === 'auth') {
         const renewed = await renewSession({ onProgress: m => log(`凭据续期: ${m}`) }).catch(e => ({ ok: false, message: e.message }))
         if (renewed.ok) {
@@ -618,7 +625,7 @@ export function createDoubaoEngine(deps) {
         throw upstreamError(directRes.message, directRes.requestId)
       }
 
-      if (config.allowBridgeFallback === false || typeof ensureSigner !== 'function') {
+      if (pooledRequest || config.allowBridgeFallback === false || typeof ensureSigner !== 'function') {
         if (canTryBrowserRelay) {
           log('直连触发 710022004，自动切独立浏览器网页中转（不依赖豆包桌面端）')
           try {

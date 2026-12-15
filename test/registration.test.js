@@ -43,7 +43,7 @@ function fallbackAssertSupportedJsonSchema(schema) {
 
 // 核心包只在 DSH 安装目录里；本地装有 DSH 时借宿主真校验器，CI/无宿主环境退回基础结构校验。
 const assertSupportedJsonSchema = DSH_ROOT
-  ? (await import(pathToFileURL(path.join(DSH_ROOT, 'node_modules/@deepseek-ai/dsh-tools/lib/types/json-schema.js')).href)).assertSupportedJsonSchema
+  ? (await import(pathToFileURL(path.join(DSH_ROOT, 'node_modules/@deepseek-ai/dsh-tools/lib/index.js')).href)).assertSupportedJsonSchema
   : fallbackAssertSupportedJsonSchema
 
 /**

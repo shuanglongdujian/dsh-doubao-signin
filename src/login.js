@@ -10,7 +10,7 @@
  *    不影响你日常浏览器；
  * 2. 打开 `https://www.doubao.com/chat/`，你用抖音 App 扫码（或手机号）登录；
  * 3. 通过 CDP 读页面 cookie（`Network.getCookies`），挑出豆包域下的会话 cookie；
- * 4. 落盘到 `~/.dsh/doubao-signin/credentials.json`，之后所有请求只读这份；
+ * 4. 按实际登录的账号保存到默认位置或其独立凭据目录；
  * 5. 关闭浏览器。
  *
  * 安全边界：cookie 是用户的实时会话，只写本机用户目录，权限 0600；不写日志、不进命令行。
@@ -18,7 +18,8 @@
  * @module src/login.js
  */
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { CdpClient, listTargets } from './checkin.js'
@@ -58,6 +59,9 @@ export function browserProfileDir() {
  */
 export function accountStateDir(accountId) {
   const base = join(stateDir(), 'accounts')
+  if (accountId && (!/^[\w.-]+$/.test(accountId) || /^\.+$/.test(accountId))) {
+    throw new Error('账号目录无效')
+  }
   return accountId ? join(base, accountId) : stateDir()
 }
 
@@ -98,15 +102,20 @@ export function loadCredentials() {
 /**
  * 保存凭据（Windows 下使用 DPAPI 密封存储，权限 0600）。
  * @param {Array<{name: string, value: string}>} cookies - cookie 列表。
+ * @param {string} [accountId] - 指定账号目录，留空使用旧版默认位置。
  * @returns {string} 落盘路径。
  */
-export function saveCredentials(cookies) {
-  const dir = stateDir()
-  mkdirSync(dir, { recursive: true })
-  const file = credentialsPath()
+export function saveCredentials(cookies, accountId) {
+  const file = accountCredentialsPath(accountId)
+  mkdirSync(dirname(file), { recursive: true })
   const payload = sealCredentialPayload({ savedAt: new Date().toISOString(), cookies })
-  writeFileSync(file, JSON.stringify(payload, null, 2), { mode: 0o600 })
-  try { chmodSync(file, 0o600) } catch { /* Windows 上 chmod 部分无效，忽略 */ }
+  const temp = file + '.' + randomUUID() + '.tmp'
+  try {
+    writeFileSync(temp, JSON.stringify(payload, null, 2), { mode: 0o600, flag: 'wx' })
+    renameSync(temp, file)
+  } finally {
+    rmSync(temp, { force: true })
+  }
   return file
 }
 
@@ -124,11 +133,11 @@ export function clearCredentials() {
 
 /**
  * 判断 cookie 列表是否含核心会话。
- * @param {Array<{name: string}>} cookies - cookie 列表。
+ * @param {Array<{name: string, value: string}>} cookies - cookie 列表。
  * @returns {{ok: boolean, missingCore: string[], missingAux: string[]}} 评估。
  */
 export function sessionReadiness(cookies) {
-  const have = new Set((cookies ?? []).map(c => c?.name).filter(Boolean))
+  const have = new Set((cookies ?? []).filter(c => typeof c?.value === 'string' && c.value.trim()).map(c => c.name))
   const missingCore = CORE_COOKIE_NAMES.filter(n => !have.has(n))
   const missingAux = FULL_COOKIE_NAMES.filter(n => !have.has(n))
   return { ok: missingCore.length === 0, missingCore, missingAux }
@@ -199,7 +208,9 @@ export function findBrowser(env = process.env, platform = process.platform) {
  *
  * @param {object} [opts] - 配置。
  * @param {string} [opts.browserPath] - 浏览器路径（缺省自动发现）。
- * @param {number} [opts.port] - CDP 端口，默认 9333。
+ * @param {number} [opts.port] - 默认为本次浏览器分配独立端口。
+ * @param {AbortSignal} [opts.signal] - 用户取消扫码。
+ * @param {Function} [opts.persist] - 登录成功后同步保存账号。
  * @param {number} [opts.timeoutMs] - 等待扫码的总时长，默认 180000（3 分钟）。
  * @param {(msg: string) => void} [opts.onProgress] - 进度回调（给人看的）。
  * @param {string} [opts.accountId] - 账号 id：多账号时各用各的 profile 与凭据。
@@ -210,7 +221,9 @@ export function findBrowser(env = process.env, platform = process.platform) {
 export async function loginWithBrowser(opts = {}) {
   const env = opts.env ?? process.env
   const platform = opts.platform ?? process.platform
-  const port = opts.port ?? 9333
+  const port = opts.port ?? 0
+  const cancelled = { ok: false, message: '已取消扫码登录。' }
+  if (opts.signal?.aborted) return cancelled
   const timeoutMs = opts.timeoutMs ?? 180_000
   const say = opts.onProgress ?? (() => {})
   const accountId = opts.accountId
@@ -222,6 +235,8 @@ export async function loginWithBrowser(opts = {}) {
 
   const profile = accountId ? accountBrowserProfileDir(accountId) : browserProfileDir()
   mkdirSync(profile, { recursive: true })
+  const endpoint = join(profile, 'DevToolsActivePort')
+  const previousEndpoint = !port && existsSync(endpoint) ? readFileSync(endpoint, 'utf8') : ''
 
   say(`启动浏览器: ${browserPath}`)
   const child = spawn(browserPath, [
@@ -236,19 +251,32 @@ export async function loginWithBrowser(opts = {}) {
 
   const deadline = Date.now() + timeoutMs
   let conn = null
+  let stopped = false
+  const stop = () => {
+    stopped = true
+    conn?.close()
+    if (!child.killed) child.kill()
+  }
+  child.once('error', () => { stopped = true })
+  child.once('exit', () => { stopped = true; conn?.close() })
+  opts.signal?.addEventListener('abort', stop, { once: true })
+  const interrupted = () => opts.signal?.aborted ? cancelled : { ok: false, message: '登录窗口已关闭或启动失败，请重新扫码。' }
   try {
     // 等页面起来
     let page
-    while (Date.now() < deadline) {
+    while (!stopped && Date.now() < deadline) {
       try {
-        const targets = await listTargets(port)
-        page = targets.find(t => t.type === 'page' && /doubao\.com/.test(t.url ?? ''))
+        const current = port ? '' : readFileSync(endpoint, 'utf8')
+        const activePort = port || (current !== previousEndpoint && Number(current.split('\n')[0]))
+        const targets = activePort ? await listTargets(activePort) : []
+        page = targets.find(t => t.type === 'page' && /^https:\/\/(?:[\w-]+\.)*doubao\.com\//i.test(t.url ?? ''))
         if (page) break
       } catch {
         // 浏览器还没开调试口
       }
       await sleep(1000)
     }
+    if (stopped) return interrupted()
     if (!page) {
       return { ok: false, message: `浏览器起来了但没找到豆包页面（${timeoutMs}ms 内）。可能被安全软件拦了调试端口。` }
     }
@@ -262,35 +290,27 @@ export async function loginWithBrowser(opts = {}) {
 
     // 轮询 cookie
     let cookies = []
-    while (Date.now() < deadline) {
+    while (!stopped && Date.now() < deadline) {
       try {
         const res = await conn.call('Network.getCookies', { urls: ['https://www.doubao.com', LOGIN_URL] })
         // 核心会话 cookie 可能在 .doubao.com / www.doubao.com / passport.doubao.com
         // 等任意子域，统一收进来（豆包域下才收，绝不收第三方 cookie）。
         const isDoubao = domain => /(^|\.)doubao\.com$/i.test(String(domain ?? '').replace(/^\./, ''))
         cookies = (res?.result?.cookies ?? res?.cookies ?? []).filter(c => isDoubao(c?.domain))
-        const ready = sessionReadiness(cookies)
-        if (ready.ok) {
-          const pairs = cookies.map(c => ({ name: c.name, value: c.value }))
-          // 有账号 id → 存进该账号的独立目录；否则存默认位置
-          let file
-          if (accountId) {
-            const dir = accountStateDir(accountId)
-            mkdirSync(dir, { recursive: true })
-            file = accountCredentialsPath(accountId)
-            writeFileSync(file, JSON.stringify({ savedAt: new Date().toISOString(), cookies: pairs }, null, 2), { encoding: 'utf8' })
-          } else {
-            file = saveCredentials(pairs)
-          }
-          say(`登录成功，已保存 ${cookies.length} 个 cookie`)
-          return { ok: true, message: `扫码登录成功，凭据已保存（${cookies.length} 个 cookie）`, path: file, cookieCount: cookies.length }
-        }
       } catch {
         // 页面导航中会短暂失败
+        cookies = []
+      }
+      if (stopped) return interrupted()
+      if (sessionReadiness(cookies).ok) {
+        const pairs = cookies.map(({ name, value }) => ({ name, value }))
+        const saved = opts.persist ? opts.persist(pairs) : { path: saveCredentials(pairs, accountId) }
+        return { ok: true, message: '扫码登录成功，凭据已保存。', cookieCount: pairs.length, ...saved }
       }
       await sleep(2000)
     }
 
+    if (stopped) return interrupted()
     const ready = sessionReadiness(cookies)
     return {
       ok: false,
@@ -298,8 +318,8 @@ export async function loginWithBrowser(opts = {}) {
       missingCore: ready.missingCore,
     }
   } finally {
-    try { conn?.close() } catch { /* 已断开 */ }
-    try { child.kill() } catch { /* 可能已退出 */ }
+    opts.signal?.removeEventListener('abort', stop)
+    stop()
   }
 }
 
@@ -319,6 +339,8 @@ export async function openVerifyBrowser(opts = {}) {
   const timeoutMs = opts.timeoutMs ?? 180_000
   const say = opts.onProgress ?? (() => {})
   const accountId = opts.accountId
+  const originalUid = readAccountCookies(accountId).find(c => c.name === 'uid_tt')?.value
+  if (opts.signal?.aborted) return { ok: false, message: '已取消验证。' }
   const targetUrl = opts.targetUrl ?? LOGIN_URL
 
   const browserPath = opts.browserPath || findBrowser(env, platform)
@@ -348,20 +370,26 @@ export async function openVerifyBrowser(opts = {}) {
   let latestCookies = []
   let latestFingerprint = null
   let sawCaptcha = false
-  let cancelled = false
+  const cancel = () => {
+    childExited = true
+    conn?.close()
+    if (!child.killed) child.kill()
+  }
+  child.once('error', () => { childExited = true })
+  opts.signal?.addEventListener('abort', cancel, { once: true })
 
   const isDoubaoDomain = domain => /(^|\.)doubao\.com$/i.test(String(domain ?? '').replace(/^\./, ''))
-  const persistVerifySnapshot = (cookies, fpDoc) => {
+  const persistVerifySnapshot = cookies => {
+    if (opts.signal?.aborted) return false
     const ready = sessionReadiness(cookies)
     if (!ready.ok) return false
-    const pairs = cookies.map(c => ({ name: c.name, value: c.value }))
-    if (accountId) {
-      const dir = accountStateDir(accountId)
-      mkdirSync(dir, { recursive: true })
-      writeFileSync(accountCredentialsPath(accountId), JSON.stringify({ savedAt: new Date().toISOString(), cookies: pairs }, null, 2), { encoding: 'utf8' })
-    } else {
-      saveCredentials(pairs)
+    const currentUid = readAccountCookies(accountId).find(c => c.name === 'uid_tt')?.value
+    const verifiedUid = cookies.find(c => c.name === 'uid_tt')?.value
+    if (currentUid !== originalUid || (originalUid && originalUid !== verifiedUid)) {
+      throw new Error('验证窗口与原账号不一致，请在登录页重新扫码。')
     }
+    const pairs = cookies.map(c => ({ name: c.name, value: c.value }))
+    saveCredentials(pairs, accountId)
     return true
   }
 
@@ -386,7 +414,7 @@ export async function openVerifyBrowser(opts = {}) {
     const { FINGERPRINT_SCHEMA, identityFromUrl, saveFingerprint, validateIdentity } = await import('./browser-fingerprint.js')
     say('验证页面已打开：如有滑块请手工完成；完成后关闭浏览器窗口或等待自动检测通过。')
 
-    while (Date.now() < deadline && !childExited && !cancelled) {
+    while (Date.now() < deadline && !childExited) {
       try {
         const ckRes = await conn.call('Network.getCookies', { urls: ['https://www.doubao.com', targetUrl] })
         const list = (ckRes?.result?.cookies ?? ckRes?.cookies ?? []).filter(c => isDoubaoDomain(c?.domain))
@@ -421,7 +449,7 @@ export async function openVerifyBrowser(opts = {}) {
           sawCaptcha = true
           say('检测到人机滑块验证框，请在浏览器窗口中手工完成验证…')
         } else if (sawCaptcha && probe.composer && sessionReadiness(latestCookies).ok) {
-          persistVerifySnapshot(latestCookies, latestFingerprint)
+          if (!persistVerifySnapshot(latestCookies)) break
           if (latestFingerprint) saveFingerprint(latestFingerprint)
           return {
             ok: true,
@@ -437,7 +465,7 @@ export async function openVerifyBrowser(opts = {}) {
       await sleep(1500)
     }
 
-    if (persistVerifySnapshot(latestCookies, latestFingerprint)) {
+    if (persistVerifySnapshot(latestCookies)) {
       if (latestFingerprint) saveFingerprint(latestFingerprint)
       return {
         ok: true,
@@ -448,8 +476,8 @@ export async function openVerifyBrowser(opts = {}) {
     }
     return { ok: false, message: '未获取到完整登录态 Cookie，请确认已在验证窗口完成登录与滑块验证。' }
   } finally {
-    try { conn?.close() } catch { /* 已断开 */ }
-    try { child.kill() } catch { /* 可能已退出 */ }
+    opts.signal?.removeEventListener('abort', cancel)
+    cancel()
   }
 }
 
@@ -460,7 +488,7 @@ export async function openVerifyBrowser(opts = {}) {
  */
 export function readAccountCookies(accountId) {
   try {
-    const parsed = JSON.parse(readFileSync(accountCredentialsPath(accountId), 'utf8'))
+    const parsed = unsealCredentialPayload(JSON.parse(readFileSync(accountCredentialsPath(accountId), 'utf8')))
     return Array.isArray(parsed?.cookies) ? parsed.cookies : []
   } catch {
     return []
@@ -478,7 +506,8 @@ export async function resolveCookieHeader({ fromClient, fromPool } = {}) {
   // 账号池优先（多账号时由调用方挑额度最多的）
   if (typeof fromPool === 'function') {
     const pooled = fromPool()
-    if (pooled?.header) return { ...pooled, source: 'pool', ready: true }
+    if (pooled?.blocked) return pooled
+    if (pooled?.header) return { ...pooled, source: pooled.source ?? 'pool', ready: true }
   }
   const saved = loadCredentials()
   if (saved) {
@@ -487,8 +516,11 @@ export async function resolveCookieHeader({ fromClient, fromPool } = {}) {
   }
   if (fromClient) {
     const header = await fromClient()
-    const names = String(header ?? '').split(';').map(p => p.split('=')[0]?.trim()).filter(Boolean)
-    return { header, source: 'client', ready: sessionReadiness(names.map(name => ({ name }))).ok }
+    const pairs = String(header ?? '').split(';').map(part => {
+      const eq = part.indexOf('=')
+      return eq > 0 ? { name: part.slice(0, eq).trim(), value: part.slice(eq + 1) } : null
+    })
+    return { header, source: 'client', ready: sessionReadiness(pairs).ok }
   }
   return { header: '', source: 'saved', ready: false }
 }
@@ -500,5 +532,3 @@ export async function resolveCookieHeader({ fromClient, fromPool } = {}) {
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
-
-void dirname

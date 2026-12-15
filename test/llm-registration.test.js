@@ -172,7 +172,10 @@ test('Harness 将已有会话切换到豆包自动时可以计算上下文用量
   })))
   assert.equal(typeof app.get('llm')?.imageRequestPricing, 'function')
   assert.equal(typeof app.get('tokenMeter')?.measure, 'function')
-  new BasicCompactionEngine(app)
+  // 新宿主在构造时注册会话投影。空会话的预算检查无需读取投影数据。
+  app.provide('sessionProjections')
+  app.set('sessionProjections', { register: () => Promise.resolve() })
+  const compaction = new BasicCompactionEngine(app)
 
   const previous = { config: { provider: 'previous', model: 'previous-model' } }
   const session = {
@@ -182,7 +185,8 @@ test('Harness 将已有会话切换到豆包自动时可以计算上下文用量
   }
   const target = { provider: 'doubao', model: 'doubao-auto' }
   const signal = new AbortController().signal
-  const route = await app.waterfall('agent/request', { agent: { session }, signal }, () => target)
+  const event = typeof compaction.compactPressure === 'function' ? 'agent/pre-step' : 'agent/request'
+  const route = await app.waterfall(event, { agent: { session }, modelSelection: target, signal }, () => target)
   assert.deepEqual(route, target)
   assert.equal(meter.measure(session, { config: target }).totalTokens, 0)
 

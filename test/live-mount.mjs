@@ -27,7 +27,7 @@ const url = p => pathToFileURL(path.join(DSH_ROOT, p)).href
 process.env.DSH_DOUBAO_DEBUG = '0'
 
 const { Context } = await import(url('node_modules/@deepseek-ai/cordis/lib/index.js'))
-const { assertSupportedJsonSchema } = await import(url('node_modules/@deepseek-ai/dsh-tools/lib/types/json-schema.js'))
+const { assertSupportedJsonSchema } = await import(url('node_modules/@deepseek-ai/dsh-tools/lib/index.js'))
 
 /**
  * 造一个行为对齐真实 register 前置校验的 tools 服务替身。

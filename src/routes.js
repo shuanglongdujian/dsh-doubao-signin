@@ -665,8 +665,12 @@ export function registerQuotaRoute(ctx, {
           if (!passLoopback(req, res)) return
           if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
           try {
-            const body = await readJsonReqBody(req).catch(() => ({}))
-            const result = await startLogin(body ?? {})
+            const body = await readJsonReqBody(req).catch(() => null)
+            if (!body || typeof body !== 'object' || Array.isArray(body) || (body.label !== undefined && typeof body.label !== 'string')) {
+              json(res, 400, { ok: false, phase: 'error', message: '登录请求格式错误，请刷新页面后重试。' })
+              return
+            }
+            const result = await startLogin(body)
             json(res, 200, result)
           } catch (error) {
             log.error?.(`login start 失败: ${error.message}`)

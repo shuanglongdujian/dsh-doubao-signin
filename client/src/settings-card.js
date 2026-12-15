@@ -14,6 +14,8 @@ function Doubaocard(props) {
   const quotaRequest = react.useRef(null)
   const quotaMounted = react.useRef(false)
   const loginPollTimer = react.useRef(null)
+  const loginAttempt = react.useRef(0)
+  const accountRequest = react.useRef(0)
   const verifyPollTimer = react.useRef(null)
   const musePollTimer = react.useRef(null)
   const museOAuthPollTimer = react.useRef(null)
@@ -179,6 +181,7 @@ function Doubaocard(props) {
   }
 
   const refreshAccounts = react.useCallback(async () => {
+    const request = ++accountRequest.current
     setAccountsLoading(true)
     try {
       const response = await fetch(ACCOUNTS_PATH, {
@@ -186,16 +189,18 @@ function Doubaocard(props) {
         headers: { accept: 'application/json' },
       })
       const data = await response.json().catch(() => null)
-      if (quotaMounted.current && data && Array.isArray(data.accounts)) {
+      if (!response.ok || !Array.isArray(data?.accounts)) throw new Error('读取账号列表失败，请刷新重试。')
+      if (quotaMounted.current && request === accountRequest.current) {
         setAccountPool({
           accounts: data.accounts,
           enabledCount: Number(data.enabledCount ?? 0),
           totalCount: Number(data.totalCount ?? data.accounts.length),
         })
       }
-    } catch { /* ignore */ }
-    finally {
-      if (quotaMounted.current) setAccountsLoading(false)
+    } catch (error) {
+      if (quotaMounted.current && request === accountRequest.current) setAccountNotice('✗ ' + error.message)
+    } finally {
+      if (quotaMounted.current && request === accountRequest.current) setAccountsLoading(false)
     }
   }, [])
 
@@ -211,8 +216,10 @@ function Doubaocard(props) {
         body: JSON.stringify({ action, id, ...extra }),
       })
       const data = await response.json().catch(() => null)
-      if (!response.ok || data?.ok === false) throw new Error(data?.error || `HTTP ${response.status}`)
+      if (!response.ok || data?.ok !== true) throw new Error(data?.error || `HTTP ${response.status}`)
       if (quotaMounted.current) {
+        accountRequest.current++
+        setAccountsLoading(false)
         if (Array.isArray(data.accounts)) {
           setAccountPool({
             accounts: data.accounts,
@@ -230,8 +237,7 @@ function Doubaocard(props) {
                 ? '✓ 已停用该账号'
                 : '✓ 账号状态已更新',
         )
-        void refreshStatus(true)
-        void refreshPluginStatus()
+        refreshAfterAccountChange()
       }
     } catch (error) {
       if (quotaMounted.current) setAccountNotice(`✗ 操作失败：${error?.message ?? error}`)
@@ -412,8 +418,9 @@ function Doubaocard(props) {
   }, [])
 
   const refreshTasks = react.useCallback(async () => {
-    if (tasksLoadingRef.current === true) return
-    tasksLoadingRef.current = true
+    if (tasksLoadingRef.current) return
+    const request = {}
+    tasksLoadingRef.current = request
     setTasksLoading(true)
     try {
       const response = await fetch(TASKS_PATH, {
@@ -423,7 +430,7 @@ function Doubaocard(props) {
         signal: AbortSignal.timeout(15_000),
       })
       const data = await response.json().catch(() => null)
-      if (quotaMounted.current) {
+      if (quotaMounted.current && tasksLoadingRef.current === request) {
         setTasks(data || { ok: false, tasks: [], message: `任务面板响应异常（HTTP ${response.status}）` })
         const wf = Array.isArray(data?.tasks) ? data.tasks.find(x => x.code === 'select_work_fields') : null
         if (Array.isArray(wf?.selectedIds) && wf.selectedIds.length > 0) {
@@ -431,10 +438,12 @@ function Doubaocard(props) {
         }
       }
     } catch {
-      if (quotaMounted.current) setTasks({ ok: false, tasks: [], message: '任务面板读取失败' })
+      if (quotaMounted.current && tasksLoadingRef.current === request) setTasks({ ok: false, tasks: [], message: '任务面板读取失败' })
     } finally {
-      tasksLoadingRef.current = false
-      if (quotaMounted.current) setTasksLoading(false)
+      if (tasksLoadingRef.current === request) {
+        tasksLoadingRef.current = false
+        if (quotaMounted.current) setTasksLoading(false)
+      }
     }
   }, [])
 
@@ -562,32 +571,45 @@ function Doubaocard(props) {
     }
   }
 
-  const pollLogin = async () => {
-    if (!quotaMounted.current) return
+  const refreshAfterAccountChange = () => {
+    setStatus(null)
+    setCheckinResult(null)
+    setTaskAction(null)
+    setTasks(null)
+    setSelectedFields(['office'])
+    tasksLoadingRef.current = false
+    void refreshStatus(true)
+    void refreshPluginStatus()
+    void refreshTasks()
+  }
+
+  const pollLogin = async attempt => {
+    if (!quotaMounted.current || attempt !== loginAttempt.current) return
     try {
       const response = await fetch(LOGIN_POLL_PATH, {
         credentials: 'same-origin',
         headers: { accept: 'application/json' },
       })
       const data = await response.json()
-      const phase = data?.phase ?? 'waiting'
-      if (!quotaMounted.current) return
+      if (!response.ok || !data?.phase) throw new Error(data?.message || '无法获取登录进度，请重试。')
+      const phase = data.phase
+      if (!quotaMounted.current || attempt !== loginAttempt.current) return
       setLogin({ phase, message: data?.message ?? '' })
       if (phase === 'waiting' || phase === 'starting') {
-        loginPollTimer.current = setTimeout(() => { void pollLogin() }, LOGIN_POLL_INTERVAL_MS)
+        loginPollTimer.current = setTimeout(() => { void pollLogin(attempt) }, LOGIN_POLL_INTERVAL_MS)
       } else if (phase === 'success') {
         setCircuitNotice('')
         setNewAccountLabel('')
-        void refreshStatus(true)
-        void refreshPluginStatus()
+        refreshAfterAccountChange()
         void refreshAccounts()
       }
     } catch (error) {
-      if (quotaMounted.current) setLogin({ phase: 'error', message: String(error?.message ?? error) })
+      if (quotaMounted.current && attempt === loginAttempt.current) setLogin({ phase: 'error', message: String(error?.message ?? error) })
     }
   }
 
   const startLogin = async () => {
+    const attempt = ++loginAttempt.current
     if (loginPollTimer.current !== null) clearTimeout(loginPollTimer.current)
     setLogin({ phase: 'starting', message: t('action.starting') })
     try {
@@ -602,26 +624,33 @@ function Doubaocard(props) {
         ...(cleanLabel ? { body: JSON.stringify({ label: cleanLabel }) } : {}),
       })
       const data = await response.json()
-      setLogin({ phase: data?.phase ?? 'waiting', message: data?.message ?? '' })
-      void pollLogin()
+      if (!quotaMounted.current || attempt !== loginAttempt.current) return
+      if (!response.ok || data?.ok === false || !data?.phase) throw new Error(data?.message || '启动登录失败，请重试。')
+      setLogin({ phase: data.phase, message: data.message ?? '' })
+      void pollLogin(attempt)
     } catch (error) {
-      setLogin({ phase: 'error', message: String(error?.message ?? error) })
+      if (quotaMounted.current && attempt === loginAttempt.current) setLogin({ phase: 'error', message: String(error?.message ?? error) })
     }
   }
 
   const cancelLogin = async () => {
+    const attempt = ++loginAttempt.current
     if (loginPollTimer.current !== null) {
       clearTimeout(loginPollTimer.current)
       loginPollTimer.current = null
     }
-    setLogin({ phase: 'idle' })
+    setLogin({ phase: 'waiting', message: '正在关闭扫码窗口…' })
     try {
-      await fetch(LOGIN_CANCEL_PATH, {
+      const response = await fetch(LOGIN_CANCEL_PATH, {
         method: 'POST',
         credentials: 'same-origin',
         headers: { accept: 'application/json' },
       })
-    } catch { /* 取消失败不影响后续 */ }
+      if (!response.ok) throw new Error('取消扫码失败，请重试。')
+      if (quotaMounted.current && attempt === loginAttempt.current) setLogin({ phase: 'idle' })
+    } catch (error) {
+      if (quotaMounted.current && attempt === loginAttempt.current) setLogin({ phase: 'waiting', message: error.message })
+    }
   }
 
   const pollVerify = async () => {
@@ -1336,7 +1365,7 @@ function Doubaocard(props) {
         onChange: e => setNewAccountLabel(e.target.value),
       }))
       items.push(h('div', { key: 'login-more-bar', className: 'dsm-doubao-signin-bar' },
-        button('login-add-more', newAccountLabel.trim() ? `继续扫码加入（${newAccountLabel.trim()}）` : '继续扫码添加 / 重登账号', startLogin, 'outline')))
+        button('login-add-more', newAccountLabel.trim() ? `继续扫码加入（${newAccountLabel.trim()}）` : '扫码添加另一个账号', startLogin, 'outline')))
     } else {
       items.push(h('p', { key: 'login-err', className: 'dsm-doubao-signin-error' }, login?.message ?? t('unavailable')))
       items.push(h('input', {
@@ -1388,8 +1417,8 @@ function Doubaocard(props) {
             h('div', { className: 'dsm-doubao-signin-kv-copy' },
               h('span', { className: 'dsm-doubao-signin-table-name' },
                 acct.label || acct.id,
-                acct.preferred ? h('span', { className: 'dsm-doubao-signin-badge dsm-doubao-signin-badge-ok' }, t('accounts.preferred')) : null,
-                h('span', { className: 'dsm-doubao-signin-table-name-id' }, acct.id)),
+                acct.selected ? h('span', { className: 'dsm-doubao-signin-badge dsm-doubao-signin-badge-ok' }, acct.preferred ? t('accounts.preferred') : '当前选用') : null,
+                !acct.enabled ? h('span', { className: 'dsm-doubao-signin-badge' }, '已停用') : null),
               h('span', { className: hasErr ? 'dsm-doubao-signin-error' : 'dsm-doubao-signin-hint' },
                 hasErr
                   ? `异常：${acct.disabledReason || acct.lastError}`
@@ -1398,12 +1427,13 @@ function Doubaocard(props) {
                       acct.hasCookie ? 'Cookie 就绪' : '缺少 Cookie',
                     ].join(' · '))),
             h('div', { className: 'dsm-doubao-signin-task-actions' },
-              !acct.preferred && acct.enabled
-                ? button('acct-prefer-' + acct.id, t('accounts.prefer'), () => runAccountAction('prefer', acct.id), 'outline', Boolean(accountBusy))
+              (!acct.preferred || !acct.enabled) && acct.hasCookie
+                ? button('acct-prefer-' + acct.id, t(acct.enabled ? 'accounts.prefer' : 'accounts.enablePrimary'), () => runAccountAction('prefer', acct.id), 'outline', Boolean(accountBusy))
                 : null,
-              hasErr
+              hasErr && acct.enabled
                 ? button('acct-reset-' + acct.id, t('accounts.resetErr'), () => runAccountAction('reset_errors', acct.id), 'primary', Boolean(accountBusy))
-                : button('acct-toggle-' + acct.id, acct.enabled ? t('accounts.disable') : t('accounts.enable'), () => runAccountAction(acct.enabled ? 'disable' : 'enable', acct.id), 'outline', Boolean(accountBusy)),
+                : null,
+              button('acct-toggle-' + acct.id, acct.enabled ? t('accounts.disable') : t('accounts.enable'), () => runAccountAction(acct.enabled ? 'disable' : 'enable', acct.id), 'outline', Boolean(accountBusy)),
               button(
                 'acct-del-' + acct.id,
                 isDelConfirm ? t('accounts.confirmDelete') : t('accounts.delete'),

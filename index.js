@@ -20,7 +20,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { findClient, listTargets, runCheckin } from './src/checkin.js'
-import { loadCredentials, saveCredentials, loginWithBrowser, openVerifyBrowser, credentialsPath, resolveCookieHeader, readAccountCookies } from './src/login.js'
+import { loadCredentials, saveCredentials, openVerifyBrowser, resolveCookieHeader } from './src/login.js'
 import { CREATIVE_MODELS, MODELS } from './src/protocol.js'
 import { createDoubaoEngine, parseModelMode, resolveDoubaoModel } from './src/doubao-engine.js'
 import { ClientSigner } from './src/signer.js'
@@ -50,14 +50,16 @@ import { probeFfmpeg, runMontage } from './src/montage.js'
 import { notifyMediaEvent, notifyDailyDigest } from './src/notify.js'
 import {
   accountCookieHeader,
-  addAccount,
+  createLoginSession,
+  loginAccount,
+  SAVED_ACCOUNT_ID,
   clearAccountError,
   listEnabledAccounts,
   listPoolAccounts,
   loadPool,
   markAccountFailed,
   markAccountOk,
-  pickAccount,
+  resolvePoolCookie,
   preferAccount,
   removeAccount,
   renameAccount,
@@ -346,17 +348,13 @@ export async function apply(ctx, rawConfig = {}) {
       }
       return header
     },
-    fromPool: () => {
-      const picked = pickAccount(listEnabledAccounts())
-      if (!picked) return undefined
-      const header = accountCookieHeader(picked)
-      return header ? { header, source: 'pool', account: picked, ready: true } : undefined
-    },
+    fromPool: resolvePoolCookie,
   })
 
   let lastKnownCredits
   const fetchQuotaSummary = async signal => {
     const cookie = await cookieSource().catch(() => ({ header: '', source: 'none', ready: false }))
+    if (cookie.blocked) return { ok: false, summary: '没有可用账号，请在登录页启用账号或重新扫码。' }
     let payload
     if (cookie.header) {
       const probe = getIdentity()
@@ -416,13 +414,14 @@ export async function apply(ctx, rawConfig = {}) {
 
   const executePluginCheckin = async ({ cookie, dryRun = false, exePath, port = config.cdpPort, relaunchClient = config.relaunchClient } = {}) => {
     const resolvedCookie = cookie ?? await cookieSource().catch(() => ({ header: '' }))
+    if (resolvedCookie.blocked) return { ok: false, state: 'unlogged', message: '没有可用账号，请启用账号或重新扫码。' }
     const ids = resolveIdentity()
     if (dryRun) {
       if (!resolvedCookie?.header) return readCheckinStatus()
       return querySigninState({ cookieHeader: resolvedCookie.header, ids })
     }
     if (resolvedCookie?.header) {
-      const accountKey = resolvedCookie.account?.id
+      const accountKey = resolvedCookie.account?.id === SAVED_ACCOUNT_ID ? undefined : resolvedCookie.account?.id
       // 优先走免客户端隐身无头浏览器通道（官方 bdms.js 真签名），避免无签名 HTTP 先触 710010702
       const res = await smartPerformCheckin({
         cookieHeader: resolvedCookie.header,
@@ -805,13 +804,15 @@ export async function apply(ctx, rawConfig = {}) {
           a.disabledReason = '用户停用'
         }
         savePool(pool)
+        lastKnownCredits = undefined
+        invalidateDiscovery()
         return { ok: true, summary: `账号 ${a.label ?? a.id} 已${args.action === 'enable' ? '启用' : '停用'}` }
       }
 
       const rows = []
       for (const a of pool.accounts) {
         let quota = a.quota ?? null
-        const header = accountCookieHeader(a)
+        const header = a.enabled !== false && !a.disabledReason ? accountCookieHeader(a) : ''
         if (header) {
           try {
             const res = await fetch(`https://www.doubao.com${QUOTA_PATH}?aid=497858&device_platform=web&_t=${Date.now()}`, {
@@ -857,7 +858,7 @@ export async function apply(ctx, rawConfig = {}) {
     description:
       '打开浏览器扫码登录豆包（用抖音 App 扫），把会话 cookie 保存到本机，'
       + '之后聊天/额度/签到都用这份凭据。**不需要安装豆包桌面客户端**。'
-      + '重复调用会复用同一个浏览器目录，通常免扫码。',
+      + '再次扫码可以添加其他账号，重复扫码同一账号会更新登录状态。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -867,7 +868,7 @@ export async function apply(ctx, rawConfig = {}) {
         dryRun: { type: 'boolean', description: '只看当前登录态、不拉起浏览器。' },
         label: {
           type: 'string',
-          description: '把这个登录存成独立的账号（多账号池用）。留空则用默认账号。',
+          description: '可选的账号显示名称，留空自动命名。',
         },
       },
     },
@@ -895,39 +896,25 @@ export async function apply(ctx, rawConfig = {}) {
     presentCall(args) {
       return { card: 'generic', title: args.dryRun ? '豆包登录状态' : '豆包扫码登录', kind: 'other', rawInput: args }
     },
-    async execute(args) {
+    async execute(args, exec) {
       if (args.dryRun === true) {
-        const saved = loadCredentials()
-        if (!saved) {
-          return { ok: false, message: `尚未登录。没有找到 ${credentialsPath()}。去掉 dryRun 再调用即可拉起扫码。` }
-        }
-        return {
-          ok: true,
-          message: `已登录（保存于 ${saved.savedAt}，${saved.cookies.length} 个 cookie）`,
-          path: credentialsPath(),
-          cookieCount: saved.cookies.length,
-        }
+        const resolved = resolvePoolCookie()
+        if (!resolved?.ready) return { ok: false, message: '没有可用的本机登录凭据，请启用账号或扫码登录。' }
+        return { ok: true, message: '本机凭据已就绪：' + resolved.account.label, cookieCount: resolved.header.split(';').length }
       }
       const progress = []
-      const accountId = args.label
-        ? args.label.replace(/[^\w.-]+/g, '_').replace(/^_+|_+$/g, '') || ('acct-' + Date.now())
-        : undefined
-      const result = await loginWithBrowser({
+      const result = await loginAccount({
+        label: args.label,
         timeoutMs: args.timeoutMs ?? 180_000,
         browserPath: args.browserPath || undefined,
-        accountId,
+        signal: exec?.signal,
         onProgress: msg => progress.push(msg),
       })
       if (result.ok) {
         engine.circuit.reset()
+        lastKnownCredits = undefined
+        invalidateDiscovery()
         log('doubao_login 扫码登录成功，已自动解除风控冷却')
-        if (accountId) {
-          const pairs = readAccountCookies(accountId)
-          if (pairs.length) {
-            addAccount({ label: args.label, cookies: pairs, dirName: accountId })
-            result.message += `（已加入账号池：${args.label}）`
-          }
-        }
       }
       return { ...result, ...(progress.length ? { progress } : {}) }
     },
@@ -1575,10 +1562,6 @@ export async function apply(ctx, rawConfig = {}) {
 
   // —— 卡片数据源：loopback 路由 ——
   const registerRoutesOn = (scoped, server) => {
-    let loginTask = null
-    let loginState = { phase: 'idle' }
-    let verifyTask = null
-    let verifyState = { phase: 'idle' }
     let museLoginTask = null
     let museLoginState = { phase: 'idle' }
     let museOAuthState = { phase: 'idle' }
@@ -1596,6 +1579,39 @@ export async function apply(ctx, rawConfig = {}) {
         }),
       })
     }
+
+    const login = createLoginSession({
+      onResult(result) {
+        activityLog.record({
+          action: 'login',
+          status: result.ok ? 'ok' : 'error',
+          summary: result.message,
+          accountId: result.accountId,
+        })
+        if (result.ok) {
+          engine.circuit.reset()
+          lastKnownCredits = undefined
+          invalidateDiscovery()
+          void runOnlineDiscovery(true).catch(() => {})
+        }
+      },
+    })
+    const verification = createLoginSession({
+      login: async opts => {
+        const selected = resolvePoolCookie()
+        if (selected?.blocked) return { ok: false, message: '请先启用要验证的账号。' }
+        return openVerifyBrowser({ ...opts, accountId: selected?.account?.dir })
+      },
+      onResult(result) {
+        activityLog.record({ action: 'verify', status: result.ok ? 'ok' : 'warn', summary: result.message })
+        if (!result.ok) return
+        engine.circuit.reset()
+        identityCache = undefined
+        invalidateDiscovery()
+        void runOnlineDiscovery(true).catch(() => {})
+      },
+    })
+    scoped.effect?.(() => () => { login.cancel(); verification.cancel() })
 
     registerQuotaRoute(scoped, {
       webServer: server,
@@ -1682,6 +1698,10 @@ export async function apply(ctx, rawConfig = {}) {
         else if (act === 'reset_errors') out = clearAccountError(id)
         else if (act === 'rename') out = renameAccount(id, body?.label)
         else if (act === 'delete') out = removeAccount(id)
+        if (out.ok) {
+          lastKnownCredits = undefined
+          invalidateDiscovery()
+        }
         activityLog.record({
           action: `account_${act}`,
           status: out.ok ? 'ok' : 'error',
@@ -2134,35 +2154,9 @@ export async function apply(ctx, rawConfig = {}) {
           timeoutMs: config.timeoutMs,
         },
       ),
-      startVerify: async () => {
-        if (verifyTask) return verifyState
-        verifyState = { phase: 'starting', message: '正在打开独立验证窗口…' }
-        verifyTask = openVerifyBrowser({
-          timeoutMs: 180_000,
-          onProgress: msg => { verifyState = { phase: 'waiting', message: msg } },
-        }).then(result => {
-          verifyState = result.ok
-            ? { phase: 'success', message: result.message, ok: true }
-            : { phase: 'error', message: result.message, ok: false }
-          if (result.ok) {
-            engine.circuit.reset()
-            identityCache = undefined
-            log('人工滑块验证完成，已自动解除风控冷却并刷新指纹')
-            activityLog.record({ action: 'verify', status: 'ok', summary: result.message || '人工滑块验证完成并解除冷却' })
-            invalidateDiscovery()
-            void runOnlineDiscovery(true)
-          } else {
-            activityLog.record({ action: 'verify', status: 'warn', summary: result.message || '人工验证未完成' })
-          }
-          return result
-        }).catch(error => {
-          verifyState = { phase: 'error', message: error.message, ok: false }
-          return { ok: false, message: error.message }
-        }).finally(() => { verifyTask = null })
-        return verifyState
-      },
-      pollVerify: () => verifyState,
-      cancelVerify: () => { verifyState = { phase: 'idle' } },
+      startVerify: verification.start,
+      pollVerify: verification.poll,
+      cancelVerify: verification.cancel,
       readQuota: async () => {
         try {
           return await fetchQuotaSummary(AbortSignal.timeout(20_000))
@@ -2172,66 +2166,9 @@ export async function apply(ctx, rawConfig = {}) {
       },
       runCheckin: async () => executePluginCheckin({ dryRun: false }),
       runBatchCheckin: async () => executeBatchCheckin(),
-      startLogin: async (opts = {}) => {
-        if (loginTask) return loginState
-        const label = String(opts?.label ?? '').trim().slice(0, 40)
-        const accountId = label
-          ? (label.replace(/[^\w.-]+/g, '_').replace(/^_+|_+$/g, '') || ('acct-' + Date.now()))
-          : undefined
-        loginState = { phase: 'starting', message: label ? `正在拉起浏览器添加账号「${label}」…` : '正在拉起浏览器…' }
-        loginTask = loginWithBrowser({
-          timeoutMs: 180_000,
-          accountId,
-          onProgress: msg => { loginState = { phase: 'waiting', message: msg } },
-        }).then(result => {
-          if (result.ok && accountId) {
-            const pairs = readAccountCookies(accountId)
-            if (pairs.length) {
-              addAccount({ label, cookies: pairs, dirName: accountId })
-              result.message = `${result.message}（已加入账号池：${label}）`
-            }
-          }
-          loginState = result.ok
-            ? { phase: 'success', message: result.message, ok: true }
-            : { phase: 'error', message: result.message, ok: false }
-          if (result.ok) {
-            engine.circuit.reset()
-            log('设置页扫码登录成功，已自动解除风控冷却')
-            activityLog.record({
-              action: 'login',
-              status: 'ok',
-              summary: result.message || '豆包扫码登录成功',
-              accountId,
-              accountLabel: label || undefined,
-            })
-            invalidateDiscovery()
-            void refreshDiscovery({
-              force: true,
-              postJson: (p, b) => directPostJson({
-                path: p,
-                body: b,
-                identity: resolveIdentity(),
-                getCookie: async () => (await cookieSource()).header,
-              }),
-            })
-          } else {
-            activityLog.record({
-              action: 'login',
-              status: 'error',
-              summary: result.message || '豆包扫码登录失败',
-              accountId,
-              accountLabel: label || undefined,
-            })
-          }
-          return result
-        }).catch(error => {
-          loginState = { phase: 'error', message: error.message, ok: false }
-          return { ok: false, message: error.message }
-        }).finally(() => { loginTask = null })
-        return loginState
-      },
-      pollLogin: () => loginState,
-      cancelLogin: () => { loginState = { phase: 'idle' } },
+      startLogin: login.start,
+      pollLogin: login.poll,
+      cancelLogin: login.cancel,
       log,
     })
   }
@@ -2269,15 +2206,10 @@ export async function apply(ctx, rawConfig = {}) {
         runAutoCheckin({
           delayMs: 0,
           log: m => log('自动签到: ' + m),
-          accounts: () => {
-            const list = listEnabledAccounts()
-            if (list.length) return list
-            return loadCredentials() ? [{ id: 'default', label: '默认账号' }] : []
-          },
+          accounts: listEnabledAccounts,
           runOne: async account => {
-            const cookie = account?.id && account.id !== 'default'
-              ? { header: accountCookieHeader(account), account }
-              : await cookieSource().catch(() => ({ header: '' }))
+            const cookie = { header: accountCookieHeader(account), account }
+            if (!cookie.header) return { ok: false, state: 'unlogged', message: '该账号没有可用凭据。' }
             const r = await executePluginCheckin({ cookie, dryRun: false })
             let claimedMilestones = 0
             let extraReward = 0

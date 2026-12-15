@@ -20,8 +20,12 @@ process.env.DSH_HOME = TMP
 
 const {
   addAccount, loadPool, savePool, listEnabledAccounts, markAccountFailed,
-  markAccountOk, pickAccount, withAccountFailover, poolDir,
+  markAccountOk, pickAccount, withAccountFailover, poolDir, setAccountEnabled,
+  createLoginSession, loginAccount, listPoolAccounts, preferAccount, resolvePoolCookie, SAVED_ACCOUNT_ID,
 } = await import('../src/account-pool.js')
+const {
+  CORE_COOKIE_NAMES, accountCredentialsPath, loadCredentials, readAccountCookies, resolveCookieHeader, saveCredentials,
+} = await import('../src/login.js')
 const {
   beijingDayKey, alreadyRanToday, loadAutoCheckinState, runAutoCheckin,
   saveAutoCheckinState, autoCheckinStatePath,
@@ -93,6 +97,7 @@ test('markAccountOk 清错并恢复启用', () => {
 })
 
 test('pickAccount 优先选剩余额度多的', () => {
+  setAccountEnabled('b', true)
   markAccountOk('a', { total: 100 })
   markAccountOk('b', { total: 900 })
   const picked = pickAccount(listEnabledAccounts())
@@ -147,6 +152,99 @@ test('withAccountFailover：池空时给出可行动提示', async () => {
   const r = await withAccountFailover({ accounts: [], call: async () => ({ ok: true }) })
   assert.equal(r.ok, false)
   assert.match(r.message, /doubao_login/)
+})
+
+function isolatedPool(t) {
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = fs.mkdtempSync(path.join(TMP, 'login-'))
+  t.after(() => { process.env.DSH_HOME = previous })
+}
+
+function scan(uid, label, token = uid) {
+  const cookies = CORE_COOKIE_NAMES.map(name => ({ name, value: name === 'uid_tt' ? uid : token }))
+  return loginAccount({ label }, async opts => ({ ok: true, ...opts.persist(cookies) }))
+}
+
+test('连续无备注扫码、新增同名账号和重复扫码均按实际身份隔离', async t => {
+  isolatedPool(t)
+  const first = await scan('first')
+  const second = await scan('second')
+  const third = await scan('third', '备用1')
+  const fourth = await scan('fourth', '备用1')
+  const fifth = await scan('fifth', '..')
+  assert.equal(first.accountId, SAVED_ACCOUNT_ID)
+  assert.notEqual(second.accountId, first.accountId)
+  assert.notEqual(third.accountId, fourth.accountId)
+  assert.equal(path.dirname(path.dirname(fifth.path)), poolDir())
+  assert.equal(loadCredentials().cookies[0].value, 'first')
+  assert.equal(readAccountCookies(third.accountId)[0].value, 'third')
+  assert.equal(listPoolAccounts().totalCount, 5)
+  assert.equal(listPoolAccounts().enabledCount, 5)
+  assert.equal(new Set(listPoolAccounts().accounts.map(a => a.label)).size, 5)
+  preferAccount(second.accountId)
+  const refreshed = await scan('second', '新备注', 'refreshed-secret')
+  assert.equal(refreshed.accountId, second.accountId)
+  assert.equal(listPoolAccounts().totalCount, 5)
+  assert.equal(resolvePoolCookie().account.id, second.accountId)
+  assert.equal(readAccountCookies(second.accountId)[0].value, 'refreshed-secret')
+  assert.ok(!JSON.stringify(listPoolAccounts()).includes('refreshed-secret'))
+  assert.ok(!fs.readFileSync(path.join(poolDir(), 'pool.json'), 'utf8').includes('refreshed-secret'))
+})
+
+test('旧默认凭据可独立启用和选用，已停用账号不会被迟到的结果或兜底重新启用', async t => {
+  isolatedPool(t)
+  seed('已有号', 'old')
+  saveCredentials(CORE_COOKIE_NAMES.map(name => ({ name, value: 'legacy' })))
+  assert.equal(listPoolAccounts().totalCount, 2)
+  assert.equal(resolvePoolCookie().account.id, 'old')
+  setAccountEnabled(SAVED_ACCOUNT_ID, true)
+  preferAccount(SAVED_ACCOUNT_ID)
+  assert.equal(resolvePoolCookie().source, 'saved')
+  assert.equal(listPoolAccounts().accounts.find(a => a.selected).id, SAVED_ACCOUNT_ID)
+  setAccountEnabled(SAVED_ACCOUNT_ID, false)
+  markAccountOk(SAVED_ACCOUNT_ID, { total: 999 })
+  assert.equal(resolvePoolCookie().account.id, 'old')
+  setAccountEnabled('old', false)
+  const result = await resolveCookieHeader({ fromPool: resolvePoolCookie, fromClient: () => assert.fail('不应借用客户端') })
+  assert.equal(result.ready, false)
+  assert.equal(result.header, '')
+  assert.equal(listPoolAccounts().enabledCount, 0)
+})
+
+test('首选账号损坏时可选用另一账号，旧版明文凭据仍能读取', t => {
+  isolatedPool(t)
+  seed('主号', 'main')
+  seed('副号', 'other')
+  preferAccount('main')
+  fs.writeFileSync(accountCredentialsPath('main'), '{')
+  const cookies = CORE_COOKIE_NAMES.map(name => ({ name, value: 'legacy-value' }))
+  fs.writeFileSync(accountCredentialsPath('other'), JSON.stringify({ cookies }))
+  assert.equal(resolvePoolCookie().account.id, 'other')
+  assert.equal(preferAccount('main').ok, false)
+  assert.equal(listPoolAccounts().accounts.find(a => a.selected).id, 'other')
+})
+
+test('取消后旧扫码无法落盘或覆盖下一次状态，控制台正确显示失败', async t => {
+  isolatedPool(t)
+  const launches = []
+  const session = createLoginSession({
+    successPhase: 'done',
+    login: opts => loginAccount(opts, options => new Promise(resolve => launches.push({ options, resolve }))),
+  })
+  session.start({ label: '已取消' })
+  session.cancel()
+  session.start({ label: '新扫码' })
+  const [old, next] = launches
+  assert.equal(old.options.signal.aborted, true)
+  const late = old.options.persist(CORE_COOKIE_NAMES.map(name => ({ name, value: 'test' })))
+  assert.equal(late.ok, false)
+  old.resolve({ ok: true, message: '旧结果' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(session.poll().phase, 'starting')
+  assert.equal(loadPool().accounts.length, 0)
+  next.resolve({ ok: false, message: '窗口已关闭' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(session.poll(), { phase: 'error', ok: false, message: '窗口已关闭' })
 })
 
 /* ===== 自动签到 ===== */
