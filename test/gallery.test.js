@@ -69,7 +69,7 @@ describe('创作配方库（Recipes）与正向提示词增强', () => {
       assert.equal(store.deleteCustomRecipe(saved.id), true)
       assert.equal(store.listRecipes().recipes.some(r => r.id === saved.id), false)
     } finally {
-      rmSync(dir, { recursive: true, force: true })
+      rmSync(dir, { recursive: true, force: true, maxRetries: 3 })
     }
   })
 })

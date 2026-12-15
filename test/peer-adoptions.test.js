@@ -81,7 +81,7 @@ test('readJsonSafeWithBackup renames corrupt JSON to .broken-<ts> and returns fa
     assert.match(path.basename(res.backedUpPath), /^state\.json\.broken-\d+$/)
     assert.equal(fs.existsSync(file), false)
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3 })
   }
 })
 

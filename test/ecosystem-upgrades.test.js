@@ -450,6 +450,13 @@ describe('确定性 Token 用量计算与网关透传', () => {
 })
 
 describe('Windows DPAPI 凭据本地加密封装', () => {
+  test('Windows 加密失败或返回空结果时拒绝明文保存', () => {
+    const sample = { savedAt: '2026-12-15T00:00:00Z', cookies: [{ name: 'sessionid', value: 'test-only' }] }
+    for (const protectFn of [() => { throw new Error('timeout') }, () => Buffer.alloc(0)]) {
+      assert.throws(() => sealCredentialPayload(sample, { platform: 'win32', env: {}, protectFn }), /已取消保存/)
+    }
+  })
+
   test('sealCredentialPayload 与 unsealCredentialPayload 往返且无明文 cookie 落在保护态里', () => {
     const sample = { savedAt: '2026-12-01T00:00:00Z', cookies: [{ name: 'sessionid', value: 'secret-val' }] }
     const sealed = sealCredentialPayload(sample)

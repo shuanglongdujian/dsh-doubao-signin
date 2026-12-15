@@ -44,7 +44,8 @@ function runProtectedData(mode, inputBuffer, exec = spawnSync, env = process.env
     "$ErrorActionPreference = 'Stop'",
     "$ProgressPreference = 'SilentlyContinue'",
     'Add-Type -AssemblyName System.Security',
-    '$in = [Console]::In.ReadToEnd()',
+    // Base64 固定为一行，无需等待 Windows 管道的 EOF。
+    '$in = [Console]::In.ReadLine()',
     '$bytes = [System.Convert]::FromBase64String($in.Trim())',
     '$scope = [System.Security.Cryptography.DataProtectionScope]::CurrentUser',
     'try {',
@@ -64,7 +65,7 @@ function runProtectedData(mode, inputBuffer, exec = spawnSync, env = process.env
       maxBuffer: 1 << 20,
       windowsHide: true,
       timeout: 20_000,
-      input: inputBuffer.toString('base64'),
+      input: inputBuffer.toString('base64') + '\n',
       env: childEnv(env),
     },
   )
@@ -96,7 +97,7 @@ function setCachedUnseal(protectedStr, obj) {
 }
 
 /**
- * 用 Windows DPAPI 密封凭据载荷（非 Windows 或加密失败时退回普通对象，保证跨平台可用）。
+ * 用 Windows DPAPI 密封凭据载荷。启用加密后，失败时终止写入，保留原登录文件。
  * @param {{savedAt: string, cookies: Array<object>}} payload - 凭据对象。
  * @param {object} [opts] - `{ platform, env, protectFn }`。
  * @returns {object} 可写入 JSON 文件的密封包装或原对象。
@@ -110,6 +111,7 @@ export function sealCredentialPayload(payload, opts = {}) {
   try {
     const raw = Buffer.from(JSON.stringify(payload), 'utf8')
     const encrypted = protect(raw)
+    if (!Buffer.isBuffer(encrypted) || !encrypted.length) throw new Error('Empty DPAPI result')
     const protectedStr = encrypted.toString('base64')
     setCachedUnseal(protectedStr, payload)
     return {
@@ -118,7 +120,7 @@ export function sealCredentialPayload(payload, opts = {}) {
       protected: protectedStr,
     }
   } catch {
-    return payload
+    throw new Error('Windows 无法加密登录信息，已取消保存。请检查系统 PowerShell 和当前用户环境后重试。')
   }
 }
 
