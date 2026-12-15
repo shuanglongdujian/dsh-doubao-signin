@@ -20,6 +20,12 @@ const unsealCache = new Map()
 const UNSEAL_CACHE_MAX = 64
 
 function powershellExe(env = process.env) {
+  // 只从系统安装目录选取 PowerShell 7，无需将额外目录加入 PATH。
+  const programs = env.ProgramW6432 || env.ProgramFiles
+  if (programs) {
+    const modern = join(programs, 'PowerShell', '7', 'pwsh.exe')
+    if (existsSync(modern)) return modern
+  }
   const root = env.SystemRoot || env.windir || 'C:\\Windows'
   const direct = join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
   return existsSync(direct) ? direct : 'powershell.exe'
@@ -31,6 +37,7 @@ function childEnv(env = process.env) {
     'SystemRoot', 'windir', 'SystemDrive', 'ComSpec', 'PATH', 'PATHEXT',
     'TEMP', 'TMP', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'HOMEDRIVE',
     'HOMEPATH', 'OS', 'PROCESSOR_ARCHITECTURE',
+    'ProgramFiles', 'ProgramW6432', 'ProgramData', 'COMPUTERNAME', 'USERNAME', 'USERDOMAIN',
   ]) {
     if (env[key] !== undefined) allowed[key] = env[key]
   }
@@ -64,7 +71,7 @@ function runProtectedData(mode, inputBuffer, exec = spawnSync, env = process.env
       encoding: 'utf8',
       maxBuffer: 1 << 20,
       windowsHide: true,
-      timeout: 20_000,
+      timeout: 45_000,
       input: inputBuffer.toString('base64') + '\n',
       env: childEnv(env),
     },

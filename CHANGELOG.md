@@ -5,7 +5,7 @@ All notable changes to `dsh-doubao-signin` are documented in this file.
 ## [1.6.3] - 2026-12-15
 
 ### Fixed
-- Send each Windows credential encryption request as a single line so the helper can finish without waiting for the pipe to close.
+- Prefer PowerShell 7 when installed, allow extra time for a cold start, and send Windows credential requests one line at a time.
 - When Windows credential encryption is enabled and fails, cancel the save and keep the existing login file intact.
 
 ## [1.6.2] - 2026-12-15
