@@ -52,6 +52,7 @@ import {
   Pacer,
   applyPromptBudget,
   classifyFailure,
+  RISK_MESSAGE,
   cleanForWire,
   createRefusalTracker,
   createThinkingLoopGuard,
@@ -88,7 +89,7 @@ const UPSTREAM_ERROR_MESSAGES = {
   '710012001': '豆包登录已失效（710012001）。',
   '710020202': '豆包拒绝了本次请求参数（710020202）。',
   '710022002': '豆包上游访问频繁（710022002），请稍候再试。',
-  '710022004': '豆包上游要求完成账号验证（710022004）。',
+  '710022004': RISK_MESSAGE,
 }
 
 const FALLBACK_CANDIDATES = [
@@ -614,6 +615,10 @@ export function createDoubaoEngine(deps) {
         }
       }
 
+      if (Number(directRes.code) === 710022002) {
+        circuit.trip(710022002, 'direct')
+        throw upstreamError(UPSTREAM_ERROR_MESSAGES['710022002'], directRes.requestId)
+      }
       if (directRes.kind === 'risk') {
         circuit.flagAccount(primaryAccountKey)
         log(`账号(${primaryAccountKey})直连触发 710022004，已记入短时效直连避让标记`)
@@ -657,12 +662,10 @@ export function createDoubaoEngine(deps) {
           }
         }
         if (directRes.kind === 'risk') {
-          circuit.trip()
+          circuit.trip(directRes.code, 'direct')
           log('直连触发 710022004 且未启用可用中转，已进入风控熔断冷却')
         }
-        const msg = directRes.kind === 'risk'
-          ? `${directRes.message}。可在豆包网页端完成一次滑块验证后于设置页点击「解除风控冷却」，或在插件内扫码启用独立浏览器中转。`
-          : directRes.message
+        const msg = directRes.kind === 'risk' ? RISK_MESSAGE : directRes.message
         throw directRes.code ? upstreamError(msg, directRes.requestId) : new Error(msg)
       }
       log(`直连失败(${directRes.kind})，降级 CDP 页面 fetch 通道: ${directRes.message}`)
@@ -715,7 +718,7 @@ export function createDoubaoEngine(deps) {
         }
       }
       const fail = classifyFailure(error.message)
-      if (fail.kind === 'risk') circuit.trip()
+      if (fail.kind === 'risk') circuit.trip(fail.code, 'cdp')
       throw new Error(fail.message)
     }
   }
@@ -739,9 +742,16 @@ export function createDoubaoEngine(deps) {
       if (!circuit.open) return
       const remainSec = Math.ceil(circuit.remainingMs / 1000)
       log(`风控熔断冷却中（剩 ${remainSec}s），跳过本次上游请求`)
+      const reason = circuit.reasonCode === 710022002
+        ? '上次请求访问频繁（710022002）。请等待冷却结束。'
+        : circuit.reasonCode === 710022004
+          ? '上次插件请求被豆包拦截（710022004）。' + (circuit.noChallenge
+            ? '已检查原窗口，未出现滑块，无需再发消息验证。'
+            : '如有验证提示，请按页面指引操作。')
+          : '「解除风控冷却」只影响本地计时。'
       throw upstreamError(
-        `豆包处于风控熔断冷却中（还剩 ${remainSec}s，未向豆包发请求）。`
-        + '若刚完成扫码或已在网页端/中转浏览器过完滑块，请点击设置页「豆包」→「解除风控冷却」或重新「扫码登录」立即恢复；否则请等冷却结束。',
+        `豆包处于风控熔断冷却中（还剩 ${remainSec}s，未向豆包发请求）。` + reason
+        + '本插件的豆包模型共用冷却，:local 也需要联网。',
         undefined,
         'DOUBAO_CIRCUIT_OPEN',
       )
@@ -956,7 +966,7 @@ export function createDoubaoEngine(deps) {
                 const code = ev.errorCode
                 const fail = classifyFailure(code || ev.errorMessage)
                 if (fail.kind === 'risk') {
-                  circuit.trip()
+                  circuit.trip(fail.code || code, channel.via)
                   log(`上游返回风控错误(${code || fail.code || 'risk'})，已进入风控熔断冷却`)
                 }
                 throw upstreamError(
@@ -997,7 +1007,7 @@ export function createDoubaoEngine(deps) {
           if (errCode && !pendingErrorCode) {
             pendingErrorCode = errCode
             if (errCode === '710022004' || errCode === '710022002') {
-              circuit.trip()
+              circuit.trip(errCode, channel.via)
               log(`SSE 流含风控码 ${errCode}（via=${channel.via}），已进入风控熔断冷却`)
             }
           }
@@ -1133,11 +1143,6 @@ export function createDoubaoEngine(deps) {
         if (!pendingErrorCode && MODELS[resolvedModel]?.agentMode === 1) {
           message += ' 这是「豆包工作」模型，通用失败有时与工作权益有关；'
             + '若你账号没开通工作权益，可改选「豆包」或「豆包 专家」（对话面）。'
-        }
-        if (pendingErrorCode === '710022004') {
-          message += config.allowBridgeFallback !== false
-            ? ' 请先到豆包网页端完成一次人机验证（滑块），或在设置页点击「解除风控冷却」后重试；已装豆包电脑版且允许回退时可走客户端页面中继。'
-            : ' 请先在豆包网页端或独立中转浏览器完成一次人机验证（滑块），然后在设置页点击「解除风控冷却」或重新「扫码登录」后重试。'
         }
         throw upstreamError(message, channel.getRequestId?.())
       }

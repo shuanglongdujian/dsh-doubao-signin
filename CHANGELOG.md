@@ -2,6 +2,16 @@
 
 All notable changes to `dsh-doubao-signin` are documented in this file.
 
+## [1.7.1] - 2026-12-23
+
+### Fixed
+- CDP page requests now use the page's own web fingerprint again (`s_v_web_id`, `__tea_cache_tokens_497858.web_id`, `pc_version`, `web_platform=browser`, `os`, `tz_name`) and wait for it before sending. Falling back to the device identity (`verify_<deviceId>`, `desktop`, `2.38.16`) made the query contradict the page and triggered 710022004 on every request.
+- Isolate the account-risk memory test from the local account pool so the suite no longer depends on how many accounts are enabled on the machine.
+
+### Changed
+- Verification observes the official Doubao page and reports whether a challenge actually appeared instead of assuming 710022004 always means a slider.
+- Risk and rate-limit errors now say the request was blocked, and only claim a slider when the page really shows one.
+
 ## [1.7.0] - 2026-12-23
 
 ### Added

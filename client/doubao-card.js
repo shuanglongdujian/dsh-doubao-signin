@@ -365,14 +365,16 @@ window.__ModuleLoader__.load({
         'badge.gateway.on': '网关已监听',
         'badge.gateway.off': '网关未开',
         'badge.circuit.open': '风控冷却中',
-        'action.resetCircuit': '解除风控冷却',
+        'action.resetCircuit': '仅清除本地计时',
         'action.resetting': '解除中…',
-        'action.verify': '打开验证页过滑块',
-        'action.verifying': '验证窗口已打开…',
-        'action.verifyOk': '验证通过',
+        'action.verify': '查看豆包验证',
+        'action.verifying': '正在检查豆包页面…',
+        'action.verifyOk': '验证提示已关闭',
+        'action.noChallenge': '豆包拦截了插件请求（710022004）。原窗口未出现滑块，无需重复发消息。所有豆包模型共用本次冷却。',
         'action.refreshModels': '刷新线上模型',
-        'circuit.banner': '当前处于风控熔断冷却中（为防继续被拦截，插件暂停自动发请求）。若你已完成扫码或在网页端过完滑块验证，点右侧按钮即可立即恢复。',
-        'circuit.cleared': '已解除风控冷却，可立即发送测试对话。',
+        'circuit.banner': '豆包拦截了插件请求。若页面显示验证，请手动完成。若没有滑块，请等待冷却，无需反复发消息。',
+        'circuit.rateLimit': '访问频繁（710022002），请等待冷却结束。此次没有要求滑块验证。',
+        'circuit.cleared': '本地冷却已结束。豆包是否已放行仍需在 Harness 中确认。',
         'tab.overview': '额度',
         'tab.doctor': '体检',
         'tab.studio': '创作记录',
@@ -485,8 +487,8 @@ window.__ModuleLoader__.load({
         'catalog.mode.chat': '对话',
         'catalog.mode.work': '工作',
         'catalog.count': '个可用模型',
-        'field.includeLocalModels': '显示本地模型（:local）',
-        'field.includeLocalModels.desc': '开启后模型选择器会多出 15 个「本地」模型（如 deepseek-v4.1-flash:local），用于驱动 DSH 本机工具读写文件/执行命令。注意：只有工作模式（agentMode=1）的模型能稳定输出工具调用；对话面模型（豆包/专家）可能不触发 <tool_call>。',
+        'field.includeLocalModels': '显示本地工具模式（:local）',
+        'field.includeLocalModels.desc': '模型回复由豆包云端生成，需要联网。:local 让 DSH 在本机执行工具，推荐选择工作模式模型。',
         'field.ephemeral': '无痕对话（不在豆包账号留记录）',
         'field.ephemeral.desc': '默认开启：减少测试对话在账号历史里留痕，并拦截标题请求。',
         'field.directFirst': '健康账号优先直连',
@@ -518,14 +520,16 @@ window.__ModuleLoader__.load({
         'badge.gateway.on': 'Gateway live',
         'badge.gateway.off': 'Gateway off',
         'badge.circuit.open': 'Risk cooldown',
-        'action.resetCircuit': 'Clear cooldown',
+        'action.resetCircuit': 'Clear local timer only',
         'action.resetting': 'Clearing…',
-        'action.verify': 'Open verify page',
-        'action.verifying': 'Verify window open…',
-        'action.verifyOk': 'Verified',
+        'action.verify': 'Check Doubao verification',
+        'action.verifying': 'Checking Doubao…',
+        'action.verifyOk': 'Verification prompt closed',
+        'action.noChallenge': 'Doubao blocked a plugin request (710022004). No challenge appeared. All Doubao models share this cooldown. No further test messages are needed.',
         'action.refreshModels': 'Sync live catalog',
-        'circuit.banner': 'Risk-control cooldown is active to prevent repeated challenges. After completing QR login or web slider verification, click to resume immediately.',
-        'circuit.cleared': 'Cooldown cleared — you can retry immediately.',
+        'circuit.banner': 'Doubao blocked the plugin request. Complete any visible challenge manually. If none appears, wait for the cooldown without resending messages.',
+        'circuit.rateLimit': 'Too many requests (710022002). Wait for the cooldown to end. No challenge was requested.',
+        'circuit.cleared': 'Local cooldown cleared. Access from Harness has not been confirmed.',
         'tab.overview': 'Credits',
         'tab.doctor': 'Doctor',
         'tab.studio': 'Media',
@@ -638,8 +642,8 @@ window.__ModuleLoader__.load({
         'catalog.mode.chat': 'Chat',
         'catalog.mode.work': 'Work',
         'catalog.count': 'models',
-        'field.includeLocalModels': 'Show local models (:local)',
-        'field.includeLocalModels.desc': 'Adds 15 "local" models (e.g. deepseek-v4.1-flash:local) to the model picker for driving DSH local tools (file read/write, shell). Only work-mode models (agentMode=1) reliably emit tool calls; chat-surface models (Doubao/Expert) may not trigger <tool_call>.',
+        'field.includeLocalModels': 'Show local tool mode (:local)',
+        'field.includeLocalModels.desc': 'Doubao generates replies online. The :local option runs DSH tools on this computer. Work models are recommended.',
         'field.ephemeral': 'Ephemeral chat (zero Doubao history)',
         'field.ephemeral.desc': 'Avoids leaving test conversations in Doubao history and handles titles locally.',
         'field.directFirst': 'Prefer direct HTTP when healthy',
@@ -1374,11 +1378,9 @@ window.__ModuleLoader__.load({
           setVerify({ phase, message: data?.message ?? '' })
           if (phase === 'waiting' || phase === 'starting') {
             verifyPollTimer.current = setTimeout(() => { void pollVerify(attempt) }, LOGIN_POLL_INTERVAL_MS)
-          } else if (phase === 'success') {
-            setCircuitNotice(data?.message || t('circuit.cleared'))
-            void refreshStatus(true)
+          } else if (phase === 'success' || phase === 'no_challenge') {
+            setCircuitNotice(data?.message || (phase === 'success' ? t('action.verifyOk') : t('action.noChallenge')))
             void refreshPluginStatus()
-            void refreshCatalogModels(false)
           }
         } catch (error) {
           if (quotaMounted.current && attempt === verifyAttempt.current) setVerify({ phase: 'error', message: String(error?.message ?? error) })
@@ -1387,6 +1389,7 @@ window.__ModuleLoader__.load({
 
       const startVerify = async () => {
         const attempt = ++verifyAttempt.current
+        setCircuitNotice('')
         if (verifyPollTimer.current !== null) clearTimeout(verifyPollTimer.current)
         setVerify({ phase: 'starting', message: t('action.starting') })
         try {
@@ -1435,7 +1438,9 @@ window.__ModuleLoader__.load({
           })
           const data = await response.json().catch(() => ({}))
           if (response.ok && data?.ok !== false) {
-            setPluginStatus(cur => ({ ...(cur ?? {}), circuitOpen: false, circuitRemainingSec: 0 }))
+            if (verify?.phase === 'starting' || verify?.phase === 'waiting') await cancelVerify()
+            setVerify({ phase: 'idle' })
+            setPluginStatus(cur => ({ ...(cur ?? {}), circuitOpen: false, rateLimited: false, noChallenge: false, circuitRemainingSec: 0 }))
             setCircuitNotice(data?.message || t('circuit.cleared'))
           }
         } catch {
@@ -1756,12 +1761,19 @@ window.__ModuleLoader__.load({
       const gwListening = pluginStatus?.gatewayListening === true
       const gwPort = pluginStatus?.gatewayPort ?? value.openaiGatewayPort ?? 8793
       const circuitOpen = pluginStatus?.circuitOpen === true
+      const rateLimited = circuitOpen && pluginStatus?.rateLimited === true
+      const noChallenge = circuitOpen && pluginStatus?.noChallenge === true
+      const circuitHint = rateLimited ? 'circuit.rateLimit' : noChallenge ? 'action.noChallenge' : 'circuit.banner'
+      const verifying = verify?.phase === 'starting' || verify?.phase === 'waiting'
       const circuitRemainSec = Number(pluginStatus?.circuitRemainingSec ?? 0)
       const openAiUrl = `http://127.0.0.1:${gwPort}/v1`
       const anthropicUrl = `http://127.0.0.1:${gwPort}`
       const mcpUrl = `http://127.0.0.1:${gwPort}/mcp`
 
-      const circuitAlertBox = keyPrefix => (!circuitOpen && !circuitNotice) ? null : h('div', {
+      // 新的冷却不能沿用上一轮的重置或验证提示。
+      const visibleNotice = circuitOpen && (rateLimited || verify?.phase === 'idle'
+        || (verify?.phase === 'no_challenge' && !noChallenge)) ? '' : circuitNotice
+      const circuitAlertBox = keyPrefix => (!circuitOpen && !visibleNotice && !verifying && verify?.phase !== 'error') ? null : h('div', {
         key: `${keyPrefix}-circuit`,
         className: 'dsm-doubao-signin-box',
       },
@@ -1770,19 +1782,19 @@ window.__ModuleLoader__.load({
               h('span', { className: 'dsm-doubao-signin-badge dsm-doubao-signin-badge-warn' },
                 `${t('badge.circuit.open')}${circuitRemainSec > 0 ? ` (${circuitRemainSec}s)` : ''}`),
               h('div', { className: 'dsm-doubao-signin-bar-actions' },
-                button(`${keyPrefix}-open-verify`, (verify?.phase === 'starting' || verify?.phase === 'waiting') ? t('action.verifying') : t('action.verify'), startVerify, 'outline', verify?.phase === 'starting' || verify?.phase === 'waiting'),
-                button(`${keyPrefix}-reset-circuit`, resettingCircuit ? t('action.resetting') : t('action.resetCircuit'), resetCircuitAction, 'primary', resettingCircuit)))
+                !rateLimited && !noChallenge && !verifying ? button(`${keyPrefix}-open-verify`, t('action.verify'), startVerify, 'outline') : null,
+                !rateLimited ? button(`${keyPrefix}-reset-circuit`, resettingCircuit ? t('action.resetting') : t('action.resetCircuit'), resetCircuitAction, 'outline', resettingCircuit) : null))
           : null,
-        // 验证进度/错误也要在**点按钮的这个横幅里**显示——否则用户在额度页点了
-        // 横幅上的「打开验证页过滑块」，失败时只看到按钮没变化，像是"点了没反应"。
+        verifying ? button(`${keyPrefix}-cancel-verify`, t('action.cancel'), cancelVerify, 'outline') : null,
+        // 两处入口都显示验证进度。
         (verify?.phase === 'starting' || verify?.phase === 'waiting')
           ? h('p', { key: `${keyPrefix}-verify-wait`, className: 'dsm-doubao-signin-hint' }, verify?.message || t('action.verifying'))
           : null,
         verify?.phase === 'error'
           ? h('p', { key: `${keyPrefix}-verify-err`, className: 'dsm-doubao-signin-error' }, verify?.message || t('action.verify'))
           : null,
-        circuitOpen ? h('p', { key: `${keyPrefix}-circuit-hint`, className: 'dsm-doubao-signin-hint' }, t('circuit.banner')) : null,
-        circuitNotice ? h('p', { key: `${keyPrefix}-circuit-note`, className: 'dsm-doubao-signin-note' }, circuitNotice) : null)
+        circuitOpen && !visibleNotice && !verifying ? h('p', { key: `${keyPrefix}-circuit-hint`, className: 'dsm-doubao-signin-hint' }, t(circuitHint)) : null,
+        visibleNotice ? h('p', { key: `${keyPrefix}-circuit-note`, className: 'dsm-doubao-signin-note' }, visibleNotice) : null)
 
       const activeTheme = ['auto', 'light', 'dark'].includes(themeOverride || value.theme || pluginStatus?.theme)
         ? (themeOverride || value.theme || pluginStatus?.theme)
@@ -2047,13 +2059,9 @@ window.__ModuleLoader__.load({
         const items = []
         const phase = login?.phase ?? 'idle'
         const vPhase = verify?.phase ?? 'idle'
-        const verifyBtn = button(
-          'verify-start',
-          (vPhase === 'starting' || vPhase === 'waiting') ? t('action.verifying') : t('action.verify'),
-          startVerify,
-          'outline',
-          vPhase === 'starting' || vPhase === 'waiting',
-        )
+        const verifyBtn = rateLimited
+          ? h('span', { key: 'verify-limit', className: 'dsm-doubao-signin-hint' }, t('circuit.rateLimit'))
+          : button('verify-start', verifying ? t('action.verifying') : t('action.verify'), startVerify, 'outline', verifying)
         if (phase === 'idle') {
           items.push(h('p', { key: 'login-idle', className: 'dsm-doubao-signin-hint' }, t('signedOut')))
           items.push(h('input', {
@@ -2111,8 +2119,6 @@ window.__ModuleLoader__.load({
             h('div', { className: 'dsm-doubao-signin-bar-actions' },
               button('verify-cancel', t('action.cancel'), cancelVerify, 'outline'))))
           items.push(h('p', { key: 'verify-msg', className: 'dsm-doubao-signin-hint' }, verify?.message ?? ''))
-        } else if (vPhase === 'success') {
-          items.push(h('p', { key: 'verify-ok', className: 'dsm-doubao-signin-hint' }, `${t('action.verifyOk')}：${verify?.message ?? ''}`))
         } else if (vPhase === 'error') {
           items.push(h('p', { key: 'verify-err', className: 'dsm-doubao-signin-error' }, verify?.message ?? ''))
         }

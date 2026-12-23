@@ -88,9 +88,7 @@ export async function runDoctor(deps = {}) {
       title: '桌面设备指纹',
       status: 'warn',
       summary: '仅检测到网页指纹（非桌面注册设备）',
-      detail: '常规聊天与生图正常，但每日签到直连易遇 710010702，将自动回退隐身无头浏览器。',
-      fixAction: 'verify',
-      fixLabel: '打开验证页补指纹',
+      detail: '如果需要使用桌面客户端，请先在该客户端登录。',
     })
   } else {
     checks.push({
@@ -98,9 +96,7 @@ export async function runDoctor(deps = {}) {
       title: '桌面设备指纹',
       status: 'warn',
       summary: '尚未采集设备指纹',
-      detail: '建议扫码登录或在验证窗口访问一次豆包活动页，可显著降低签到与对话风控。',
-      fixAction: 'verify',
-      fixLabel: '打开验证页补指纹',
+      detail: '请先在豆包客户端登录，再重新体检。',
     })
   }
 
@@ -139,9 +135,9 @@ export async function runDoctor(deps = {}) {
       title: '对话风控熔断',
       status: 'fail',
       summary: `冷却中（剩余约 ${circuit.remainingSec || 0} 秒）`,
-      detail: '上游曾返回频繁/验证风控，为保护账号已暂停发包。确认网络或滑块恢复后可一键解除。',
+      detail: '插件请求受限。网页可能不会出现滑块，请等待冷却。手动解除只影响本地计时。',
       fixAction: 'reset_circuit',
-      fixLabel: '解除风控冷却',
+      fixLabel: '仅清除本地计时',
     })
   } else if (risk.blocked || Number(risk.attemptsToday) > 0) {
     checks.push({
@@ -161,7 +157,7 @@ export async function runDoctor(deps = {}) {
       title: '风控与熔断状态',
       status: 'ok',
       summary: '正常（无熔断、无签到风控计数）',
-      detail: '对话与签到通道均处于健康状态。',
+      detail: '当前没有本地冷却记录，未发起真实请求检查豆包是否可用。',
     })
   }
 

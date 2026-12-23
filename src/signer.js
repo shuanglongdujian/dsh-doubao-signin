@@ -39,11 +39,21 @@ function getIdentitySafe() {
 
 /**
  * 构造页面内 fetch 用的 query 字符串。
+ *
+ * ⚠️ 关键（2026-12-22 实测）：页面自己发消息时用的是**网页指纹**——
+ *   fp = cookie `s_v_web_id`、web_id = localStorage `__tea_cache_tokens_497858`.web_id、
+ *   pc_version = 3.51.0、web_platform = browser，并带 os/tz_name。
+ *   写死 fp=`verify_<deviceId>` / web_id=deviceId / pc_version=2.38.16 / web_platform=desktop，
+ *   与页面自身参数矛盾 → 必被风控 710022004。
+ *   所以优先用页面实测参数，页面读不到时才回退到设备身份。
  * @param {object} [identity] - 设备身份。
+ * @param {{fp?: string, webId?: string, pcVersion?: string}} [pageParams] - 页面实测参数。
  * @returns {URLSearchParams} 请求参数。
  */
-function buildPageQuery(identity) {
-  const pcVersion = identity?.clientVersion ?? DEFAULT_PC_VERSION
+function buildPageQuery(identity, pageParams = {}) {
+  const pcVersion = pageParams.pcVersion || identity?.clientVersion || DEFAULT_PC_VERSION
+  const fp = pageParams.fp || identity?.fp || ''
+  const webId = pageParams.webId || identity?.webId || identity?.deviceId || ''
   return new URLSearchParams({
     aid: '497858',
     version_code: '20800',
@@ -59,11 +69,13 @@ function buildPageQuery(identity) {
     samantha_web: '1',
     'use-olympus-account': '1',
     device_id: identity?.deviceId ?? '',
-    fp: identity?.fp ?? '',
-    web_id: identity?.webId ?? identity?.deviceId ?? '',
-    tea_uuid: identity?.deviceId ?? '',
-    web_platform: 'desktop',
+    fp,
+    web_id: webId,
+    tea_uuid: webId,
+    web_platform: 'browser',
     web_tab_id: String(Date.now()),
+    os: 'windows',
+    tz_name: 'Asia/Shanghai',
   })
 }
 
@@ -73,12 +85,13 @@ const ORIGIN = 'https://www.doubao.com'
  * 把端点路径拼成绝对 URL + query。
  * @param {string} path - 端点路径（如 /chat/completion）。
  * @param {object} [identity] - 设备身份。
+ * @param {{fp?: string, webId?: string, pcVersion?: string}} [pageParams] - 页面实测参数。
  * @returns {string} 绝对 URL。
  */
-export function buildPageUrl(path, identity) {
+export function buildPageUrl(path, identity, pageParams = {}) {
   const url = new URL(path, ORIGIN)
   if (url.origin !== ORIGIN || url.username || url.password) throw new Error('仅允许豆包官网地址')
-  for (const [name, value] of buildPageQuery(identity)) {
+  for (const [name, value] of buildPageQuery(identity, pageParams)) {
     url.searchParams.set(name, value)
   }
   return url.href
@@ -115,6 +128,49 @@ export async function waitForPageReady(conn, timeoutMs = 25_000) {
     await sleep(400)
   }
   throw new Error(`客户端页面未就绪（当前 ${last.href || 'about:blank'}，状态 ${last.readyState || 'unknown'}）`)
+}
+
+/**
+ * 从页面读取真实请求参数（网页指纹 / web_id / 客户端版本号）。
+ * 页面自己发消息用的是这一套，和写死的设备身份是两回事。
+ * @param {CdpClient} conn - 页面 CDP 连接。
+ * @returns {Promise<{fp: string, webId: string, pcVersion: string}>} 页面实测参数（读不到时为空串）。
+ */
+export async function readPageParams(conn) {
+  try {
+    const raw = await conn.evaluate(`(() => {
+      try {
+        const cookie = document.cookie || '';
+        const sv = cookie.split(';').map(s => s.trim()).find(s => s.startsWith('s_v_web_id='));
+        const fp = sv ? sv.slice('s_v_web_id='.length) : '';
+        let webId = '';
+        try { webId = JSON.parse(localStorage.getItem('__tea_cache_tokens_497858') || '{}').web_id || '' } catch {}
+        return JSON.stringify({ fp, webId });
+      } catch { return '{}' }
+    })()`)
+    const j = JSON.parse(raw || '{}')
+    return { fp: j.fp || '', webId: j.webId || '', pcVersion: '3.51.0' }
+  } catch {
+    return { fp: '', webId: '', pcVersion: '3.51.0' }
+  }
+}
+
+/**
+ * 等待页面指纹就绪：套壳刚启动时页面可能已 complete 但 cookie/localStorage 还没写入，
+ * 此时若直接发请求会回退成写死的 deviceId 指纹 → 参数矛盾 → 710022004。
+ * @param {CdpClient} conn - 页面 CDP 连接。
+ * @param {number} timeoutMs - 最长等待。
+ * @returns {Promise<{fp: string, webId: string, pcVersion: string}>} 页面实测参数。
+ */
+export async function waitForPageParams(conn, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs
+  let last = { fp: '', webId: '', pcVersion: '3.51.0' }
+  while (Date.now() < deadline) {
+    last = await readPageParams(conn)
+    if (last.fp && last.webId) return last
+    await sleep(300)
+  }
+  return last
 }
 
 /**
@@ -241,9 +297,10 @@ export class ClientSigner {
     await this.ensureStreamBinding()
     // 页面可能刚被导航/刷新：发请求前确认就绪，避免相对 URL 在 about:blank 下解析失败
     await waitForPageReady(this.conn)
+    const pageParams = await waitForPageParams(this.conn)
     const identity = getIdentitySafe().identity
     // 一律用绝对 URL：页面内 fetch 相对路径在 about:blank/非豆包源下会 Failed to parse URL
-    const url = buildPageUrl(path, identity)
+    const url = buildPageUrl(path, identity, pageParams)
     const streamId = globalThis.crypto.randomUUID()
 
     const queue = []
@@ -385,8 +442,9 @@ export class ClientSigner {
   async postJson(path, body, opts = {}) {
     if (!this.conn) await this.connect()
     await waitForPageReady(this.conn)
+    const pageParams = await waitForPageParams(this.conn)
     const identity = getIdentitySafe().identity
-    const url = buildPageUrl(path, identity)
+    const url = buildPageUrl(path, identity, pageParams)
     const headers = { 'content-type': 'application/json', accept: 'application/json', ...(opts.headers ?? {}) }
     const expr = `(async () => {
       const res = await fetch(${JSON.stringify(url)}, {

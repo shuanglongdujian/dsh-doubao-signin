@@ -159,21 +159,23 @@ export async function loginAccount(opts = {}, launch = loginWithBrowser) {
 }
 
 /** 设置页与独立控制台共用的扫码任务。取消后旧任务无法更新新任务的进度。 */
-export function createLoginSession({ login = loginAccount, successPhase = 'success', onResult } = {}) {
+export function createLoginSession({ login = loginAccount, successPhase = 'success', onResult, purpose } = {}) {
+  const verify = purpose === 'verify'
   let current
   let state = { phase: 'idle' }
   return {
     start({ label } = {}) {
-      if (current) return { ...state, ok: true, message: '已有扫码窗口，请完成或取消本次登录。' }
+      if (current) return { ...state, ok: true, message: verify ? state.message : '已有扫码窗口，请完成或取消本次登录。' }
       const controller = new AbortController()
       current = controller
-      state = { phase: 'starting', message: '正在打开扫码窗口…' }
+      state = { phase: 'starting', message: verify ? '正在检查豆包验证状态…' : '正在打开扫码窗口…' }
       const onProgress = message => {
         if (current === controller) state = { phase: 'waiting', message }
       }
       void login({ label, signal: controller.signal, onProgress }).then(result => {
         if (current !== controller) return
-        state = { phase: result.ok ? successPhase : 'error', ok: result.ok, message: result.message }
+        const phase = verify && result.noChallenge ? 'no_challenge' : result.ok ? successPhase : 'error'
+        state = { phase, ok: result.ok, message: result.message }
         onResult?.(result)
       }).catch(error => {
         if (current === controller) state = { phase: 'error', ok: false, message: error.message }
@@ -186,7 +188,7 @@ export function createLoginSession({ login = loginAccount, successPhase = 'succe
     cancel() {
       current?.abort()
       current = null
-      state = { phase: 'idle', message: '已取消扫码登录。' }
+      state = { phase: 'idle', message: verify ? '已结束检查。' : '已取消扫码登录。' }
     },
   }
 }

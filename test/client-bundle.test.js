@@ -699,3 +699,68 @@ test('体检页新增浏览器缓存清理入口（usage/clean 路由 + 按钮�
   assert.ok(host.includes("CACHE_USAGE_ROUTE_PATH = '/plugins/dsh-doubao-signin/cache/usage'"))
   assert.ok(host.includes("CACHE_CLEAN_ROUTE_PATH = '/plugins/dsh-doubao-signin/cache/clean'"))
 })
+
+test('点击冷却横幅验证后，额度页和登录页都显示无滑块结果，不自动解除冷却', async () => {
+  const message = '未出现滑块，尚未确认插件恢复。'
+  const calls = []
+  let noChallenge = false
+  const { reg } = runBundle({
+    fetch: async url => {
+      calls.push(url)
+      if (url.endsWith('/verify/poll')) noChallenge = true
+      const data = url.endsWith('/verify/start') ? { ok: true, phase: 'waiting' }
+        : url.endsWith('/verify/poll') ? { ok: false, phase: 'no_challenge', message }
+        : url.endsWith('/status') ? { ok: true, circuitOpen: true, noChallenge } : null
+      return { ok: !!data, json: async () => data }
+    },
+  })
+  const hooks = []
+  let index, card, mount
+  const react = {
+    ...ReactStub,
+    useState(initial) {
+      const i = index++
+      if (!(i in hooks)) hooks[i] = ReactStub.useState(initial)[0]
+      return [hooks[i], next => { hooks[i] = typeof next === 'function' ? next(hooks[i]) : next }]
+    },
+    useRef(initial) { return hooks[index++] ??= { current: initial } },
+    useEffect(fn) { mount = fn },
+  }
+  reg.factory(name => name === 'react' ? react : undefined).apply({
+    effect: fn => fn(),
+    locale: { register() {}, bind: () => key => key },
+    slots: {
+      inject(_name, fn) { fn(); return () => {} },
+      register(spec, component) { if (spec.name === 'settings.section') card = component; return () => {} },
+    },
+  })
+  const render = () => {
+    index = 0
+    const elements = new Map()
+    function visit(node) {
+      if (Array.isArray(node)) return node.forEach(visit)
+      if (node?.props?.key) elements.set(node.props.key, node)
+      node?.children?.forEach(visit)
+    }
+    visit(card({ t: key => key, surface: 'settings' }))
+    return elements
+  }
+  render()
+  const cleanup = mount()
+  try {
+    await new Promise(resolve => setImmediate(resolve))
+    await render().get('credits-open-verify').props.onClick()
+    await new Promise(resolve => setImmediate(resolve))
+    const result = render()
+    for (const panel of ['credits', 'login']) {
+      assert.equal(result.get(panel + '-circuit-note')?.children[0], message)
+      assert.equal(result.has(panel + '-verify-wait'), false)
+      assert.equal(result.has(panel + '-verify-err'), false)
+    }
+    assert.equal(result.has('credits-open-verify'), false)
+    assert.equal(result.has('credits-reset-circuit'), true)
+    assert.equal(calls.some(url => url.includes('reset')), false)
+  } finally {
+    cleanup()
+  }
+})

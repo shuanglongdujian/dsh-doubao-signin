@@ -135,7 +135,7 @@ export function buildDirectHeaders(cookieHeader, identity) {
 export function detectUpstreamChunkError(text, status = 200) {
   const s = String(text ?? '')
   if (s.includes('710022004')) {
-    return { kind: 'risk', code: 710022004, message: '直连被风控拒绝（710022004，滑块验证）', status }
+    return { kind: 'risk', code: 710022004, message: '直连请求被豆包拦截（710022004）', status }
   }
   if (s.includes('710022002')) {
     return { kind: 'risk', code: 710022002, message: '直连触发频控拦截（710022002，请稍后重试或走客户端签名通道）', status }

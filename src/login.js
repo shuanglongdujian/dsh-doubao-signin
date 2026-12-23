@@ -17,6 +17,7 @@
  *
  * @module src/login.js
  */
+import { waitForManualCheck, VERIFY_HINTS } from './manual-verification.js'
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
@@ -223,8 +224,7 @@ export async function loginWithBrowser(opts = {}) {
   const platform = opts.platform ?? process.platform
   const port = opts.port ?? 0
   const verifying = opts.verifyUid != null
-  let sawChallenge = false
-  const cancelled = { ok: false, message: '已取消扫码登录。' }
+  const cancelled = { ok: false, message: verifying ? '已取消验证。' : '已取消扫码登录。' }
   if (opts.signal?.aborted) return cancelled
   const timeoutMs = opts.timeoutMs ?? 180_000
   const say = opts.onProgress ?? (() => {})
@@ -254,15 +254,16 @@ export async function loginWithBrowser(opts = {}) {
   const deadline = Date.now() + timeoutMs
   let conn = null
   let stopped = false
+  let keepWindow = false
   const stop = () => {
     stopped = true
     conn?.close()
-    if (!child.killed) child.kill()
+    if (!keepWindow && !child.killed) child.kill()
   }
   child.once('error', () => { stopped = true })
   child.once('exit', () => { stopped = true; conn?.close() })
   opts.signal?.addEventListener('abort', stop, { once: true })
-  const interrupted = () => opts.signal?.aborted ? cancelled : { ok: false, message: '登录窗口已关闭或启动失败，请重新扫码。' }
+  const interrupted = () => opts.signal?.aborted ? cancelled : verifying ? { ok: false, message: VERIFY_HINTS.closed } : { ok: false, message: '登录窗口已关闭或启动失败，请重新扫码。' }
   try {
     // 等页面起来
     let page
@@ -288,24 +289,16 @@ export async function loginWithBrowser(opts = {}) {
     // Network.getCookies 是 browser-level 命令，通常不需要 enable；
     // 但部分 Chromium 版本要求先开启 Network domain，否则返回空列表。
     try { await conn.call('Network.enable') } catch { /* 不影响 getCookies */ }
-    say(verifying ? '请在验证窗口内手动完成验证。如未出现验证提示，可手动操作页面触发验证。插件不会代发消息。' : '已连上页面，请在弹出的浏览器窗口里扫码登录。')
+    if (verifying) {
+      const status = await waitForManualCheck(conn, { ...opts, deadline })
+      keepWindow = status.noChallenge === true
+      if (!status.ok || stopped) return stopped ? interrupted() : status
+    } else {
+      say('已连上页面，请在弹出的浏览器窗口里扫码登录。')
+    }
 
-    // 轮询 cookie
     let cookies = []
     while (!stopped && Date.now() < deadline) {
-      if (verifying) {
-        const pageState = await conn.evaluate(`(() => {
-          if (location.origin !== 'https://www.doubao.com') return null
-          const visible = el => el && el.getBoundingClientRect().width > 8 && el.getBoundingClientRect().height > 8
-          const challenge = Array.from(document.querySelectorAll('[class*="captcha"], [id*="captcha"], [class*="secsdk"], iframe[src*="captcha"]')).some(visible)
-          return challenge ? 'challenge' : visible(document.querySelector('.ProseMirror, [contenteditable="true"]')) ? 'composer' : null
-        })()`).catch(() => null)
-        if (pageState === 'challenge') sawChallenge = true
-        if (!sawChallenge || pageState !== 'composer') {
-          await sleep(850)
-          continue
-        }
-      }
       try {
         const res = await conn.call('Network.getCookies', { urls: ['https://www.doubao.com', LOGIN_URL] })
         // 核心会话 cookie 可能在 .doubao.com / www.doubao.com / passport.doubao.com
@@ -355,7 +348,7 @@ export async function openVerifyBrowser(opts = {}, launch = loginWithBrowser) {
         return { ok: false, message: '验证账号发生变化，未覆盖原登录信息。' }
       }
       saveCredentials(pairs, opts.accountId)
-      return { ok: true, message: '已检测到人工验证完成，已同步当前账号。请重试原请求。' }
+      return { ok: true, message: '验证提示已关闭，已同步当前账号。请先确认豆包能正常回复，再结束本地冷却。' }
     },
   })
 }

@@ -318,7 +318,7 @@ test('registerQuotaRoute：状态暴露 circuitOpen 且 /circuit/reset 仅允许
   let circuitOpen = true
   registerQuotaRoute(h.ctx, {
     readQuota: async () => ({ ok: true }),
-    readStatus: async () => ({ circuitOpen, circuitRemainingSec: circuitOpen ? 320 : 0 }),
+    readStatus: async () => ({ circuitOpen, noChallenge: true, circuitRemainingSec: circuitOpen ? 320 : 0 }),
     resetCircuit: () => {
       circuitOpen = false
       return { ok: true, circuitOpen: false, circuitRemainingSec: 0, message: '已解除风控冷却' }
@@ -332,6 +332,7 @@ test('registerQuotaRoute：状态暴露 circuitOpen 且 /circuit/reset 仅允许
   await statusHandler(h.makeReq('GET', { host: '127.0.0.1:8793' }), s1)
   assert.equal(s1.body.circuitOpen, true)
   assert.equal(s1.body.circuitRemainingSec, 320)
+  assert.equal(s1.body.noChallenge, true)
 
   const getRes = h.makeRes()
   await resetHandler(h.makeReq('GET', { host: '127.0.0.1:8793' }), getRes)
@@ -346,6 +347,9 @@ test('registerQuotaRoute：状态暴露 circuitOpen 且 /circuit/reset 仅允许
   assert.equal(okRes.statusCode, 200)
   assert.equal(okRes.body.ok, true)
   assert.equal(okRes.body.circuitOpen, false)
+  const s2 = h.makeRes()
+  await statusHandler(h.makeReq('GET', { host: '127.0.0.1:8793' }), s2)
+  assert.equal(s2.body.noChallenge, false)
 })
 
 test('registerQuotaRoute：/media/jobs 与 /media/resume /media/cancel 路由受 loopback 与方法约束保护', async () => {

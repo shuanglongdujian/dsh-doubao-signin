@@ -707,11 +707,9 @@ function Doubaocard(props) {
       setVerify({ phase, message: data?.message ?? '' })
       if (phase === 'waiting' || phase === 'starting') {
         verifyPollTimer.current = setTimeout(() => { void pollVerify(attempt) }, LOGIN_POLL_INTERVAL_MS)
-      } else if (phase === 'success') {
-        setCircuitNotice(data?.message || t('circuit.cleared'))
-        void refreshStatus(true)
+      } else if (phase === 'success' || phase === 'no_challenge') {
+        setCircuitNotice(data?.message || (phase === 'success' ? t('action.verifyOk') : t('action.noChallenge')))
         void refreshPluginStatus()
-        void refreshCatalogModels(false)
       }
     } catch (error) {
       if (quotaMounted.current && attempt === verifyAttempt.current) setVerify({ phase: 'error', message: String(error?.message ?? error) })
@@ -720,6 +718,7 @@ function Doubaocard(props) {
 
   const startVerify = async () => {
     const attempt = ++verifyAttempt.current
+    setCircuitNotice('')
     if (verifyPollTimer.current !== null) clearTimeout(verifyPollTimer.current)
     setVerify({ phase: 'starting', message: t('action.starting') })
     try {
@@ -768,7 +767,9 @@ function Doubaocard(props) {
       })
       const data = await response.json().catch(() => ({}))
       if (response.ok && data?.ok !== false) {
-        setPluginStatus(cur => ({ ...(cur ?? {}), circuitOpen: false, circuitRemainingSec: 0 }))
+        if (verify?.phase === 'starting' || verify?.phase === 'waiting') await cancelVerify()
+        setVerify({ phase: 'idle' })
+        setPluginStatus(cur => ({ ...(cur ?? {}), circuitOpen: false, rateLimited: false, noChallenge: false, circuitRemainingSec: 0 }))
         setCircuitNotice(data?.message || t('circuit.cleared'))
       }
     } catch {
@@ -1089,12 +1090,19 @@ function Doubaocard(props) {
   const gwListening = pluginStatus?.gatewayListening === true
   const gwPort = pluginStatus?.gatewayPort ?? value.openaiGatewayPort ?? 8793
   const circuitOpen = pluginStatus?.circuitOpen === true
+  const rateLimited = circuitOpen && pluginStatus?.rateLimited === true
+  const noChallenge = circuitOpen && pluginStatus?.noChallenge === true
+  const circuitHint = rateLimited ? 'circuit.rateLimit' : noChallenge ? 'action.noChallenge' : 'circuit.banner'
+  const verifying = verify?.phase === 'starting' || verify?.phase === 'waiting'
   const circuitRemainSec = Number(pluginStatus?.circuitRemainingSec ?? 0)
   const openAiUrl = `http://127.0.0.1:${gwPort}/v1`
   const anthropicUrl = `http://127.0.0.1:${gwPort}`
   const mcpUrl = `http://127.0.0.1:${gwPort}/mcp`
 
-  const circuitAlertBox = keyPrefix => (!circuitOpen && !circuitNotice) ? null : h('div', {
+  // 新的冷却不能沿用上一轮的重置或验证提示。
+  const visibleNotice = circuitOpen && (rateLimited || verify?.phase === 'idle'
+    || (verify?.phase === 'no_challenge' && !noChallenge)) ? '' : circuitNotice
+  const circuitAlertBox = keyPrefix => (!circuitOpen && !visibleNotice && !verifying && verify?.phase !== 'error') ? null : h('div', {
     key: `${keyPrefix}-circuit`,
     className: 'dsm-doubao-signin-box',
   },
@@ -1103,19 +1111,19 @@ function Doubaocard(props) {
           h('span', { className: 'dsm-doubao-signin-badge dsm-doubao-signin-badge-warn' },
             `${t('badge.circuit.open')}${circuitRemainSec > 0 ? ` (${circuitRemainSec}s)` : ''}`),
           h('div', { className: 'dsm-doubao-signin-bar-actions' },
-            button(`${keyPrefix}-open-verify`, (verify?.phase === 'starting' || verify?.phase === 'waiting') ? t('action.verifying') : t('action.verify'), startVerify, 'outline', verify?.phase === 'starting' || verify?.phase === 'waiting'),
-            button(`${keyPrefix}-reset-circuit`, resettingCircuit ? t('action.resetting') : t('action.resetCircuit'), resetCircuitAction, 'primary', resettingCircuit)))
+            !rateLimited && !noChallenge && !verifying ? button(`${keyPrefix}-open-verify`, t('action.verify'), startVerify, 'outline') : null,
+            !rateLimited ? button(`${keyPrefix}-reset-circuit`, resettingCircuit ? t('action.resetting') : t('action.resetCircuit'), resetCircuitAction, 'outline', resettingCircuit) : null))
       : null,
-    // 验证进度/错误也要在**点按钮的这个横幅里**显示——否则用户在额度页点了
-    // 横幅上的「打开验证页过滑块」，失败时只看到按钮没变化，像是"点了没反应"。
+    verifying ? button(`${keyPrefix}-cancel-verify`, t('action.cancel'), cancelVerify, 'outline') : null,
+    // 两处入口都显示验证进度。
     (verify?.phase === 'starting' || verify?.phase === 'waiting')
       ? h('p', { key: `${keyPrefix}-verify-wait`, className: 'dsm-doubao-signin-hint' }, verify?.message || t('action.verifying'))
       : null,
     verify?.phase === 'error'
       ? h('p', { key: `${keyPrefix}-verify-err`, className: 'dsm-doubao-signin-error' }, verify?.message || t('action.verify'))
       : null,
-    circuitOpen ? h('p', { key: `${keyPrefix}-circuit-hint`, className: 'dsm-doubao-signin-hint' }, t('circuit.banner')) : null,
-    circuitNotice ? h('p', { key: `${keyPrefix}-circuit-note`, className: 'dsm-doubao-signin-note' }, circuitNotice) : null)
+    circuitOpen && !visibleNotice && !verifying ? h('p', { key: `${keyPrefix}-circuit-hint`, className: 'dsm-doubao-signin-hint' }, t(circuitHint)) : null,
+    visibleNotice ? h('p', { key: `${keyPrefix}-circuit-note`, className: 'dsm-doubao-signin-note' }, visibleNotice) : null)
 
   const activeTheme = ['auto', 'light', 'dark'].includes(themeOverride || value.theme || pluginStatus?.theme)
     ? (themeOverride || value.theme || pluginStatus?.theme)
@@ -1380,13 +1388,9 @@ function Doubaocard(props) {
     const items = []
     const phase = login?.phase ?? 'idle'
     const vPhase = verify?.phase ?? 'idle'
-    const verifyBtn = button(
-      'verify-start',
-      (vPhase === 'starting' || vPhase === 'waiting') ? t('action.verifying') : t('action.verify'),
-      startVerify,
-      'outline',
-      vPhase === 'starting' || vPhase === 'waiting',
-    )
+    const verifyBtn = rateLimited
+      ? h('span', { key: 'verify-limit', className: 'dsm-doubao-signin-hint' }, t('circuit.rateLimit'))
+      : button('verify-start', verifying ? t('action.verifying') : t('action.verify'), startVerify, 'outline', verifying)
     if (phase === 'idle') {
       items.push(h('p', { key: 'login-idle', className: 'dsm-doubao-signin-hint' }, t('signedOut')))
       items.push(h('input', {
@@ -1444,8 +1448,6 @@ function Doubaocard(props) {
         h('div', { className: 'dsm-doubao-signin-bar-actions' },
           button('verify-cancel', t('action.cancel'), cancelVerify, 'outline'))))
       items.push(h('p', { key: 'verify-msg', className: 'dsm-doubao-signin-hint' }, verify?.message ?? ''))
-    } else if (vPhase === 'success') {
-      items.push(h('p', { key: 'verify-ok', className: 'dsm-doubao-signin-hint' }, `${t('action.verifyOk')}：${verify?.message ?? ''}`))
     } else if (vPhase === 'error') {
       items.push(h('p', { key: 'verify-err', className: 'dsm-doubao-signin-error' }, verify?.message ?? ''))
     }

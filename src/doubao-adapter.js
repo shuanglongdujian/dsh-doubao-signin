@@ -8,6 +8,7 @@
  *
  * @module src/doubao-adapter.js
  */
+import { RISK_MESSAGE } from './hardening.js'
 import { randomUUID } from 'node:crypto'
 import { CREATIVE_MODELS, MODELS, isGptImageModel, isMuseModel, modelReasoningInfo } from './protocol.js'
 import { createDoubaoEngine, parseModelMode } from './doubao-engine.js'
@@ -223,10 +224,10 @@ export function createDoubaoAdapter(deps) {
       const localModels = baseEntries.map(([id, m]) => ({
         provider,
         id: `${id}:local`,
-        name: formatModelDisplayName(m.name ?? id, '本地', m),
+        name: formatModelDisplayName(m.name ?? id, '本地工具', m),
         description: m.agentMode === 1
-          ? '工作模式，推荐用于本地工具调用。请在执行前核对工具名称和参数。'
-          : '对话模型不保证调用工具，可能只返回文字。如需操作本机文件，请选择工作模型的本地版本。',
+          ? '豆包云端生成回复，工作模式推荐用于本地工具调用。请在执行前核对工具名称和参数。'
+          : '豆包云端生成回复。对话模型不保证调用工具，可能只返回文字。如需操作本机文件，请选择工作模型的本地版本。',
         badge: { text: { en: 'Local', zh: '本地' }, tone: 'success' },
         inputModalities: ['text'],
       }))
@@ -241,7 +242,7 @@ export function createDoubaoAdapter(deps) {
       const creative = CREATIVE_MODELS[canonical]
       const known = creative ?? catalog[canonical] ?? MODELS[canonical]
       const reasoning = modelReasoningInfo(canonical, catalog)
-      const modeLabel = creative ? '' : (parsed.mode === 'local' ? '本地' : '云端')
+      const modeLabel = creative ? '' : (parsed.mode === 'local' ? '本地工具' : '云端')
       const displayName = known?.name
         ? (creative ? known.name : formatModelDisplayName(known.name, modeLabel, known))
         : model
@@ -251,7 +252,9 @@ export function createDoubaoAdapter(deps) {
         provider,
         id: model,
         name: displayName,
-        ...(known?.desc ? { description: known.desc } : {}),
+        ...(parsed.mode === 'local' && !creative
+          ? { description: '由豆包云端生成回复，DSH 在本机执行工具，需要联网。' }
+          : known?.desc ? { description: known.desc } : {}),
         inputModalities: creative ? ['text', 'image'] : ['text'],
         ...(reasoning ? { reasoning } : {}),
         context: { contextWindow: effectiveWindow },
@@ -523,12 +526,8 @@ export function createDoubaoAdapter(deps) {
         }
       } catch (error) {
         const msg = String(error?.message ?? error)
-        if (/710022004|人机验证|滑块/.test(msg) && !error.code && !/冷却|熔断/.test(msg)) {
-          throw new Error(
-            '豆包拒绝了这次请求（风控 710022004，需要人机验证）。'
-            + '可行路径：① 在豆包网页端或弹出的独立浏览器窗口手工过一次滑块验证；'
-            + '② 然后在设置页「豆包」点击「解除风控冷却」或重新「扫码登录」后重试。',
-          )
+        if (/710022004/.test(msg) && !error.code && !/冷却|熔断/.test(msg)) {
+          throw new Error(RISK_MESSAGE)
         }
         throw error
       }

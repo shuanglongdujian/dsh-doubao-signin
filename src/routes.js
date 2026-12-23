@@ -819,6 +819,8 @@ export function registerQuotaRoute(ctx, {
               gatewayListening: info?.gatewayListening === true,
               accountCount: Number(info?.accountCount ?? 0),
               circuitOpen: info?.circuitOpen === true,
+              rateLimited: info?.rateLimited === true,
+              noChallenge: info?.circuitOpen === true && info?.noChallenge === true,
               circuitRemainingSec: Number(info?.circuitRemainingSec ?? 0),
               theme: ['auto', 'light', 'dark'].includes(info?.theme) ? info.theme : 'auto',
             })

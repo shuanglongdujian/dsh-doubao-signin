@@ -326,7 +326,10 @@ export class Circuit {
     this.accountRiskTtlMs = Math.max(0, opts.accountRiskTtlMs ?? DEFAULT_ACCOUNT_RISK_TTL_MS)
     this.stateFile = typeof opts.stateFile === 'string' ? opts.stateFile : ''
     this.openUntil = 0
+    this.reasonCode = 0
+    this.via = ''
     this.accountFlags = {}
+    this.noChallenge = false
     this._load()
   }
 
@@ -337,6 +340,9 @@ export class Circuit {
     const now = Date.now()
     if (typeof parsed.openUntil === 'number' && parsed.openUntil > now) {
       this.openUntil = parsed.openUntil
+      this.reasonCode = Number(parsed.reasonCode) || 0
+      this.noChallenge = this.reasonCode === RISK_CODE && parsed.noChallenge === true
+      this.via = parsed.via === 'cdp' ? 'cdp' : parsed.via === 'direct' ? 'direct' : ''
     }
     if (parsed.accounts && typeof parsed.accounts === 'object') {
       for (const [k, until] of Object.entries(parsed.accounts)) {
@@ -359,6 +365,9 @@ export class Circuit {
         schema: RISK_STATE_SCHEMA,
         updatedAt: new Date(now).toISOString(),
         openUntil: this.openUntil > now ? this.openUntil : 0,
+        reasonCode: this.open ? this.reasonCode : 0,
+        noChallenge: this.open && this.noChallenge,
+        via: this.open ? this.via : '',
         accounts: cleanAccounts,
       }, null, 2), 'utf8')
     } catch {
@@ -377,8 +386,18 @@ export class Circuit {
   }
 
   /** 打开熔断并持久化。 @returns {void} */
-  trip() {
+  trip(code = 0, via = '') {
+    this.reasonCode = Number(code) || 0
+    this.noChallenge = false
+    this.via = via
     this.openUntil = Date.now() + this.cooldownMs
+    this._save()
+  }
+
+  // 验证窗口可能比本次冷却活得更久，不能把旧窗口的观察结果记入下一次拦截。
+  markNoChallenge(openUntil) {
+    if (!this.open || this.openUntil !== openUntil || this.reasonCode !== RISK_CODE) return
+    this.noChallenge = true
     this._save()
   }
 
@@ -408,18 +427,22 @@ export class Circuit {
       delete this.accountFlags[String(accountKey)]
     } else {
       this.openUntil = 0
+      this.noChallenge = false
+      this.reasonCode = 0
+      this.via = ''
       this.accountFlags = {}
     }
     this._save()
   }
 }
 
-/** 上游风控拒绝的 SSE 错误码（"rate limit" 文案下的滑块验证）。 */
+/** 上游拒绝请求时的错误码，不能据此判断页面是否出现滑块。 */
 export const RISK_CODE = 710022004
+export const RISK_MESSAGE = '豆包拦截了插件请求（710022004）。若豆包显示人机验证，请手动完成。若未显示滑块，请等待冷却，不要反复重发。'
 
 /** 上游审核/风控错误的分类结果。 */
 export const FailureKind = {
-  /** 鲨鱼风控滑块：需要人工在客户端过验证。 */
+  /** 上游风控或频率限制。 */
   RISK: 'risk',
   /** 内容审核：换措辞可解。 */
   MODERATED: 'moderated',
@@ -442,7 +465,7 @@ export function classifyFailure(body) {
     return { kind: FailureKind.UPSTREAM, message: '豆包上游只返回了通用失败提示，未提供具体错误码。' }
   }
   const codeHit = /710022004/.exec(s)
-  if (codeHit) return { kind: FailureKind.RISK, code: RISK_CODE, message: '上游风控要求人机验证（710022004）。在豆包客户端里完成一次滑块/验证后即可恢复；插件在冷却期内不再自动发请求。' }
+  if (codeHit) return { kind: FailureKind.RISK, code: RISK_CODE, message: RISK_MESSAGE }
   if (/710022002/.test(s)) return { kind: FailureKind.RISK, code: 710022002, message: '豆包上游提示访问频繁（710022002），请稍候再试。' }
   if (/710012001/.test(s)) return { kind: FailureKind.UPSTREAM, code: 710012001, message: '豆包登录态已失效（710012001），请重新扫码登录。' }
   if (isRefusal(s)) return { kind: FailureKind.MODERATED, message: '豆包内容审核拦截了本次请求（不是模型故障）。换一种措辞或减少注入内容后重试。' }

@@ -655,6 +655,7 @@ describe('四项增强特性：模型倍率显示、持久风控记忆、对话 
       const engine = createDoubaoEngine({
         config: { directFirst: true, allowBrowserRelay: true, minIntervalMs: 0 },
         riskStateFile: stateFile,
+        listAccounts: () => [],
         cookieSource: async () => ({ header: 'sessionid=x', source: 'saved', ready: true, account: { id: 'acc-1' } }),
         canBrowserRelay: () => true,
         browserRelay: async () => {

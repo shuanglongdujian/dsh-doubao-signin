@@ -10,7 +10,7 @@
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { buildPageUrl, waitForPageReady } from '../src/signer.js'
+import { buildPageUrl, readPageParams, waitForPageParams, waitForPageReady } from '../src/signer.js'
 
 test('buildPageUrl 只在官网地址上补充查询参数，保留原路径和查询值', () => {
   const url = new URL(buildPageUrl('/chat/completion?lang=zh', { deviceId: 'device-test' }))
@@ -32,6 +32,48 @@ test('buildPageUrl 页面参数缺失时回退到设备身份（不产出空 fp/
   assert.equal(q.get('fp'), 'verify_dev1')
   assert.equal(q.get('web_id'), 'web1')
   assert.equal(q.get('pc_version'), '2.38.16')
+})
+
+test('buildPageUrl 优先用页面实测指纹（fp/web_id/pc_version），不写死 desktop', () => {
+  const identity = { deviceId: '7715270280029455881', fp: 'verify_old', webId: 'old', clientVersion: '2.38.16' }
+  const page = { fp: 'verify_page_abc', webId: '7722102776558700086', pcVersion: '3.51.0' }
+  const q = new URL(buildPageUrl('/chat/completion', identity, page)).searchParams
+  assert.equal(q.get('fp'), 'verify_page_abc')
+  assert.equal(q.get('web_id'), '7722102776558700086')
+  assert.equal(q.get('tea_uuid'), '7722102776558700086')
+  assert.equal(q.get('pc_version'), '3.51.0')
+  assert.equal(q.get('web_platform'), 'browser')
+  assert.equal(q.get('os'), 'windows')
+  assert.equal(q.get('tz_name'), 'Asia/Shanghai')
+  assert.equal(q.get('device_id'), '7715270280029455881')
+})
+
+test('waitForPageParams：页面指纹还没写入时等待，写入后才返回', async () => {
+  let calls = 0
+  const conn = {
+    async evaluate() {
+      calls += 1
+      return calls < 3 ? JSON.stringify({ fp: '', webId: '' }) : JSON.stringify({ fp: 'verify_x', webId: 'web_x' })
+    },
+  }
+  const p = await waitForPageParams(conn, 5000)
+  assert.equal(p.fp, 'verify_x')
+  assert.equal(p.webId, 'web_x')
+  assert.ok(calls >= 3)
+})
+
+test('waitForPageParams：一直读不到就返回空值（由调用方回退），不无限等', async () => {
+  const conn = { async evaluate() { return '{}' } }
+  const t0 = Date.now()
+  const p = await waitForPageParams(conn, 500)
+  assert.equal(p.fp, '')
+  assert.ok(Date.now() - t0 >= 400)
+})
+
+test('readPageParams：evaluate 抛错时不炸，返回空参数', async () => {
+  const conn = { async evaluate() { throw new Error('context destroyed') } }
+  const p = await readPageParams(conn)
+  assert.deepEqual(p, { fp: '', webId: '', pcVersion: '3.51.0' })
 })
 
 test('waitForPageReady：about:blank 会等待，直到页面落到豆包', async () => {

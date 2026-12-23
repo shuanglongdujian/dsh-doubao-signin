@@ -20,6 +20,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { findClient, listTargets, runCheckin } from './src/checkin.js'
+import { verifyDesktop } from './src/manual-verification.js'
 import { loadCredentials, saveCredentials, openVerifyBrowser, resolveCookieHeader } from './src/login.js'
 import { CREATIVE_MODELS, MODELS } from './src/protocol.js'
 import { createDoubaoEngine, parseModelMode, resolveDoubaoModel } from './src/doubao-engine.js'
@@ -1155,7 +1156,7 @@ export async function apply(ctx, rawConfig = {}) {
           : '本机反代网关: 未启用（设置 openaiGatewayEnabled: true 或运行 npm run gateway）',
       )
       if (engine.circuit.open) {
-        parts.push(`风控冷却: 熔断中（还剩 ${Math.ceil(engine.circuit.remainingMs / 1000)}s；完成验证后可在设置页点「解除风控冷却」）`)
+        parts.push(`风控冷却: 熔断中（还剩 ${Math.ceil(engine.circuit.remainingMs / 1000)}s；本插件的豆包模型共用冷却，清除本地计时无法解除服务端限制）`)
       }
 
       let checkin
@@ -1576,21 +1577,31 @@ export async function apply(ctx, rawConfig = {}) {
       },
     })
     const verification = createLoginSession({
+      purpose: 'verify',
       login: async opts => {
+        const { circuit } = engine
+        if (circuit.open && circuit.reasonCode === 710022002) {
+          return { ok: false, message: '访问频繁（710022002），没有要求滑块验证。请等待 ' + Math.ceil(circuit.remainingMs / 1000) + ' 秒后再试。' }
+        }
+        const { openUntil } = circuit
+        const observe = async promise => {
+          const result = await promise
+          if (!opts.signal.aborted && result.noChallenge) circuit.markNoChallenge(openUntil)
+          return result
+        }
+        const via = circuit.open ? circuit.via : ''
+        if (via === 'cdp' || (!via && config.directFirst === false)) {
+          opts.onProgress('正在显示原豆包客户端，请在该窗口检查验证提示。')
+          return observe(verifyDesktop({ ...opts, port: config.cdpPort, exePath: config.exePath, targetId: signer?.targetId }))
+        }
         const selected = resolvePoolCookie()
         if (!selected?.header || selected.blocked) {
           return { ok: false, message: '请先扫码登录或启用要验证的账号。' }
         }
-        const result = await openVerifyBrowser({ ...opts, accountId: selected.account?.dir })
-        return { ...result, accountKey: selected.account?.id }
+        return observe(openVerifyBrowser({ ...opts, accountId: selected.account?.dir }))
       },
       onResult(result) {
         activityLog.record({ action: 'verify', status: result.ok ? 'ok' : 'warn', summary: result.message })
-        if (!result.ok) return
-        engine.circuit.reset(result.accountKey)
-        identityCache = undefined
-        invalidateDiscovery()
-        void runOnlineDiscovery(true).catch(() => {})
       },
     })
     scoped.effect?.(() => () => { login.cancel(); verification.cancel() })
@@ -1640,6 +1651,8 @@ export async function apply(ctx, rawConfig = {}) {
         gatewayListening,
         accountCount: listEnabledAccounts().length,
         circuitOpen: engine.circuit.open,
+        rateLimited: engine.circuit.open && engine.circuit.reasonCode === 710022002,
+        noChallenge: engine.circuit.open && engine.circuit.noChallenge,
         circuitRemainingSec: engine.circuit.open ? Math.ceil(engine.circuit.remainingMs / 1000) : 0,
         theme: ['auto', 'light', 'dark'].includes(config.theme) ? config.theme : 'auto',
       }),
@@ -1696,7 +1709,7 @@ export async function apply(ctx, rawConfig = {}) {
         engine.circuit.reset()
         log('用户手动解除了风控熔断冷却')
         activityLog.record({ action: 'circuit_reset', status: 'ok', summary: '手动解除风控熔断冷却' })
-        return { ok: true, circuitOpen: false, circuitRemainingSec: 0, message: '已解除风控冷却，可立即重试。' }
+        return { ok: true, circuitOpen: false, circuitRemainingSec: 0, message: '已解除本地冷却。此操作不会改变豆包服务端的限制。' }
       },
       readModels: () => describeEffectiveCatalog(),
       refreshModels: async () => {
