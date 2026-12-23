@@ -16,10 +16,14 @@ function Doubaocard(props) {
   const loginPollTimer = react.useRef(null)
   const loginAttempt = react.useRef(0)
   const accountRequest = react.useRef(0)
+  const verifyAttempt = react.useRef(0)
   const verifyPollTimer = react.useRef(null)
   const musePollTimer = react.useRef(null)
   const museOAuthPollTimer = react.useRef(null)
   const [tab, setTab] = react.useState('credits')
+  const [cacheUsage, setCacheUsage] = react.useState(null)
+  const [cacheCleaning, setCacheCleaning] = react.useState(false)
+  const [cacheNotice, setCacheNotice] = react.useState('')
   const [tasks, setTasks] = react.useState(null)
   const [tasksLoading, setTasksLoading] = react.useState(false)
   const tasksLoadingRef = react.useRef(false)
@@ -417,6 +421,43 @@ function Doubaocard(props) {
     }
   }, [])
 
+  const refreshCacheUsage = react.useCallback(async () => {
+    try {
+      const response = await fetch(CACHE_USAGE_PATH, {
+        method: 'GET', credentials: 'same-origin', headers: { accept: 'application/json' },
+        signal: AbortSignal.timeout(20_000),
+      })
+      const data = await response.json().catch(() => null)
+      if (quotaMounted.current) setCacheUsage(response.ok && data?.ok ? data : null)
+    } catch { /* ignore */ }
+  }, [])
+
+  const cleanBrowserCache = react.useCallback(async () => {
+    if (cacheCleaning) return
+    setCacheCleaning(true)
+    setCacheNotice('')
+    try {
+      const response = await fetch(CACHE_CLEAN_PATH, {
+        method: 'POST', credentials: 'same-origin', headers: { accept: 'application/json' },
+        signal: AbortSignal.timeout(60_000),
+      })
+      const data = await response.json().catch(() => null)
+      if (quotaMounted.current) {
+        if (!response.ok || !Number.isFinite(data?.freedBytes)) {
+          setCacheNotice(`清理失败: ${data?.error ?? '未知错误'}`)
+        } else {
+          const skipped = Array.isArray(data?.failed) && data.failed.length ? `（${data.failed.length} 项无法安全清理，已跳过）` : ''
+          setCacheNotice(`已释放约 ${data?.freedMB ?? 0} MB 浏览器缓存${skipped}`)
+        }
+      }
+      await refreshCacheUsage()
+    } catch (error) {
+      if (quotaMounted.current) setCacheNotice(`清理失败: ${String(error?.message ?? error)}`)
+    } finally {
+      if (quotaMounted.current) setCacheCleaning(false)
+    }
+  }, [cacheCleaning, refreshCacheUsage])
+
   const refreshTasks = react.useCallback(async () => {
     if (tasksLoadingRef.current) return
     const request = {}
@@ -653,8 +694,8 @@ function Doubaocard(props) {
     }
   }
 
-  const pollVerify = async () => {
-    if (!quotaMounted.current) return
+  const pollVerify = async attempt => {
+    if (!quotaMounted.current || attempt !== verifyAttempt.current) return
     try {
       const response = await fetch(VERIFY_POLL_PATH, {
         credentials: 'same-origin',
@@ -662,10 +703,10 @@ function Doubaocard(props) {
       })
       const data = await response.json()
       const phase = data?.phase ?? 'waiting'
-      if (!quotaMounted.current) return
+      if (!quotaMounted.current || attempt !== verifyAttempt.current) return
       setVerify({ phase, message: data?.message ?? '' })
       if (phase === 'waiting' || phase === 'starting') {
-        verifyPollTimer.current = setTimeout(() => { void pollVerify() }, LOGIN_POLL_INTERVAL_MS)
+        verifyPollTimer.current = setTimeout(() => { void pollVerify(attempt) }, LOGIN_POLL_INTERVAL_MS)
       } else if (phase === 'success') {
         setCircuitNotice(data?.message || t('circuit.cleared'))
         void refreshStatus(true)
@@ -673,11 +714,12 @@ function Doubaocard(props) {
         void refreshCatalogModels(false)
       }
     } catch (error) {
-      if (quotaMounted.current) setVerify({ phase: 'error', message: String(error?.message ?? error) })
+      if (quotaMounted.current && attempt === verifyAttempt.current) setVerify({ phase: 'error', message: String(error?.message ?? error) })
     }
   }
 
   const startVerify = async () => {
+    const attempt = ++verifyAttempt.current
     if (verifyPollTimer.current !== null) clearTimeout(verifyPollTimer.current)
     setVerify({ phase: 'starting', message: t('action.starting') })
     try {
@@ -686,15 +728,21 @@ function Doubaocard(props) {
         credentials: 'same-origin',
         headers: { accept: 'application/json' },
       })
-      const data = await response.json()
+      const data = await response.json().catch(() => ({}))
+      if (!quotaMounted.current || attempt !== verifyAttempt.current) return
+      if (!response.ok || data?.ok === false) {
+        setVerify({ phase: 'error', message: data?.message || `验证启动失败 (HTTP ${response.status})` })
+        return
+      }
       setVerify({ phase: data?.phase ?? 'waiting', message: data?.message ?? '' })
-      void pollVerify()
+      void pollVerify(attempt)
     } catch (error) {
-      setVerify({ phase: 'error', message: String(error?.message ?? error) })
+      if (quotaMounted.current && attempt === verifyAttempt.current) setVerify({ phase: 'error', message: String(error?.message ?? error) })
     }
   }
 
   const cancelVerify = async () => {
+    ++verifyAttempt.current
     if (verifyPollTimer.current !== null) {
       clearTimeout(verifyPollTimer.current)
       verifyPollTimer.current = null
@@ -988,7 +1036,7 @@ function Doubaocard(props) {
     if (draft === null || typeof settingsScope?.set !== 'function') return
     for (const key of [
       'ephemeral', 'directFirst', 'allowBridgeFallback', 'relaunchClient',
-      'autoCheckin', 'includeWorkModels', 'openaiGatewayEnabled', 'openaiGatewayPort',
+      'autoCheckin', 'includeWorkModels', 'includeLocalModels', 'openaiGatewayEnabled', 'openaiGatewayPort',
       'allowSpend', 'allowVideoSpend', 'notifyDesktop', 'minCreditsToKeep',
       'fallbackImageBaseUrl', 'fallbackImageModel', 'theme',
     ]) {
@@ -1058,8 +1106,16 @@ function Doubaocard(props) {
             button(`${keyPrefix}-open-verify`, (verify?.phase === 'starting' || verify?.phase === 'waiting') ? t('action.verifying') : t('action.verify'), startVerify, 'outline', verify?.phase === 'starting' || verify?.phase === 'waiting'),
             button(`${keyPrefix}-reset-circuit`, resettingCircuit ? t('action.resetting') : t('action.resetCircuit'), resetCircuitAction, 'primary', resettingCircuit)))
       : null,
-    circuitOpen ? h('p', { className: 'dsm-doubao-signin-hint' }, t('circuit.banner')) : null,
-    circuitNotice ? h('p', { className: 'dsm-doubao-signin-note' }, circuitNotice) : null)
+    // 验证进度/错误也要在**点按钮的这个横幅里**显示——否则用户在额度页点了
+    // 横幅上的「打开验证页过滑块」，失败时只看到按钮没变化，像是"点了没反应"。
+    (verify?.phase === 'starting' || verify?.phase === 'waiting')
+      ? h('p', { key: `${keyPrefix}-verify-wait`, className: 'dsm-doubao-signin-hint' }, verify?.message || t('action.verifying'))
+      : null,
+    verify?.phase === 'error'
+      ? h('p', { key: `${keyPrefix}-verify-err`, className: 'dsm-doubao-signin-error' }, verify?.message || t('action.verify'))
+      : null,
+    circuitOpen ? h('p', { key: `${keyPrefix}-circuit-hint`, className: 'dsm-doubao-signin-hint' }, t('circuit.banner')) : null,
+    circuitNotice ? h('p', { key: `${keyPrefix}-circuit-note`, className: 'dsm-doubao-signin-note' }, circuitNotice) : null)
 
   const activeTheme = ['auto', 'light', 'dark'].includes(themeOverride || value.theme || pluginStatus?.theme)
     ? (themeOverride || value.theme || pluginStatus?.theme)
@@ -1119,7 +1175,7 @@ function Doubaocard(props) {
           : null,
         h('div', { className: 'dsm-doubao-signin-bar-actions' },
           button('credits-doctor', t('action.quickDoctor'), () => { setTab('doctor'); void refreshDoctor(); void refreshActivity() }, 'outline'),
-          button('credits-tasks', t('action.quickTasks'), () => { setTab('tasks'); void refreshTasks() }, 'outline'),
+          button('credits-tasks', t('action.quickTasks'), () => { setTab('checkin'); void refreshTasks() }, 'outline'),
           button('credits-refresh', checking ? t('action.checking') : t('action.refresh'), () => refreshStatus(), 'outline', checking))))
       const windows = Array.isArray(win) ? win : []
       if (windows.length > 0) {
@@ -1182,6 +1238,7 @@ function Doubaocard(props) {
     gatewayPanel.push(group('g-settings', t('group.settings'), [
       h('div', { key: 'switches', className: 'dsm-doubao-signin-switchlist' },
         switchRow('sw-gw', t('field.gatewayEnabled'), t('field.gatewayEnabled.desc'), value.openaiGatewayEnabled === true, v => setField('openaiGatewayEnabled', v)),
+        switchRow('sw-local', t('field.includeLocalModels'), t('field.includeLocalModels.desc'), value.includeLocalModels === true, v => setField('includeLocalModels', v)),
         switchRow('sw-eph', t('field.ephemeral'), t('field.ephemeral.desc'), value.ephemeral !== false, v => setField('ephemeral', v)),
         switchRow('sw-direct', t('field.directFirst'), t('field.directFirst.desc'), value.directFirst !== false, v => setField('directFirst', v)),
         switchRow('sw-spend', t('field.allowSpend'), t('field.allowSpend.desc'), value.allowSpend !== false, v => setField('allowSpend', v)),
@@ -1777,7 +1834,7 @@ function Doubaocard(props) {
     { id: 'engineering', label: '工程' }, { id: 'other', label: '其他' },
   ]
   const tasksPanel = [
-    group('g-tasks', t('tab.tasks'), (() => {
+    group('g-tasks', t('group.tasks'), (() => {
       const items = []
       items.push(h('p', { key: 'tasks-desc', className: 'dsm-doubao-signin-hint' }, t('tasks.desc')))
       items.push(h('div', { key: 'tasks-bar', className: 'dsm-doubao-signin-bar' },
@@ -1896,6 +1953,28 @@ function Doubaocard(props) {
       }
       return h('div', { key: 'doctor-box', className: 'dsm-doubao-signin-box' }, ...items.filter(Boolean))
     })()),
+    group('g-cache', '浏览器缓存占用', (() => {
+      const usedMB = Number(cacheUsage?.totalMB ?? 0)
+      const totalBytes = Number(cacheUsage?.totalBytes ?? 0)
+      const items = []
+      items.push(h('div', { key: 'cache-bar', className: 'dsm-doubao-signin-bar' },
+        h('span', { className: `dsm-doubao-signin-badge${totalBytes > 300 * 1048576 ? ' dsm-doubao-signin-badge-warn' : ' dsm-doubao-signin-badge-mute'}` },
+          cacheUsage ? `缓存 ${usedMB} MB` : '缓存用量未知'),
+        h('div', { key: 'cache-actions', className: 'dsm-doubao-signin-bar-actions' },
+          button('cache-refresh', cacheCleaning ? t('action.checking') : '刷新用量', refreshCacheUsage, 'outline', cacheCleaning),
+          button('cache-clean', cacheCleaning ? '清理中…' : '清理缓存', cleanBrowserCache, 'primary', cacheCleaning))))
+      items.push(h('p', { key: 'cache-hint', className: 'dsm-doubao-signin-hint' },
+        '只清 Chromium 可重建的缓存（Cache / Code Cache / GPUCache 等），不动 Cookie、登录态与账号数据；正在被浏览器占用的文件会跳过。'))
+      const profiles = Array.isArray(cacheUsage?.profiles) ? cacheUsage.profiles : []
+      if (profiles.length) {
+        items.push(h('div', { key: 'cache-list', className: 'dsm-doubao-signin-table' },
+          ...profiles.map(p => h('div', { key: 'cache-' + p.profile, className: 'dsm-doubao-signin-task-row' },
+            h('span', { className: 'dsm-doubao-signin-table-name', style: { flex: '1 1 200px' } }, p.profile),
+            h('span', { className: 'dsm-doubao-signin-table-meta' }, `${Math.round(Number(p.bytes ?? 0) / 1048576 * 10) / 10} MB`)))))
+      }
+      if (cacheNotice) items.push(h('p', { key: 'cache-notice', className: 'dsm-doubao-signin-note' }, cacheNotice))
+      return h('div', { key: 'cache-box', className: 'dsm-doubao-signin-box' }, ...items.filter(Boolean))
+    })()),
     group('g-activity', '本机脱敏活动日志', (() => {
       const items = []
       const days = Array.isArray(activityData?.days) ? activityData.days : []
@@ -1969,8 +2048,8 @@ function Doubaocard(props) {
     ['muse', t('tab.muse')],
     ['gateway', t('tab.localGateway')],
     ['login', t('tab.gateway')],
-    ['checkin', t('tab.models')],
-    ['tasks', t('tab.tasks')],
+    // 「签到」与「任务」合并为一个标签：两者都是同一活动页的领额度任务，分开太散。
+    ['checkin', t('tab.tasks')],
     ['catalog', t('tab.catalog')],
   ]
   const tabBar = h('div', { key: 'tabs', className: 'dsm-doubao-signin-panels', role: 'tablist' },
@@ -1982,12 +2061,12 @@ function Doubaocard(props) {
       className: `dsm-doubao-signin-panel-tab${tab === id ? ' dsm-doubao-signin-panel-tab-active' : ''}`,
       onClick: () => {
         setTab(id)
-        if (id === 'doctor') { void refreshDoctor(); void refreshActivity() }
+        if (id === 'doctor') { void refreshDoctor(); void refreshActivity(); void refreshCacheUsage() }
         else if (id === 'gateway') void refreshGptConfig()
         else if (id === 'login') void refreshAccounts()
         else if (id === 'studio') void refreshMediaJobs()
         else if (id === 'muse') void refreshMuseStatus()
-        else if (id === 'tasks') void refreshTasks()
+        else if (id === 'checkin') void refreshTasks()
         else if (id === 'catalog') void refreshCatalogModels(false)
       },
     }, label)))
@@ -2007,8 +2086,7 @@ function Doubaocard(props) {
     panel('muse', musePanel),
     panel('gateway', gatewayPanel),
     panel('login', loginPanel),
-    panel('checkin', checkinPanel),
-    panel('tasks', tasksPanel),
+    panel('checkin', [...checkinPanel, ...tasksPanel]),
     panel('catalog', modelPanel),
     saveBar)
 }

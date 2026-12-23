@@ -224,9 +224,9 @@ export function createDoubaoAdapter(deps) {
         provider,
         id: `${id}:local`,
         name: formatModelDisplayName(m.name ?? id, '本地', m),
-        description: m.agentMode === 2
-          ? `本地电脑操控【推荐·纯净工具通道】：无豆包云端沙箱干扰，稳定调用本机 pwsh/文件工具（${m.desc ?? '本地执行'}）`
-          : `本地电脑操控【办公模型兼容】：支持本机工具调用，但上游偶发抢跑云端沙箱或截断工具格式；稳定操控推荐优先用「豆包 专家（本地）」（${m.desc ?? '本地执行'}）`,
+        description: m.agentMode === 1
+          ? '工作模式，推荐用于本地工具调用。请在执行前核对工具名称和参数。'
+          : '对话模型不保证调用工具，可能只返回文字。如需操作本机文件，请选择工作模型的本地版本。',
         badge: { text: { en: 'Local', zh: '本地' }, tone: 'success' },
         inputModalities: ['text'],
       }))

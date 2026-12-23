@@ -531,8 +531,9 @@ describe('DSH Windows 本地工具链路兼容（pwsh / tool-call 块 / :local �
 
     const captured = []
     const engine = createDoubaoEngine({
+      config: { directFirst: false },
       cookieSource: async () => ({ header: '', ready: false, source: 'none' }),
-      withFailover: async (_opts, fn) => fn(''),
+      withFailover: async ({ call }) => call('', {}),
       ensureSigner: async () => ({
         async postChatStream(body) {
           captured.push(body)
@@ -576,8 +577,9 @@ describe('DSH Windows 本地工具链路兼容（pwsh / tool-call 块 / :local �
 
   test(':local 模式检测到未闭合 <tool_call> 或上游 10019 云端沙箱时给出可行动诊断提示', async () => {
     const mkEngine = sseLines => createDoubaoEngine({
+      config: { directFirst: false },
       cookieSource: async () => ({ header: '', ready: false, source: 'none' }),
-      withFailover: async (_opts, fn) => fn(''),
+      withFailover: async ({ call }) => call('', {}),
       ensureSigner: async () => ({
         async postChatStream() {
           return {

@@ -215,6 +215,13 @@ export class CdpClient {
     this.nextId = 0
     this.pending = new Map()
     this.listeners = new Map()
+    /** 连接是否已关闭（对端进程退出 / 主动 close）。 */
+    this.closed = false
+  }
+
+  /** 连接是否仍然可用（WebSocket 处于 OPEN 且未关闭）。 */
+  get isOpen() {
+    return !this.closed && Boolean(this.ws) && this.ws.readyState === 1
   }
 
   /**
@@ -240,10 +247,14 @@ export class CdpClient {
   async connect() {
     const WS = globalThis.WebSocket
     if (!WS) throw new Error('当前 Node 没有全局 WebSocket，需要 Node 22+')
+    this.closed = false
     await new Promise((resolve, reject) => {
       const ws = new WS(this.wsUrl)
       this.ws = ws
-      const timer = setTimeout(() => reject(new Error(`CDP 连接超时: ${this.wsUrl}`)), 15_000)
+      const timer = setTimeout(() => {
+        reject(new Error('CDP 连接超时'))
+        ws.close()
+      }, 15_000)
       ws.addEventListener('open', () => {
         clearTimeout(timer)
         resolve()
@@ -251,6 +262,17 @@ export class CdpClient {
       ws.addEventListener('error', () => {
         clearTimeout(timer)
         reject(new Error(`CDP 连接失败: ${this.wsUrl}`))
+      }, { once: true })
+      // 对端进程退出 / 套壳被重启：立刻标记断线并把未完成调用全部拒绝，
+      // 否则后续 evaluate 会一直等到超时（25s+）才发现连不上。
+      ws.addEventListener('close', () => {
+        clearTimeout(timer)
+        reject(new Error('CDP 连接已关闭'))
+        if (this.ws !== ws) return
+        this.closed = true
+        this.listeners.clear()
+        for (const fut of this.pending.values()) fut.reject(new Error('CDP 连接已断开（客户端可能已退出或重启）'))
+        this.pending.clear()
       }, { once: true })
       ws.addEventListener('message', event => {
         let msg
@@ -279,6 +301,7 @@ export class CdpClient {
 
   /** 关闭连接。 @returns {void} */
   close() {
+    this.closed = true
     try {
       this.ws?.close()
     } catch {
@@ -297,6 +320,7 @@ export class CdpClient {
    * @returns {Promise<object>} 结果。
    */
   call(method, params = {}, timeoutMs = 20_000) {
+    if (!this.isOpen) return Promise.reject(new Error('CDP 连接已断开'))
     const id = ++this.nextId
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -313,7 +337,13 @@ export class CdpClient {
           reject(e)
         },
       })
-      this.ws.send(JSON.stringify({ id, method, params }))
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }))
+      } catch (error) {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        reject(error)
+      }
     })
   }
 
@@ -415,10 +445,15 @@ export async function ensurePort(exe, port, relaunch, log) {
     await execFileAsync('pkill', ['-f', path.basename(exe)], { timeout: 20_000 }).catch(() => {})
   }
   await sleep(2000)
+  // 若宿主进程环境里有 ELECTRON_RUN_AS_NODE=1，Electron 客户端会退化成纯 Node 模式
+  // （不建窗口、不开调试端口）。启动前必须从子进程环境里清掉，否则 waitForCdp 必然超时。
+  const spawnEnv = { ...process.env }
+  delete spawnEnv.ELECTRON_RUN_AS_NODE
   const child = spawn(exe, [`--remote-debugging-port=${port}`], {
     detached: true,
     stdio: 'ignore',
     windowsHide: false,
+    env: spawnEnv,
   })
   child.unref()
   await waitForCdp(port, 40_000)

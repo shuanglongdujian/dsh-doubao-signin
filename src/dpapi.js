@@ -1,8 +1,7 @@
 /**
  * Windows DPAPI 凭据本地加密封装（非 Windows 或停用时安全退回普通 JSON）。
  *
- * 使用系统内置 .NET `System.Security.Cryptography.ProtectedData` + `-EncodedCommand`，
- * 不写临时 `.ps1`、不调用 `csc.exe`，并通过最小环境变量白名单隔离宿主敏感环境变量。
+ * 数据通过标准输入交给 Windows DPAPI，凭据不出现在参数或环境变量中。
  * 通过进程内缓存避免频繁拉起 PowerShell 子进程。
  *
  * @module src/dpapi.js
@@ -63,10 +62,9 @@ function runProtectedData(mode, inputBuffer, exec = spawnSync, env = process.env
     '}',
     `[Console]::Out.Write('${DPAPI_PREFIX}' + [System.Convert]::ToBase64String($out))`,
   ].join('\r\n')
-  const encoded = Buffer.from(ps, 'utf16le').toString('base64')
   const res = exec(
     powershellExe(env),
-    ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+    ['-NoProfile', '-NonInteractive', '-Command', ps],
     {
       encoding: 'utf8',
       maxBuffer: 1 << 20,
@@ -77,12 +75,14 @@ function runProtectedData(mode, inputBuffer, exec = spawnSync, env = process.env
     },
   )
   if (res.error) throw res.error
+  if (res.status !== 0) throw new Error('DPAPI helper failed')
   const lines = String(res.stdout ?? '').split(/\r?\n/).reverse()
   for (const rawLine of lines) {
     const line = rawLine.trim()
     if (!line || line.startsWith('#') || line.startsWith('<')) continue
     if (line === 'DPAPI_CALL_FAILED') throw new Error('DPAPI rejected blob')
-    const payload = line.startsWith(DPAPI_PREFIX) ? line.slice(DPAPI_PREFIX.length) : line
+    if (!line.startsWith(DPAPI_PREFIX)) continue
+    const payload = line.slice(DPAPI_PREFIX.length)
     if (!BASE64_RE.test(payload) || payload.length % 4 !== 0) continue
     const decoded = Buffer.from(payload, 'base64')
     if (decoded.length > 0) return decoded

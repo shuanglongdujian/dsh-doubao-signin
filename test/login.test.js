@@ -172,3 +172,26 @@ test('resolveCookieHeader：都没有时 ready=false 不抛', async () => {
     assert.equal(r.header, '')
   })
 })
+
+test('人工验证中换号或取消时不覆盖原登录信息', async t => {
+  const { openVerifyBrowser } = await import('../src/login.js')
+  const dir = mkdtempSync(path.join(tmpdir(), 'doubao-verify-test-'))
+  const old = process.env.DSH_HOME
+  process.env.DSH_HOME = dir
+  t.after(() => {
+    if (old === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = old
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 })
+  })
+  const controller = new AbortController()
+  saveCredentials(fullCookies)
+  const alternate = fullCookies.map(c => ({ ...c, value: c.value + '-other' }))
+  const result = await openVerifyBrowser({ signal: controller.signal }, async opts => {
+    assert.equal(opts.port, 0)
+    assert.equal(opts.persist(alternate).ok, false)
+    controller.abort()
+    return opts.persist(fullCookies.map(c => c.name === 'sessionid' ? { ...c, value: 'late' } : c))
+  })
+  assert.equal(result.ok, false)
+  assert.deepEqual(loadCredentials().cookies, fullCookies)
+})

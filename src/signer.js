@@ -15,12 +15,6 @@ import { QUOTA_PATH } from './quota.js'
 import { findClientIdentity, toIdentity } from './identity.js'
 import { DEFAULT_PC_VERSION } from './direct.js'
 
-/** 签名缓存时长（保留导出以兼容旧引用）。 */
-export const SIGN_TTL_MS = 120_000
-
-/** 会话页地址。 */
-const CHAT_PAGE = 'https://www.doubao.com/chat/'
-
 /** 绑定到页面的流式通道名。 */
 const STREAM_BINDING = '__dshDoubaoStream'
 
@@ -46,7 +40,7 @@ function getIdentitySafe() {
 /**
  * 构造页面内 fetch 用的 query 字符串。
  * @param {object} [identity] - 设备身份。
- * @returns {string} query string。
+ * @returns {URLSearchParams} 请求参数。
  */
 function buildPageQuery(identity) {
   const pcVersion = identity?.clientVersion ?? DEFAULT_PC_VERSION
@@ -70,7 +64,57 @@ function buildPageQuery(identity) {
     tea_uuid: identity?.deviceId ?? '',
     web_platform: 'desktop',
     web_tab_id: String(Date.now()),
-  }).toString()
+  })
+}
+
+const ORIGIN = 'https://www.doubao.com'
+
+/**
+ * 把端点路径拼成绝对 URL + query。
+ * @param {string} path - 端点路径（如 /chat/completion）。
+ * @param {object} [identity] - 设备身份。
+ * @returns {string} 绝对 URL。
+ */
+export function buildPageUrl(path, identity) {
+  const url = new URL(path, ORIGIN)
+  if (url.origin !== ORIGIN || url.username || url.password) throw new Error('仅允许豆包官网地址')
+  for (const [name, value] of buildPageQuery(identity)) {
+    url.searchParams.set(name, value)
+  }
+  return url.href
+}
+
+/**
+ * 等待页面真正落到豆包站点并加载完成。
+ * 之前 connect() 一拿到 target 就返回，页面可能还在 about:blank / 加载中，
+ * 此时页面内 fetch('/chat/completion?...') 会抛 `Failed to parse URL`（相对路径在 about:blank 下无法解析）。
+ * @param {CdpClient} conn - 页面 CDP。
+ * @param {number} timeoutMs - 最长等待。
+ * @returns {Promise<{href: string, composer: boolean}>} 页面状态。
+ */
+export async function waitForPageReady(conn, timeoutMs = 25_000) {
+  const deadline = Date.now() + timeoutMs
+  let last = { href: '', composer: false, readyState: '' }
+  while (Date.now() < deadline) {
+    if (conn.isOpen === false) throw new Error('客户端连接已断开')
+    try {
+      const raw = await conn.evaluate(`(() => {
+        try {
+          const hasComposer = Boolean(document.querySelector('.ProseMirror') || document.querySelector('[contenteditable="true"]'));
+          const bodyLen = document.body ? (document.body.innerText || '').length : 0;
+          return JSON.stringify({ href: String(location.href || ''), readyState: String(document.readyState || ''), composer: hasComposer, bodyLen });
+        } catch { return '{}' }
+      })()`)
+      const s = JSON.parse(raw || '{}')
+      last = { href: String(s.href || ''), composer: Boolean(s.composer), readyState: String(s.readyState || '') }
+      // 已到豆包且 DOM 基本就绪（有输入框，或文档已 complete 且有正文）
+      if (/^https:\/\/(www\.)?doubao\.com\//i.test(last.href) && last.readyState !== 'loading' && (last.composer || (s.bodyLen || 0) > 50)) {
+        return { href: last.href, composer: last.composer }
+      }
+    } catch { /* 导航中上下文可能失效，继续等 */ }
+    await sleep(400)
+  }
+  throw new Error(`客户端页面未就绪（当前 ${last.href || 'about:blank'}，状态 ${last.readyState || 'unknown'}）`)
 }
 
 /**
@@ -89,7 +133,6 @@ export class ClientSigner {
     this.exePath = opts.exePath
     this.relaunchClient = opts.relaunchClient === true
     this.log = opts.log ?? (() => {})
-    this.cache = new Map()
     this.conn = null
     this.targetId = null
     this.bindingReady = false
@@ -100,43 +143,34 @@ export class ClientSigner {
    * @returns {Promise<void>} 就绪。
    */
   async connect() {
-    if (this.conn) return
+    if (this.conn?.isOpen) return
+    this.close()
     const exe = await findClient(this.exePath)
     await this.ensurePort(exe)
-
-    let targets = await listTargets(this.port)
-    let page = targets.find(t => t.type === 'page' && /doubao\.com/.test(t.url ?? ''))
-
-    if (!page) {
-      const anyPage = targets.find(t => t.type === 'page')
-      if (!anyPage) throw new Error('客户端没有可用页面，无法借浏览器环境签名')
-
-      const boot = new CdpClient(anyPage.webSocketDebuggerUrl)
-      await boot.connect()
-      try {
-        await boot.call('Page.enable')
-        await boot.call('Target.createTarget', { url: CHAT_PAGE }).catch(() => {})
-      } finally {
-        boot.close()
-      }
-      await sleep(3000)
-      targets = await listTargets(this.port)
-      page = targets.find(t => t.type === 'page' && /doubao\.com/.test(t.url ?? ''))
-      if (!page) throw new Error('开不出 doubao.com 页面，客户端可能禁止了新标签')
-    }
+    const targets = await listTargets(this.port)
+    const page = targets.find(t => t.type === 'page' && /^https:\/\/(?:www\.)?doubao\.com\//i.test(t.url ?? ''))
+    if (!page) throw new Error('客户端未打开豆包页面，请打开豆包后重试。')
 
     this.targetId = page.id
     this.conn = new CdpClient(page.webSocketDebuggerUrl)
     this.bindingReady = false
     await this.conn.connect()
 
-    const ready = await this.conn
-      .evaluate(`(() => {
-        const txt = document.body ? document.body.innerText : '';
-        const loggedOut = /^登录$/.test(txt.trim()) || (txt.length < 200 && txt.includes('登录'));
-        return !loggedOut;
-      })()`)
-      .catch(() => true)
+    // 关键：等页面真的落到豆包并加载完成（否则首个请求会在 about:blank 上用相对 URL → Failed to parse URL）
+    await waitForPageReady(this.conn)
+    // 页面可能仍在异步补 cookie / 登录态：给登录检测留重试
+    let ready = true
+    for (let i = 0; i < 3; i += 1) {
+      ready = await this.conn
+        .evaluate(`(() => {
+          const txt = document.body ? document.body.innerText : '';
+          const loggedOut = /^登录$/.test(txt.trim()) || (txt.length < 200 && txt.includes('登录'));
+          return !loggedOut;
+        })()`)
+        .catch(() => false)
+      if (ready) break
+      await sleep(600)
+    }
     if (!ready) throw new Error('客户端豆包页面处于未登录状态，先登录客户端再试。')
   }
 
@@ -205,8 +239,11 @@ export class ClientSigner {
     if (signal?.aborted) throw new Error('调用方取消')
 
     await this.ensureStreamBinding()
+    // 页面可能刚被导航/刷新：发请求前确认就绪，避免相对 URL 在 about:blank 下解析失败
+    await waitForPageReady(this.conn)
     const identity = getIdentitySafe().identity
-    const url = `${path}?${buildPageQuery(identity)}`
+    // 一律用绝对 URL：页面内 fetch 相对路径在 about:blank/非豆包源下会 Failed to parse URL
+    const url = buildPageUrl(path, identity)
     const streamId = globalThis.crypto.randomUUID()
 
     const queue = []
@@ -347,8 +384,9 @@ export class ClientSigner {
    */
   async postJson(path, body, opts = {}) {
     if (!this.conn) await this.connect()
+    await waitForPageReady(this.conn)
     const identity = getIdentitySafe().identity
-    const url = `${path}?${buildPageQuery(identity)}`
+    const url = buildPageUrl(path, identity)
     const headers = { 'content-type': 'application/json', accept: 'application/json', ...(opts.headers ?? {}) }
     const expr = `(async () => {
       const res = await fetch(${JSON.stringify(url)}, {
@@ -400,10 +438,6 @@ export class ClientSigner {
     this.bindingReady = false
   }
 
-  /** 清空签名缓存。 @returns {void} */
-  invalidate() {
-    this.cache.clear()
-  }
 }
 
 /**

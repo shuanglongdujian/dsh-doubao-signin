@@ -141,6 +141,10 @@ export const MUSE_LOGIN_CANCEL_ROUTE_PATH = '/plugins/dsh-doubao-signin/muse/log
 export const MUSE_OAUTH_START_ROUTE_PATH = '/plugins/dsh-doubao-signin/muse/oauth/start'
 export const MUSE_OAUTH_POLL_ROUTE_PATH = '/plugins/dsh-doubao-signin/muse/oauth/poll'
 export const MUSE_OAUTH_CANCEL_ROUTE_PATH = '/plugins/dsh-doubao-signin/muse/oauth/cancel'
+/** 浏览器缓存用量统计（只读）。 */
+export const CACHE_USAGE_ROUTE_PATH = '/plugins/dsh-doubao-signin/cache/usage'
+/** 清理浏览器可重建缓存（不动 Cookie / 登录态）。 */
+export const CACHE_CLEAN_ROUTE_PATH = '/plugins/dsh-doubao-signin/cache/clean'
 
 /**
  * 解析 HTTP `Range: bytes=start-end` 头。
@@ -1292,6 +1296,38 @@ export function registerQuotaRoute(ctx, {
         },
       })
     }
+
+    // —— 浏览器缓存统计 / 清理（只动 Chromium 可重建缓存，绝不动 Cookie/登录态）——
+    route({
+      kind: 'exact',
+      path: CACHE_USAGE_ROUTE_PATH,
+      handler: async (req, res) => {
+        if (!passLoopback(req, res)) return
+        if (req.method !== 'GET') { json(res, 405, { error: 'method not allowed' }); return }
+        try {
+          const { measureCache } = await import('./cache-clean.js')
+          json(res, 200, { ok: true, ...await measureCache() })
+        } catch (error) {
+          json(res, 500, { ok: false, error: error.message })
+        }
+      },
+    })
+    route({
+      kind: 'exact',
+      path: CACHE_CLEAN_ROUTE_PATH,
+      handler: async (req, res) => {
+        if (!passLoopback(req, res)) return
+        if (req.method !== 'POST') { json(res, 405, { error: 'method not allowed' }); return }
+        try {
+          const { cleanCache } = await import('./cache-clean.js')
+          const result = await cleanCache()
+          log.info?.(`缓存清理完成，释放 ${result.freedMB} MB，跳过 ${result.failed.length} 项`)
+          json(res, 200, result)
+        } catch (error) {
+          json(res, 500, { ok: false, error: error.message })
+        }
+      },
+    })
 
     return () => {
       for (const dispose of disposers) {

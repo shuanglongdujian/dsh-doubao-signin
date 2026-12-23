@@ -213,9 +213,6 @@ export const CREATIVE_MODELS = {
   },
 }
 
-/** 智能省流路由模型 ID。 */
-export const SMART_MODEL_ID = 'doubao-smart'
-
 /**
  * 判断模型 ID 是否为智能省流路由模型（`doubao-smart`）。
  * @param {string} model - 模型 ID。
@@ -262,14 +259,8 @@ export function modelReasoningInfo(model, catalog = MODELS) {
   }
 }
 
-/** 默认模型（对话面、速度最快）。 */
-export const DEFAULT_MODEL = 'doubao'
-
 /** 默认路由用的 bot id。 */
 export const DEFAULT_BOT_ID = '7338286299411103781'
-
-/** 老纯 HTTP 路径的 bot id，实测对比时用。 */
-export const LEGACY_BOT_ID = '7234781073513644036'
 
 /** 聊天上游路径。 */
 export const CHAT_PATH = '/chat/completion'
@@ -628,8 +619,14 @@ export function parseSseLine(line, state) {
       ...(topAsyncTaskId ? { asyncTaskId: topAsyncTaskId } : {}),
       raw: payload,
     }
+    if (text && state && !state.textMode) {
+      // 只保留有限的已发前缀，用于判断结束帧能否补齐剩余正文。
+      state.blockPrefix = ((state.blockPrefix || '') + text).slice(0, 65536)
+      state.blockLength = (state.blockLength || 0) + text.length
+      state.deltas = undefined
+    }
+    if (text) return { kind: 'text', text, ...(think ? { thinking: think } : {}), ...extra }
     if (think) return { kind: 'think', text: think, ...extra }
-    if (text) return { kind: 'text', text, ...extra }
     if (media.length) return { kind: 'media', ...extra }
     if (pendingMedia || clarifying || topAsyncTaskId) return { kind: 'meta', ...extra }
     return { kind: fallbackKind, raw: payload }
@@ -666,6 +663,7 @@ export function parseSseLine(line, state) {
   }
 
   // ── 补丁式增量（实测形态：STREAM_CHUNK）──
+  // 优先使用逐帧正文，备用增量只在没有其他正文时补发。
   const ops = payload.patch_op ?? payload.patchOp
   if (Array.isArray(ops) && ops.length > 0) {
     let text = ''
@@ -674,14 +672,49 @@ export function parseSseLine(line, state) {
     let pendingMedia = false
     let clarifying = false
     for (const op of ops) {
+      const patchObject = op?.patch_object ?? op?.patchObject
       const value = op?.patch_value ?? op?.patchValue ?? op
       if (value?.ext?.is_creation_clarifying === '1' || value?.ext?.is_creation_clarifying === true) {
         clarifying = true
       }
+
+      // 主通道：tts_content（完整正文）。首次出现即接管，清空备用缓冲。
+      if (patchObject === 111) {
+        const tts = value?.tts_content ?? value?.ttsContent
+        if (typeof tts === 'string' && tts) {
+          if (state?.textMode === 'finished') continue
+          if (state && state.textMode !== 'tts') {
+            state.textMode = 'tts'
+            state.deltas = undefined
+            state.ttsTail = ((state.blockPrefix ?? '') + text).slice(-60)
+            state.blockPrefix = undefined
+            if (state.ttsTail.endsWith(tts)) continue
+          }
+          let piece = tts
+          const tail = state?.ttsTail
+          if (typeof tail === 'string' && tail) {
+            const maxOverlap = Math.min(tail.length, piece.length, 60)
+            for (let k = maxOverlap; k > 1; k -= 1) {
+              if (tail.endsWith(piece.slice(0, k))) {
+                const trimmed = piece.slice(k)
+                // 若整帧都被判为重叠，保留原帧——说明可能是真实重复内容而非重叠，不能吞掉。
+                if (trimmed) piece = trimmed
+                break
+              }
+            }
+          }
+          if (piece) {
+            text += piece
+            if (state) state.ttsTail = ((state.ttsTail ?? '') + piece).slice(-60)
+          }
+        }
+        continue
+      }
+
       const blocks = value?.content_block ?? value?.contentBlock ?? []
       const part = classifyBlocks(blocks)
-      text += part.text
       think += part.think
+      if (!state?.textMode) text += part.text
       if (part.media.length) media.push(...part.media)
       if (part.pendingMedia) pendingMedia = true
       const opMedia = extractMediaFromObject(value, state)
@@ -691,11 +724,22 @@ export function parseSseLine(line, state) {
     return buildBlockEvent({ text, think, media, pendingMedia, clarifying })
   }
 
+  // CHUNK_DELTA：缺开头的备用通道。tts 未接管时缓冲，SSE_REPLY_END 时兜底补发。
+  if (payload.text && typeof payload.text === 'string' && /CHUNK_DELTA/i.test(String(payload.event_type ?? ''))) {
+    if (!state) return { kind: 'text', text: payload.text, raw: payload }
+    if (!state.textMode && !state.blockLength) {
+      state.deltas = state.deltas ?? []
+      state.deltas.push(payload.text)
+    }
+    return null
+  }
+
   // ── 直接的 content_block 结构（实测形态：STREAM_MSG_NOTIFY）──
   //   {"content":{"content_block":[{"block_type":10000,"content":{"text_block":{"text":"你"}}}]}}
   const directBlocks = payload.content?.content_block ?? payload.content_block
   if (Array.isArray(directBlocks) && directBlocks.length > 0) {
     const part = classifyBlocks(directBlocks)
+    if (state?.textMode) part.text = ''
     return buildBlockEvent(part)
   }
 
@@ -753,6 +797,25 @@ export function parseSseLine(line, state) {
     if (data.is_finish || data.finish_reason) return { kind: 'done', ...extra }
     if (media.length) return { kind: 'media', ...extra }
     if (pendingMedia || dataAsyncTaskId) return { kind: 'meta', ...extra }
+  }
+
+  // 完整结束帧只补发未输出的后缀，避免和增量帧、迟到帧重复。
+  const brief = payload.msg_finish_attr?.brief ?? data?.msg_finish_attr?.brief
+  if (payload.end_type === 1 || (typeof brief === 'string' && brief)) {
+    const extra = rootMedia.media.length ? { media: rootMedia.media } : {}
+    let text = ''
+    if (!state?.textMode) {
+      const full = typeof brief === 'string' && brief ? brief : state?.deltas?.join('') || ''
+      if (!state?.blockLength) text = full
+      else if (state.blockLength === state.blockPrefix.length && full.startsWith(state.blockPrefix)) {
+        text = full.slice(state.blockLength)
+      }
+    }
+    if (state) {
+      state.textMode = 'finished'
+      state.deltas = state.blockPrefix = state.ttsTail = undefined
+    }
+    return text ? { kind: 'text', text, ...extra, raw: payload } : { kind: 'done', ...extra, raw: payload }
   }
 
   const eventType = payload.event_type ?? payload.eventType

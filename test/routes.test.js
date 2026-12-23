@@ -83,10 +83,13 @@ test('registerQuotaRoute：注册 exact 路径，disposer 生效', () => {
   const h = makeHarness()
   registerQuotaRoute(h.ctx, { readQuota: async () => ({ ok: true, total: 1, windows: [] }) })
   h.boot()
-  assert.equal(h.registered.length, 2)
+  // quota + media + 缓存用量 + 缓存清理（缓存路由总是注册）
+  assert.equal(h.registered.length, 4)
   assert.equal(h.registered[0].path, QUOTA_ROUTE_PATH)
   assert.equal(h.registered[0].kind, 'exact')
   assert.equal(h.registered[1].path, '/plugins/dsh-doubao-signin/media')
+  assert.ok(h.registered.some(r => r.path === '/plugins/dsh-doubao-signin/cache/usage'))
+  assert.ok(h.registered.some(r => r.path === '/plugins/dsh-doubao-signin/cache/clean'))
 })
 
 test('registerQuotaRoute：GET 成功返回允许清单字段', async () => {
@@ -172,6 +175,8 @@ test('registerQuotaRoute：注册额度、签到查询、签到执行和扫码�
   h.boot()
   const paths = h.registered.map(r => r.path).sort()
   assert.deepEqual(paths, [
+    '/plugins/dsh-doubao-signin/cache/clean',
+    '/plugins/dsh-doubao-signin/cache/usage',
     '/plugins/dsh-doubao-signin/checkin/run',
     '/plugins/dsh-doubao-signin/checkin/status',
     '/plugins/dsh-doubao-signin/login/cancel',
@@ -464,4 +469,21 @@ test('registerQuotaRoute：跨站 Sec-Fetch-Site/Referer 严格拒绝 403，且 
   await resetH(h.makeReq('POST', { host: '127.0.0.1:8793', 'sec-fetch-site': 'same-origin' }), ok)
   assert.equal(ok.statusCode, 200)
   assert.equal(ok.body.cleared, 2)
+})
+
+test('缓存管理只允许本机同源请求，拒绝以 GET 执行清理', async () => {
+  const h = makeHarness()
+  registerQuotaRoute(h.ctx, { readQuota: async () => ({}) })
+  h.boot()
+  for (const [path, method, origin, expected] of [
+    ['clean', 'POST', 'https://untrusted.invalid', 403],
+    ['clean', 'GET', 'http://localhost:1', 405],
+    ['usage', 'POST', 'http://localhost:1', 405],
+    ['usage', 'GET', 'https://untrusted.invalid', 403],
+  ]) {
+    const route = h.registered.find(item => item.path.endsWith('/cache/' + path))
+    const res = h.makeRes()
+    await route.handler(h.makeReq(method, { host: 'localhost:1', origin }), res)
+    assert.equal(res.statusCode, expected)
+  }
 })

@@ -633,11 +633,14 @@ test('设置卡任务面板：透传 taskId、完成态隐藏领奖按钮、刷�
 
   render()
   await settle()
-  find(render(), 'tab-tasks').props.onClick()
+  // 签到与任务已合并到同一个「签到 / 任务」标签
+  assert.equal(find(render(), 'tab-tasks'), undefined, '旧的独立任务标签应已合并')
+  find(render(), 'tab-checkin').props.onClick()
   await settle()
 
   const t1 = render()
-  assert.equal(find(t1, 'panel-tasks').props.hidden, false)
+  assert.equal(find(t1, 'panel-tasks'), undefined)
+  assert.equal(find(t1, 'panel-checkin').props.hidden, false)
   // 已完成的 select_work_fields(status=3) 不应继续显示领奖按钮
   assert.equal(find(t1, 'claim-select_work_fields'), undefined)
   // 未签的 daily_signin(status=1, checked=false) 必须显示签到按钮
@@ -656,4 +659,43 @@ test('设置卡任务面板：透传 taskId、完成态隐藏领奖按钮、刷�
   assert.equal(find(t2, 'claim-pc_task_demo'), undefined, '领取完刷新为 status=3 后按钮应收起')
 
   for (const dispose of effects.values()) dispose?.()
+})
+
+
+/* ===== 界面精简与本地模型开关 ===== */
+test('签到与任务已合并为同一标签（不再有独立 tasks 标签）', () => {
+  assert.match(SRC, /'tab\.tasks': '签到 · 任务'/, '合并后的标签文案应为「签到 · 任务」')
+  assert.ok(!SRC.includes("['tasks', t('tab.tasks')]"), '不应再注册独立的 tasks 标签')
+  assert.ok(SRC.includes("panel('checkin', [...checkinPanel, ...tasksPanel])"), '签到与任务面板应在同一 panel 内渲染')
+})
+
+test('设置面板提供「显示本地模型」开关（includeLocalModels）', () => {
+  assert.ok(SRC.includes("sw-local"), '应有 includeLocalModels 开关行')
+  assert.ok(SRC.includes("setField('includeLocalModels'"), '开关应能写入 includeLocalModels')
+  assert.ok(SRC.includes("'includeLocalModels', 'openaiGatewayEnabled'") || SRC.includes("'includeLocalModels'"), '保存时应收录 includeLocalModels 字段')
+  assert.match(SRC, /includeLocalModels/, '文案/开关应存在')
+})
+
+test('本地模型描述不再误导（对话面标为不保证工具调用，工作模式标为推荐）', async () => {
+  const { createDoubaoAdapter } = await import('../src/doubao-adapter.js')
+  const adapter = createDoubaoAdapter({
+    config: { includeWorkModels: true, includeLocalModels: true },
+    cookieSource: async () => ({ header: '', ready: false, source: 'none' }),
+  })
+  const models = await adapter.listModels('doubao')
+  const workLocal = models.find(m => m.id === 'deepseek-v4.1-flash:local')
+  const chatLocal = models.find(m => m.id === 'doubao:local')
+  assert.ok(workLocal && chatLocal, '应同时暴露工作模式与对话面本地模型')
+  assert.match(workLocal.description, /工作模式.*推荐/, '工作模式本地模型应标为推荐')
+  assert.match(chatLocal.description, /不保证|可能不会|对话面/, '对话面本地模型应提示不保证工具调用')
+  assert.ok(!/推荐.*纯净工具通道/.test(chatLocal.description), '不应再把对话面模型标成推荐')
+})
+
+test('体检页新增浏览器缓存清理入口（usage/clean 路由 + 按钮）', () => {
+  assert.ok(SRC.includes('/plugins/dsh-doubao-signin/cache/usage'), '应有缓存用量路由常量')
+  assert.ok(SRC.includes('/plugins/dsh-doubao-signin/cache/clean'), '应有缓存清理路由常量')
+  assert.ok(SRC.includes("'cache-clean'") && SRC.includes("'cache-refresh'"), '应有刷新用量与清理缓存按钮')
+  const host = readFileSync(path.join(ROOT, 'src', 'routes.js'), 'utf8')
+  assert.ok(host.includes("CACHE_USAGE_ROUTE_PATH = '/plugins/dsh-doubao-signin/cache/usage'"))
+  assert.ok(host.includes("CACHE_CLEAN_ROUTE_PATH = '/plugins/dsh-doubao-signin/cache/clean'"))
 })

@@ -51,6 +51,8 @@ window.__ModuleLoader__.load({
     const MUSE_OAUTH_START_PATH = '/plugins/dsh-doubao-signin/muse/oauth/start'
     const MUSE_OAUTH_POLL_PATH = '/plugins/dsh-doubao-signin/muse/oauth/poll'
     const MUSE_OAUTH_CANCEL_PATH = '/plugins/dsh-doubao-signin/muse/oauth/cancel'
+    const CACHE_USAGE_PATH = '/plugins/dsh-doubao-signin/cache/usage'
+    const CACHE_CLEAN_PATH = '/plugins/dsh-doubao-signin/cache/clean'
     const MEDIA_TOOLS = new Set(['doubao_image', 'doubao_video', 'doubao_show_media'])
     const MEDIA_KIND_BY_EXT = {
       png: 'image', jpg: 'image', jpeg: 'image', webp: 'image', gif: 'image', avif: 'image', bmp: 'image',
@@ -379,7 +381,7 @@ window.__ModuleLoader__.load({
         'tab.models': '签到',
         'tab.muse': 'Muse 引擎',
         'tab.catalog': '模型',
-        'tab.tasks': '任务',
+        'tab.tasks': '签到 · 任务',
         'group.doctor': '一键体检（Doctor）',
         'group.gptEngine': '第三生图引擎（gpt-image，可选）',
         'doctor.run': '重新体检',
@@ -429,6 +431,7 @@ window.__ModuleLoader__.load({
         'accounts.delete': '删除',
         'accounts.confirmDelete': '确认删除',
         'group.checkin': '每日签到（可直接在插件内完成）',
+        'group.tasks': '做任务领额度',
         'group.catalog': '豆包云端模型清单（15 个）',
         'group.gateway': '本机反代网关（可选扩展，给外部软件用）',
         'group.gatewayUrls': '接入地址与启动命令',
@@ -482,6 +485,8 @@ window.__ModuleLoader__.load({
         'catalog.mode.chat': '对话',
         'catalog.mode.work': '工作',
         'catalog.count': '个可用模型',
+        'field.includeLocalModels': '显示本地模型（:local）',
+        'field.includeLocalModels.desc': '开启后模型选择器会多出 15 个「本地」模型（如 deepseek-v4.1-flash:local），用于驱动 DSH 本机工具读写文件/执行命令。注意：只有工作模式（agentMode=1）的模型能稳定输出工具调用；对话面模型（豆包/专家）可能不触发 <tool_call>。',
         'field.ephemeral': '无痕对话（不在豆包账号留记录）',
         'field.ephemeral.desc': '默认开启：减少测试对话在账号历史里留痕，并拦截标题请求。',
         'field.directFirst': '健康账号优先直连',
@@ -529,7 +534,7 @@ window.__ModuleLoader__.load({
         'tab.models': 'Check-in',
         'tab.muse': 'Muse',
         'tab.catalog': 'Models',
-        'tab.tasks': 'Tasks',
+        'tab.tasks': 'Check-in · Tasks',
         'group.doctor': 'One-Click Diagnostics (Doctor)',
         'group.gptEngine': '3rd Image Engine (gpt-image, Optional)',
         'doctor.run': 'Re-check',
@@ -579,6 +584,7 @@ window.__ModuleLoader__.load({
         'accounts.delete': 'Delete',
         'accounts.confirmDelete': 'Confirm',
         'group.checkin': 'Daily Check-in (Plugin HTTP)',
+        'group.tasks': 'Tasks for Credits',
         'group.catalog': 'Doubao Cloud Models (15)',
         'group.gateway': 'Local Reverse-Proxy Gateway (Optional)',
         'group.gatewayUrls': 'Client Endpoints & CLI',
@@ -632,6 +638,8 @@ window.__ModuleLoader__.load({
         'catalog.mode.chat': 'Chat',
         'catalog.mode.work': 'Work',
         'catalog.count': 'models',
+        'field.includeLocalModels': 'Show local models (:local)',
+        'field.includeLocalModels.desc': 'Adds 15 "local" models (e.g. deepseek-v4.1-flash:local) to the model picker for driving DSH local tools (file read/write, shell). Only work-mode models (agentMode=1) reliably emit tool calls; chat-surface models (Doubao/Expert) may not trigger <tool_call>.',
         'field.ephemeral': 'Ephemeral chat (zero Doubao history)',
         'field.ephemeral.desc': 'Avoids leaving test conversations in Doubao history and handles titles locally.',
         'field.directFirst': 'Prefer direct HTTP when healthy',
@@ -675,10 +683,14 @@ window.__ModuleLoader__.load({
       const loginPollTimer = react.useRef(null)
       const loginAttempt = react.useRef(0)
       const accountRequest = react.useRef(0)
+      const verifyAttempt = react.useRef(0)
       const verifyPollTimer = react.useRef(null)
       const musePollTimer = react.useRef(null)
       const museOAuthPollTimer = react.useRef(null)
       const [tab, setTab] = react.useState('credits')
+      const [cacheUsage, setCacheUsage] = react.useState(null)
+      const [cacheCleaning, setCacheCleaning] = react.useState(false)
+      const [cacheNotice, setCacheNotice] = react.useState('')
       const [tasks, setTasks] = react.useState(null)
       const [tasksLoading, setTasksLoading] = react.useState(false)
       const tasksLoadingRef = react.useRef(false)
@@ -1076,6 +1088,43 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      const refreshCacheUsage = react.useCallback(async () => {
+        try {
+          const response = await fetch(CACHE_USAGE_PATH, {
+            method: 'GET', credentials: 'same-origin', headers: { accept: 'application/json' },
+            signal: AbortSignal.timeout(20_000),
+          })
+          const data = await response.json().catch(() => null)
+          if (quotaMounted.current) setCacheUsage(response.ok && data?.ok ? data : null)
+        } catch { /* ignore */ }
+      }, [])
+
+      const cleanBrowserCache = react.useCallback(async () => {
+        if (cacheCleaning) return
+        setCacheCleaning(true)
+        setCacheNotice('')
+        try {
+          const response = await fetch(CACHE_CLEAN_PATH, {
+            method: 'POST', credentials: 'same-origin', headers: { accept: 'application/json' },
+            signal: AbortSignal.timeout(60_000),
+          })
+          const data = await response.json().catch(() => null)
+          if (quotaMounted.current) {
+            if (!response.ok || !Number.isFinite(data?.freedBytes)) {
+              setCacheNotice(`清理失败: ${data?.error ?? '未知错误'}`)
+            } else {
+              const skipped = Array.isArray(data?.failed) && data.failed.length ? `（${data.failed.length} 项无法安全清理，已跳过）` : ''
+              setCacheNotice(`已释放约 ${data?.freedMB ?? 0} MB 浏览器缓存${skipped}`)
+            }
+          }
+          await refreshCacheUsage()
+        } catch (error) {
+          if (quotaMounted.current) setCacheNotice(`清理失败: ${String(error?.message ?? error)}`)
+        } finally {
+          if (quotaMounted.current) setCacheCleaning(false)
+        }
+      }, [cacheCleaning, refreshCacheUsage])
+
       const refreshTasks = react.useCallback(async () => {
         if (tasksLoadingRef.current) return
         const request = {}
@@ -1312,8 +1361,8 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const pollVerify = async () => {
-        if (!quotaMounted.current) return
+      const pollVerify = async attempt => {
+        if (!quotaMounted.current || attempt !== verifyAttempt.current) return
         try {
           const response = await fetch(VERIFY_POLL_PATH, {
             credentials: 'same-origin',
@@ -1321,10 +1370,10 @@ window.__ModuleLoader__.load({
           })
           const data = await response.json()
           const phase = data?.phase ?? 'waiting'
-          if (!quotaMounted.current) return
+          if (!quotaMounted.current || attempt !== verifyAttempt.current) return
           setVerify({ phase, message: data?.message ?? '' })
           if (phase === 'waiting' || phase === 'starting') {
-            verifyPollTimer.current = setTimeout(() => { void pollVerify() }, LOGIN_POLL_INTERVAL_MS)
+            verifyPollTimer.current = setTimeout(() => { void pollVerify(attempt) }, LOGIN_POLL_INTERVAL_MS)
           } else if (phase === 'success') {
             setCircuitNotice(data?.message || t('circuit.cleared'))
             void refreshStatus(true)
@@ -1332,11 +1381,12 @@ window.__ModuleLoader__.load({
             void refreshCatalogModels(false)
           }
         } catch (error) {
-          if (quotaMounted.current) setVerify({ phase: 'error', message: String(error?.message ?? error) })
+          if (quotaMounted.current && attempt === verifyAttempt.current) setVerify({ phase: 'error', message: String(error?.message ?? error) })
         }
       }
 
       const startVerify = async () => {
+        const attempt = ++verifyAttempt.current
         if (verifyPollTimer.current !== null) clearTimeout(verifyPollTimer.current)
         setVerify({ phase: 'starting', message: t('action.starting') })
         try {
@@ -1345,15 +1395,21 @@ window.__ModuleLoader__.load({
             credentials: 'same-origin',
             headers: { accept: 'application/json' },
           })
-          const data = await response.json()
+          const data = await response.json().catch(() => ({}))
+          if (!quotaMounted.current || attempt !== verifyAttempt.current) return
+          if (!response.ok || data?.ok === false) {
+            setVerify({ phase: 'error', message: data?.message || `验证启动失败 (HTTP ${response.status})` })
+            return
+          }
           setVerify({ phase: data?.phase ?? 'waiting', message: data?.message ?? '' })
-          void pollVerify()
+          void pollVerify(attempt)
         } catch (error) {
-          setVerify({ phase: 'error', message: String(error?.message ?? error) })
+          if (quotaMounted.current && attempt === verifyAttempt.current) setVerify({ phase: 'error', message: String(error?.message ?? error) })
         }
       }
 
       const cancelVerify = async () => {
+        ++verifyAttempt.current
         if (verifyPollTimer.current !== null) {
           clearTimeout(verifyPollTimer.current)
           verifyPollTimer.current = null
@@ -1647,7 +1703,7 @@ window.__ModuleLoader__.load({
         if (draft === null || typeof settingsScope?.set !== 'function') return
         for (const key of [
           'ephemeral', 'directFirst', 'allowBridgeFallback', 'relaunchClient',
-          'autoCheckin', 'includeWorkModels', 'openaiGatewayEnabled', 'openaiGatewayPort',
+          'autoCheckin', 'includeWorkModels', 'includeLocalModels', 'openaiGatewayEnabled', 'openaiGatewayPort',
           'allowSpend', 'allowVideoSpend', 'notifyDesktop', 'minCreditsToKeep',
           'fallbackImageBaseUrl', 'fallbackImageModel', 'theme',
         ]) {
@@ -1717,8 +1773,16 @@ window.__ModuleLoader__.load({
                 button(`${keyPrefix}-open-verify`, (verify?.phase === 'starting' || verify?.phase === 'waiting') ? t('action.verifying') : t('action.verify'), startVerify, 'outline', verify?.phase === 'starting' || verify?.phase === 'waiting'),
                 button(`${keyPrefix}-reset-circuit`, resettingCircuit ? t('action.resetting') : t('action.resetCircuit'), resetCircuitAction, 'primary', resettingCircuit)))
           : null,
-        circuitOpen ? h('p', { className: 'dsm-doubao-signin-hint' }, t('circuit.banner')) : null,
-        circuitNotice ? h('p', { className: 'dsm-doubao-signin-note' }, circuitNotice) : null)
+        // 验证进度/错误也要在**点按钮的这个横幅里**显示——否则用户在额度页点了
+        // 横幅上的「打开验证页过滑块」，失败时只看到按钮没变化，像是"点了没反应"。
+        (verify?.phase === 'starting' || verify?.phase === 'waiting')
+          ? h('p', { key: `${keyPrefix}-verify-wait`, className: 'dsm-doubao-signin-hint' }, verify?.message || t('action.verifying'))
+          : null,
+        verify?.phase === 'error'
+          ? h('p', { key: `${keyPrefix}-verify-err`, className: 'dsm-doubao-signin-error' }, verify?.message || t('action.verify'))
+          : null,
+        circuitOpen ? h('p', { key: `${keyPrefix}-circuit-hint`, className: 'dsm-doubao-signin-hint' }, t('circuit.banner')) : null,
+        circuitNotice ? h('p', { key: `${keyPrefix}-circuit-note`, className: 'dsm-doubao-signin-note' }, circuitNotice) : null)
 
       const activeTheme = ['auto', 'light', 'dark'].includes(themeOverride || value.theme || pluginStatus?.theme)
         ? (themeOverride || value.theme || pluginStatus?.theme)
@@ -1778,7 +1842,7 @@ window.__ModuleLoader__.load({
               : null,
             h('div', { className: 'dsm-doubao-signin-bar-actions' },
               button('credits-doctor', t('action.quickDoctor'), () => { setTab('doctor'); void refreshDoctor(); void refreshActivity() }, 'outline'),
-              button('credits-tasks', t('action.quickTasks'), () => { setTab('tasks'); void refreshTasks() }, 'outline'),
+              button('credits-tasks', t('action.quickTasks'), () => { setTab('checkin'); void refreshTasks() }, 'outline'),
               button('credits-refresh', checking ? t('action.checking') : t('action.refresh'), () => refreshStatus(), 'outline', checking))))
           const windows = Array.isArray(win) ? win : []
           if (windows.length > 0) {
@@ -1841,6 +1905,7 @@ window.__ModuleLoader__.load({
         gatewayPanel.push(group('g-settings', t('group.settings'), [
           h('div', { key: 'switches', className: 'dsm-doubao-signin-switchlist' },
             switchRow('sw-gw', t('field.gatewayEnabled'), t('field.gatewayEnabled.desc'), value.openaiGatewayEnabled === true, v => setField('openaiGatewayEnabled', v)),
+            switchRow('sw-local', t('field.includeLocalModels'), t('field.includeLocalModels.desc'), value.includeLocalModels === true, v => setField('includeLocalModels', v)),
             switchRow('sw-eph', t('field.ephemeral'), t('field.ephemeral.desc'), value.ephemeral !== false, v => setField('ephemeral', v)),
             switchRow('sw-direct', t('field.directFirst'), t('field.directFirst.desc'), value.directFirst !== false, v => setField('directFirst', v)),
             switchRow('sw-spend', t('field.allowSpend'), t('field.allowSpend.desc'), value.allowSpend !== false, v => setField('allowSpend', v)),
@@ -2436,7 +2501,7 @@ window.__ModuleLoader__.load({
         { id: 'engineering', label: '工程' }, { id: 'other', label: '其他' },
       ]
       const tasksPanel = [
-        group('g-tasks', t('tab.tasks'), (() => {
+        group('g-tasks', t('group.tasks'), (() => {
           const items = []
           items.push(h('p', { key: 'tasks-desc', className: 'dsm-doubao-signin-hint' }, t('tasks.desc')))
           items.push(h('div', { key: 'tasks-bar', className: 'dsm-doubao-signin-bar' },
@@ -2555,6 +2620,28 @@ window.__ModuleLoader__.load({
           }
           return h('div', { key: 'doctor-box', className: 'dsm-doubao-signin-box' }, ...items.filter(Boolean))
         })()),
+        group('g-cache', '浏览器缓存占用', (() => {
+          const usedMB = Number(cacheUsage?.totalMB ?? 0)
+          const totalBytes = Number(cacheUsage?.totalBytes ?? 0)
+          const items = []
+          items.push(h('div', { key: 'cache-bar', className: 'dsm-doubao-signin-bar' },
+            h('span', { className: `dsm-doubao-signin-badge${totalBytes > 300 * 1048576 ? ' dsm-doubao-signin-badge-warn' : ' dsm-doubao-signin-badge-mute'}` },
+              cacheUsage ? `缓存 ${usedMB} MB` : '缓存用量未知'),
+            h('div', { key: 'cache-actions', className: 'dsm-doubao-signin-bar-actions' },
+              button('cache-refresh', cacheCleaning ? t('action.checking') : '刷新用量', refreshCacheUsage, 'outline', cacheCleaning),
+              button('cache-clean', cacheCleaning ? '清理中…' : '清理缓存', cleanBrowserCache, 'primary', cacheCleaning))))
+          items.push(h('p', { key: 'cache-hint', className: 'dsm-doubao-signin-hint' },
+            '只清 Chromium 可重建的缓存（Cache / Code Cache / GPUCache 等），不动 Cookie、登录态与账号数据；正在被浏览器占用的文件会跳过。'))
+          const profiles = Array.isArray(cacheUsage?.profiles) ? cacheUsage.profiles : []
+          if (profiles.length) {
+            items.push(h('div', { key: 'cache-list', className: 'dsm-doubao-signin-table' },
+              ...profiles.map(p => h('div', { key: 'cache-' + p.profile, className: 'dsm-doubao-signin-task-row' },
+                h('span', { className: 'dsm-doubao-signin-table-name', style: { flex: '1 1 200px' } }, p.profile),
+                h('span', { className: 'dsm-doubao-signin-table-meta' }, `${Math.round(Number(p.bytes ?? 0) / 1048576 * 10) / 10} MB`)))))
+          }
+          if (cacheNotice) items.push(h('p', { key: 'cache-notice', className: 'dsm-doubao-signin-note' }, cacheNotice))
+          return h('div', { key: 'cache-box', className: 'dsm-doubao-signin-box' }, ...items.filter(Boolean))
+        })()),
         group('g-activity', '本机脱敏活动日志', (() => {
           const items = []
           const days = Array.isArray(activityData?.days) ? activityData.days : []
@@ -2628,8 +2715,8 @@ window.__ModuleLoader__.load({
         ['muse', t('tab.muse')],
         ['gateway', t('tab.localGateway')],
         ['login', t('tab.gateway')],
-        ['checkin', t('tab.models')],
-        ['tasks', t('tab.tasks')],
+        // 「签到」与「任务」合并为一个标签：两者都是同一活动页的领额度任务，分开太散。
+        ['checkin', t('tab.tasks')],
         ['catalog', t('tab.catalog')],
       ]
       const tabBar = h('div', { key: 'tabs', className: 'dsm-doubao-signin-panels', role: 'tablist' },
@@ -2641,12 +2728,12 @@ window.__ModuleLoader__.load({
           className: `dsm-doubao-signin-panel-tab${tab === id ? ' dsm-doubao-signin-panel-tab-active' : ''}`,
           onClick: () => {
             setTab(id)
-            if (id === 'doctor') { void refreshDoctor(); void refreshActivity() }
+            if (id === 'doctor') { void refreshDoctor(); void refreshActivity(); void refreshCacheUsage() }
             else if (id === 'gateway') void refreshGptConfig()
             else if (id === 'login') void refreshAccounts()
             else if (id === 'studio') void refreshMediaJobs()
             else if (id === 'muse') void refreshMuseStatus()
-            else if (id === 'tasks') void refreshTasks()
+            else if (id === 'checkin') void refreshTasks()
             else if (id === 'catalog') void refreshCatalogModels(false)
           },
         }, label)))
@@ -2666,8 +2753,7 @@ window.__ModuleLoader__.load({
         panel('muse', musePanel),
         panel('gateway', gatewayPanel),
         panel('login', loginPanel),
-        panel('checkin', checkinPanel),
-        panel('tasks', tasksPanel),
+        panel('checkin', [...checkinPanel, ...tasksPanel]),
         panel('catalog', modelPanel),
         saveBar)
     }

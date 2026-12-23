@@ -5,6 +5,7 @@
  * - allowRemote 强制密钥鉴权边界
  * - scripts/mcp-stdio.mjs 端到端 JSON-RPC 2.0 握手
  */
+import pluginPackage from '../package.json' with { type: 'json' }
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
@@ -163,7 +164,7 @@ test('Free Media Hub：/v1/hub/status、Base64 参考图生图/生视频、allow
     })
 
     assert.equal(lines.length, 3)
-    assert.equal(lines[0].result.serverInfo.version, '1.6.3')
+    assert.equal(lines[0].result.serverInfo.version, pluginPackage.version)
     assert.ok(lines[1].result.tools.some(t => t.name === 'doubao_hub_status'))
     assert.ok(lines[1].result.tools.some(t => t.name === 'doubao_vision'))
     assert.equal(lines[2].result.structuredContent.role, 'free-media-hub')

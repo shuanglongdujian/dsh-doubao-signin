@@ -320,17 +320,28 @@ export async function apply(ctx, rawConfig = {}) {
 
   const resolveIdentity = () => getIdentity()?.identity ?? identityFromFingerprint()
 
+  let connecting
   const ensureSigner = async () => {
-    if (signer?.conn) return signer
-    signer = new ClientSigner({
+    if (config.directFirst !== false && config.allowBridgeFallback === false) {
+      throw new Error('桌面客户端回退已关闭，请在登录页扫码。')
+    }
+    if (connecting) return connecting
+    if (signer?.conn?.isOpen) return signer
+    signer?.close()
+    const client = new ClientSigner({
       port: config.cdpPort,
       exePath: config.exePath || undefined,
       relaunchClient: config.relaunchClient,
       log,
     })
-    await signer.connect()
-    return signer
+    signer = client
+    connecting = client.connect().then(() => client).catch(error => {
+      client.close()
+      throw error
+    }).finally(() => { connecting = undefined })
+    return connecting
   }
+  ctx.effect?.(() => () => signer?.close())
 
   const cookieSource = async () => resolveCookieHeader({
     fromClient: async () => {
@@ -384,8 +395,7 @@ export async function apply(ctx, rawConfig = {}) {
     if (!parsed) {
       return {
         ok: false,
-        summary: '额度端点返回了无法解析的结构（可能协议改版）。原始片段: '
-          + JSON.stringify(payload).slice(0, 300),
+        summary: '无法解析额度信息，请稍后重试。'
       }
     }
     if (typeof parsed.total === 'number' && Number.isFinite(parsed.total)) {
@@ -433,44 +443,11 @@ export async function apply(ctx, rawConfig = {}) {
         if (res.ok) markAccountOk(resolvedCookie.account.id)
         else if (res.state === 'unlogged') markAccountFailed(resolvedCookie.account.id, res.message)
       }
-      if (res.ok || res.state !== 'risk_blocked' || res.riskThrottled) {
-        activityLog.record({
-          action: 'checkin',
-          status: res.ok ? 'ok' : (res.state === 'risk_blocked' ? 'warn' : 'error'),
-          summary: res.message || `签到状态：${res.state}`,
-          accountId: resolvedCookie.account?.id,
-          accountLabel: resolvedCookie.account?.label,
-        })
-        return res
-      }
-
-      // 隐身无头浏览器仍遇 710010702（未达每日上限前）：若本机装有豆包桌面版则最后兜底 CDP 点签
-      try {
-        await findClient(exePath || config.exePath || undefined)
-        const cdpRes = await runCheckin({
-          port,
-          exePath: exePath || config.exePath || undefined,
-          dryRun: false,
-          relaunchClient,
-          timeoutMs: 30_000,
-        })
-        if (cdpRes?.ok) {
-          activityLog.record({
-            action: 'checkin',
-            status: 'ok',
-            summary: cdpRes.message || '豆包客户端兜底签到成功',
-            accountId: resolvedCookie.account?.id,
-            accountLabel: resolvedCookie.account?.label,
-          })
-          return cdpRes
-        }
-      } catch {
-        // 本机未安装豆包桌面版
-      }
+      // 已选账号的签到只返回该账号自己的结果。
       activityLog.record({
         action: 'checkin',
-        status: 'warn',
-        summary: res.message || `签到触发风控（${res.state}）`,
+        status: res.ok ? 'ok' : (res.state === 'risk_blocked' ? 'warn' : 'error'),
+        summary: res.message || `签到状态：${res.state}`,
         accountId: resolvedCookie.account?.id,
         accountLabel: resolvedCookie.account?.label,
       })
@@ -663,9 +640,11 @@ export async function apply(ctx, rawConfig = {}) {
     log,
   })
   try {
-    const releaseAdapter = ctx.llm.registerAdapter([PROVIDER], adapter)
-    ctx.effect(() => () => releaseAdapter(), 'doubao: llm adapter')
-    log('LLM provider 已注册: ' + PROVIDER + '（' + Object.keys(MODELS).length + ' 个模型进入选择器，无痕=' + (config.ephemeral !== false) + '）')
+    if (typeof ctx.llm?.registerAdapter === 'function') {
+      const releaseAdapter = ctx.llm.registerAdapter([PROVIDER], adapter)
+      ctx.effect(() => () => releaseAdapter(), 'doubao: llm adapter')
+      log('LLM provider 已注册: ' + PROVIDER)
+    }
   } catch (error) {
     log('LLM provider 注册失败（工具仍可用）: ' + error.message)
   }
@@ -1599,13 +1578,16 @@ export async function apply(ctx, rawConfig = {}) {
     const verification = createLoginSession({
       login: async opts => {
         const selected = resolvePoolCookie()
-        if (selected?.blocked) return { ok: false, message: '请先启用要验证的账号。' }
-        return openVerifyBrowser({ ...opts, accountId: selected?.account?.dir })
+        if (!selected?.header || selected.blocked) {
+          return { ok: false, message: '请先扫码登录或启用要验证的账号。' }
+        }
+        const result = await openVerifyBrowser({ ...opts, accountId: selected.account?.dir })
+        return { ...result, accountKey: selected.account?.id }
       },
       onResult(result) {
         activityLog.record({ action: 'verify', status: result.ok ? 'ok' : 'warn', summary: result.message })
         if (!result.ok) return
-        engine.circuit.reset()
+        engine.circuit.reset(result.accountKey)
         identityCache = undefined
         invalidateDiscovery()
         void runOnlineDiscovery(true).catch(() => {})

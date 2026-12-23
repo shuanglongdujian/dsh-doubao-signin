@@ -409,7 +409,9 @@ export function createDoubaoEngine(deps) {
     const hasSkillOrAttachments = Boolean(effectiveSkill || hasMediaAttachments)
     const wantsVideo = !isLocal && (effectiveSkill === 'videoGen' || isVideoCreationPrompt(msgs))
     // 视频生成 / 技能 / 附件需要 /chat/completion（完结仍自动删会话）
-    const nativeEphemeral = useEphemeral && supportsNativeEphemeral(model) && !wantsVideo && !hasSkillOrAttachments
+    // 本地工具需要带工作模式选项的请求。
+    const nativeEphemeral = useEphemeral && supportsNativeEphemeral(model)
+      && !wantsVideo && !hasSkillOrAttachments && !isLocal
 
     if (nativeEphemeral) {
       let prompt = flattenMessages(msgs)
@@ -698,13 +700,7 @@ export function createDoubaoEngine(deps) {
         signer: client,
       }
     } catch (error) {
-      if (
-        lastDirectErr?.kind === 'risk'
-        && config.allowBrowserRelay !== false
-        && process.env.DSH_DOUBAO_BROWSER_RELAY !== '0'
-        && canBrowserRelay()
-        && prepared.promptText
-      ) {
+      if (lastDirectErr?.kind === 'risk' && relaySwitchAllowed()) {
         log(`桌面客户端通道不可用(${error.message})，改走独立浏览器网页中转`)
         const relayRes = await browserRelay(prepared.promptText, {
           signal: options.signal,
@@ -936,6 +932,16 @@ export function createDoubaoEngine(deps) {
 
         const splitter = createSseLineSplitter()
 
+        const appendContent = (ev, events) => {
+          const thinking = ev.kind === 'think' ? ev.text : ev.thinking
+          if (thinking) {
+            emittedThinking += thinking
+            events.push({ type: 'think', text: thinking })
+          }
+          if (ev.kind === 'text' && ev.text) events.push({ type: 'text', text: ev.text })
+          if (ev.media?.length) events.push({ type: 'media', items: ev.media })
+        }
+
         processLine = (line, forceBoth = false) => {
           if (!line) return []
           const eventsOut = []
@@ -958,12 +964,7 @@ export function createDoubaoEngine(deps) {
                   channel.getRequestId?.(),
                 )
               }
-              if (ev.kind === 'think' && ev.text) {
-                emittedThinking += ev.text
-                eventsOut.push({ type: 'think', text: ev.text })
-              }
-              else if (ev.kind === 'text' && ev.text) eventsOut.push({ type: 'text', text: ev.text })
-              if (ev.media?.length) eventsOut.push({ type: 'media', items: ev.media })
+              appendContent(ev, eventsOut)
               if (eventsOut.length) return eventsOut
               if (!forceBoth) {
                 if (ev.kind === 'unknown') unknownFrames += 1
@@ -1001,12 +1002,7 @@ export function createDoubaoEngine(deps) {
             }
           }
 
-          if (ev.kind === 'think' && ev.text) {
-            emittedThinking += ev.text
-            eventsOut.push({ type: 'think', text: ev.text })
-          }
-          else if (ev.kind === 'text' && ev.text) eventsOut.push({ type: 'text', text: ev.text })
-          if (ev.media?.length) eventsOut.push({ type: 'media', items: ev.media })
+          appendContent(ev, eventsOut)
           if (!eventsOut.length && ev.kind === 'unknown') unknownFrames += 1
           return eventsOut
         }
@@ -1492,7 +1488,7 @@ export function createDoubaoEngine(deps) {
           if (channel?.via === 'cdp' && typeof channel?.signer?.postJson === 'function') {
             await channel.signer.postJson(BREAK_STREAM_PATH, stopBody, { signal: AbortSignal.timeout(3_000) }).catch(() => {})
           } else {
-            const cookieForStop = channel?.activeCookie || (await cookieSource().catch(() => ({ header: '' }))).header
+            const cookieForStop = channel?.activeCookie
             if (cookieForStop) {
               await directPostJson({
                 path: BREAK_STREAM_PATH,
@@ -1511,8 +1507,10 @@ export function createDoubaoEngine(deps) {
       // 无痕兜底：只要创建了服务端数字会话 ID 且未处于视频渲染保留态，完结/取消后立即删掉
       if (prepared.useEphemeral && capturedCid && !preserveCidForAsyncMedia) {
         try {
-          const cookieForDel = channel?.activeCookie || (await cookieSource().catch(() => ({ header: '' }))).header
-          let delRes = await deleteConversations([capturedCid], {
+          // 清理只能使用发起会话的身份，不能在用户切换账号后重新择号。
+          const cookieForDel = channel?.via === 'direct' ? channel.activeCookie : undefined
+          if (!cookieForDel && !channel?.signer) throw new Error('原账号不可用，已跳过会话清理')
+          const delRes = await deleteConversations([capturedCid], {
             cookieHeader: cookieForDel,
             identity: channel?.identity ?? pickIdentity(),
             signer: channel?.signer,
@@ -1520,18 +1518,6 @@ export function createDoubaoEngine(deps) {
             signal: AbortSignal.timeout(8_000),
             log,
           })
-          if (!delRes?.ok && !channel?.signer && config.allowBridgeFallback !== false && typeof ensureSigner === 'function') {
-            const fallbackSigner = await ensureSigner().catch(() => null)
-            if (fallbackSigner) {
-              delRes = await deleteConversations([capturedCid], {
-                identity: channel?.identity ?? pickIdentity(),
-                signer: fallbackSigner,
-                fetchImpl,
-                signal: AbortSignal.timeout(8_000),
-                log,
-              })
-            }
-          }
           if (delRes && !delRes.ok) {
             log(`无痕自动清理未成功（${capturedCid}）: ${delRes.error ?? 'unknown'}`)
           }

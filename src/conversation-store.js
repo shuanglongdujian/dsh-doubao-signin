@@ -37,14 +37,6 @@ export function conversationDir() {
 }
 
 /**
- * 会话文件路径。
- * @returns {string} 路径。
- */
-export function conversationFile() {
-  return path.join(conversationDir(), 'conversations.json')
-}
-
-/**
  * 由会话 key 算出稳定文件名。
  * @param {string} key - 会话 key。
  * @returns {string} 安全文件名。

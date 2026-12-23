@@ -1,4 +1,5 @@
 import test from 'node:test'
+import pluginPackage from '../package.json' with { type: 'json' }
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -683,7 +684,7 @@ test('回归修复: adapter 与网关 gpt-image 路由、/v1/hub/status v1.5.0�
   const { port } = server.address()
   try {
     const st = await fetch(`http://127.0.0.1:${port}/v1/hub/status`).then(r => r.json())
-    assert.equal(st.version, '1.6.3')
+    assert.equal(st.version, pluginPackage.version)
     assert.equal(st.gptImageAvailable, true)
     assert.ok(st.creativeModels.includes('gpt-image'))
     assert.equal(st.endpoints.vision, '/v1/vision/analyze')

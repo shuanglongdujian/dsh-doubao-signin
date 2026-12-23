@@ -8,7 +8,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createDoubaoEngine, normalizeWireMessages } from '../src/doubao-engine.js'
 import { SAMANTHA_CHAT_PATH } from '../src/ephemeral-chat.js'
-import { buildChatBody, createToolCallStreamFilter } from '../src/protocol.js'
+import { buildChatBody, createToolCallStreamFilter, CHAT_PATH } from '../src/protocol.js'
 import {
   IM_BATCH_DELETE_PATH,
   IM_CMD_BATCH_DELETE,
@@ -165,7 +165,7 @@ test('DoubaoEngine：工作模型无痕走 /chat/completion 且在直连风控 7
   assert.deepEqual(deleted, [{ ids: ['90000000000000005'], viaSigner: true }])
 })
 
-test('DoubaoEngine：工作模型直连成功后若直连删会话失败，自动补调 ensureSigner 清理', async () => {
+test('DoubaoEngine：原账号清理失败时不会改用桌面账号删除会话', async () => {
   const deletedCalls = []
   const engine = createDoubaoEngine({
     config: { ephemeral: true, directFirst: true, allowBridgeFallback: true, minIntervalMs: 0 },
@@ -194,7 +194,6 @@ test('DoubaoEngine：工作模型直连成功后若直连删会话失败，自�
   assert.equal(res.text, '7')
   assert.deepEqual(deletedCalls, [
     { ids: ['90000000000000006'], hasSigner: false },
-    { ids: ['90000000000000006'], hasSigner: true },
   ])
 })
 
@@ -260,9 +259,23 @@ test('DoubaoEngine：:local 本地模式注入本地执行约束并跳过云端�
   })
   assert.equal(pollCalled, false)
   assert.equal(seenBodies.length, 1)
-  assert.ok(seenBodies[0].url.includes(SAMANTHA_CHAT_PATH))
-  const msgJson = JSON.parse(seenBodies[0].body.messages[0].content)
-  assert.match(msgJson.text, /本地电脑执行模式/)
+  // :local 本机工具模式必须走 /chat/completion（工作模式 body，含 agent_mode/general_task_param），
+  // 不能再走 samantha 无痕端点——后者不支持 <tool_call>，本机读写文件会失效。
+  assert.ok(seenBodies[0].url.includes(CHAT_PATH), `应走 ${CHAT_PATH}，实际 ${seenBodies[0].url}`)
+  const sentBody = seenBodies[0].body
+  assert.ok(sentBody.messages?.[0]?.content_block, '应是 content_block 工作模式 body')
+  const msgText = sentBody.messages[0].content_block[0]?.content?.text_block?.text ?? ''
+  assert.match(msgText, /本地电脑执行模式/)
+  // 工作模式 body 骨架（doubao-gw 逆向实证）：model_config / aggregate_params 三处模型 key 一致。
+  // 注意：agent_mode 由基础模型 profile 决定（doubao 对话面=2，工作模型=1）；
+  // 要用本机工具需选工作模型 + :local，这是模型选择约束，不是 body 构造错误。
+  assert.ok(sentBody.option?.model_config?.model_item_key, '必须带 model_config')
+  assert.ok(sentBody.option?.aggregate_params?.model_item_key, '必须带 aggregate_params')
+  assert.equal(
+    sentBody.option?.model_config?.model_item_key,
+    sentBody.option?.aggregate_params?.model_item_key,
+    'model_config 与 aggregate_params 的模型 key 必须一致（否则静默降级）',
+  )
   assert.equal(res.toolCalls.length, 1)
   assert.equal(res.toolCalls[0].function.name, 'write_file')
   assert.ok(res.notes.some(n => /本地操控/.test(n)))

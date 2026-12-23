@@ -392,3 +392,123 @@ describe('真实帧解析', () => {
     assert.deepEqual({ kind: answer.kind, text: answer.text }, { kind: 'text', text: '391' })
   })
 })
+
+
+/* ===== 正文三通道（doubao-gw 逆向实证 2026-12）=====
+ * ① patch_object=111 的 tts_content 是完整正文（主通道）
+ * ② patch_object=1 的 text_block.text 会大量丢字（备用）
+ * ③ CHUNK_DELTA 缺开头；SSE_REPLY_END 的 brief 是兜底全文
+ */
+describe('SSE 正文三通道', () => {
+  test('tts_content 主通道：逐帧增量输出，且接管后丢弃备用 text_block', () => {
+    const state = { thinkingIds: new Set(), seenMedia: new Set() }
+    const t1 = parseSseLine('data: ' + JSON.stringify({
+      patch_op: [{ patch_object: 1, patch_value: { content_block: [{ block_type: 10000, content: { text_block: { text: '残缺' } } }] } }],
+    }), state)
+    assert.equal(t1.text, '残缺') // 主通道未出现前，备用照常输出（兼容老行为）
+    const t2 = parseSseLine('data: ' + JSON.stringify({
+      patch_op: [{ patch_object: 111, patch_value: { tts_content: '完整正文第一段' } }],
+    }), state)
+    assert.equal(t2.text, '完整正文第一段')
+    assert.equal(state.textMode, 'tts')
+    const t3 = parseSseLine('data: ' + JSON.stringify({
+      patch_op: [
+        { patch_object: 111, patch_value: { tts_content: '第二段' } },
+        { patch_object: 1, patch_value: { content_block: [{ block_type: 10000, content: { text_block: { text: '应被丢弃' } } }] } },
+      ],
+    }), state)
+    assert.equal(t3.text, '第二段') // 主通道已接管，备用正文被丢弃
+    assert.ok(!t3.text.includes('应被丢弃'))
+  })
+
+  test('tts_content 只有一条时正常工作', () => {
+    const state = { thinkingIds: new Set(), seenMedia: new Set() }
+    const t = parseSseLine('data: ' + JSON.stringify({
+      patch_op: [{ patch_object: 111, patch_value: { tts_content: '唯一完整回答' } }],
+    }), state)
+    assert.equal(t.kind, 'text')
+    assert.equal(t.text, '唯一完整回答')
+  })
+
+  test('SSE_REPLY_END brief 兜底：主通道缺席时用完整全文', () => {
+    const state = { thinkingIds: new Set(), seenMedia: new Set() }
+    const t = parseSseLine('data: ' + JSON.stringify({
+      end_type: 1,
+      msg_finish_attr: { brief: '去掉markdown的完整回答全文' },
+    }), state)
+    assert.equal(t.kind, 'text')
+    assert.equal(t.text, '去掉markdown的完整回答全文')
+  })
+
+  test('tts 已接管时，brief 不再重复补发', () => {
+    const state = { thinkingIds: new Set(), seenMedia: new Set(), textMode: 'tts' }
+    parseSseLine('data: ' + JSON.stringify({
+      patch_op: [{ patch_object: 111, patch_value: { tts_content: '完整' } }],
+    }), state)
+    const end = parseSseLine('data: ' + JSON.stringify({
+      end_type: 1, msg_finish_attr: { brief: '不该重复的完整' },
+    }), state)
+    // tts 主通道已输出，brief 只做结束标记，不重复补全文
+    assert.ok(!end || !end.text || !end.text.includes('不该重复的完整'))
+  })
+})
+
+
+describe('tts_content 帧间重叠去重', () => {
+  test('重叠帧只输出一次（实测"一二三四"+"三四五六..."）', () => {
+    const state = { thinkingIds: new Set(), seenMedia: new Set() }
+    const a = parseSseLine('data: ' + JSON.stringify({
+      patch_op: [{ patch_object: 111, patch_value: { tts_content: '一二三四' } }],
+    }), state)
+    const b = parseSseLine('data: ' + JSON.stringify({
+      patch_op: [{ patch_object: 111, patch_value: { tts_content: '三四五六七八九十' } }],
+    }), state)
+    assert.equal(a.text, '一二三四')
+    assert.equal(b.text, '五六七八九十')
+    assert.equal(a.text + b.text, '一二三四五六七八九十')
+  })
+
+  test('无重叠时正常拼接', () => {
+    const state = { thinkingIds: new Set(), seenMedia: new Set() }
+    const a = parseSseLine('data: ' + JSON.stringify({
+      patch_op: [{ patch_object: 111, patch_value: { tts_content: '你好' } }],
+    }), state)
+    const b = parseSseLine('data: ' + JSON.stringify({
+      patch_op: [{ patch_object: 111, patch_value: { tts_content: '世界' } }],
+    }), state)
+    assert.equal(a.text + b.text, '你好世界')
+  })
+
+  test('整帧都是重叠时不吞掉（可能真是重复内容）', () => {
+    const state = { thinkingIds: new Set(), seenMedia: new Set() }
+    parseSseLine('data: ' + JSON.stringify({
+      patch_op: [{ patch_object: 111, patch_value: { tts_content: '哈哈哈' } }],
+    }), state)
+    const b = parseSseLine('data: ' + JSON.stringify({
+      patch_op: [{ patch_object: 111, patch_value: { tts_content: '哈哈哈' } }],
+    }), state)
+    assert.equal(b.text, '哈哈哈')
+  })
+})
+
+test('流式回答只补未发的后缀，摘要优先于残缺增量，结束后不再重发', () => {
+  const state = {}
+  const read = obj => parseSseLine(JSON.stringify(obj), state)?.text ?? ''
+  const block = text => ({ content_block: [{ block_type: 10000, content: { text_block: { text } } }] })
+  const end = { end_type: 1, msg_finish_attr: { brief: '完整内容' } }
+  assert.equal(read({ event_type: 'CHUNK_DELTA', text: '内容' }), '')
+  assert.equal(read(block('完整')), '完整')
+  assert.equal(read(end), '内容')
+  assert.equal(read(end), '')
+  assert.equal(read(block('完整内容')), '')
+  assert.equal(read({ patch_op: [{ patch_object: 111, patch_value: { tts_content: '完整内容' } }] }), '')
+  const fallback = {}
+  parseSseLine(JSON.stringify({ event_type: 'CHUNK_DELTA', text: '内容' }), fallback)
+  assert.equal(parseSseLine(JSON.stringify(end), fallback).text, '完整内容')
+})
+
+test('相邻流式帧保留单字重复', () => {
+  const state = {}
+  const piece = text => parseSseLine(JSON.stringify({ patch_op: [{ patch_object: 111, patch_value: { tts_content: text } }] }), state).text
+  assert.equal(piece('看') + piece('看这里'), '看看这里')
+})

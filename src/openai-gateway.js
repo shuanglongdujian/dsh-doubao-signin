@@ -7,6 +7,7 @@
  *
  * @module src/openai-gateway.js
  */
+import pluginPackage from '../package.json' with { type: 'json' }
 import { createServer } from 'node:http'
 import { timingSafeEqual, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
@@ -947,7 +948,7 @@ async function handleMcpRpc(response, body, studio, signal, hubInfo, visionDeps)
     return replyResult({
       protocolVersion: '2024-11-05',
       capabilities: { tools: {} },
-      serverInfo: { name: 'dsh-doubao-signin', version: '1.6.3' },
+      serverInfo: { name: 'dsh-doubao-signin', version: pluginPackage.version },
     })
   }
   if (method === 'notifications/initialized') {
@@ -1077,7 +1078,7 @@ export function createOpenAIGateway({
       ok: true,
       service: 'dsh-doubao-signin',
       role: 'free-media-hub',
-      version: '1.6.3',
+      version: pluginPackage.version,
       totalModels: models.size,
       creativeModels,
       museAvailable: Boolean(museEngine),
@@ -1131,7 +1132,7 @@ export function createOpenAIGateway({
 
       const pathname = request.url?.split('?', 1)[0]
       if ((pathname === '/' || pathname === '/ui') && request.method === 'GET') {
-        const html = renderHubDashboardHtml({ version: '1.6.3', port, authRequired: Boolean(trimmedKey) })
+        const html = renderHubDashboardHtml({ version: pluginPackage.version, port, authRequired: Boolean(trimmedKey) })
         response.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
           'cache-control': 'no-store',

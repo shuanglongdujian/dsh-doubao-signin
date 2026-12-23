@@ -2,6 +2,18 @@
 
 All notable changes to `dsh-doubao-signin` are documented in this file.
 
+## [1.7.0] - 2026-12-23
+
+### Added
+- The Doctor panel reports browser cache usage and can clear rebuildable data on demand. It skips linked directories and preserves sign-in files.
+- Check-in and task controls share one tab. A separate toggle controls the visibility of local models.
+
+### Fixed
+- Verification uses a dedicated browser window and checks the selected account before saving. Closing a window alone cannot confirm verification.
+- Keep check-in and conversation cleanup tied to the originating account. Failed cleanup may leave a copy in the upstream history.
+- Discard stale verification responses, handle client disconnects and prevent duplicate text from overlapping stream events or final summaries.
+- Use a single package version for the dashboard, gateway and MCP server.
+
 ## [1.6.3] - 2026-12-15
 
 ### Fixed

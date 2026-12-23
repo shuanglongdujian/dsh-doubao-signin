@@ -44,7 +44,7 @@ async function ensureRelayTarget(opts = {}) {
   const port = opts.port ?? DEFAULT_RELAY_PORT
   const findPage = async () => {
     const targets = await listTargets(port)
-    return targets.find(t => t.type === 'page' && String(t.url ?? '').includes('doubao.com'))
+    return targets.find(t => t.type === 'page' && /^https:\/\/www\.doubao\.com\//i.test(t.url ?? ''))
   }
 
   try {
@@ -60,6 +60,7 @@ async function ensureRelayTarget(opts = {}) {
   const child = spawn(exe, [
     `--remote-debugging-port=${port}`,
     `--user-data-dir=${profile}`,
+    '--headless=new',
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-features=Translate',

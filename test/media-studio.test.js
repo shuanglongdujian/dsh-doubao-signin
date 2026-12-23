@@ -439,8 +439,9 @@ describe('HTTP Range 206 媒体播放路由与 /v1/images /v1/videos 网关接�
 
     const captured = []
     const engine = createDoubaoEngine({
+      config: { directFirst: false },
       cookieSource: async () => ({ header: '', ready: false, source: 'none' }),
-      withFailover: async (_opts, fn) => fn(''),
+      withFailover: async ({ call }) => call('', {}),
       ensureSigner: async () => ({
         async postChatStream(body, opts) {
           captured.push({ body, path: opts.path })

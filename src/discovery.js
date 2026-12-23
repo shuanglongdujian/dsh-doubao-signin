@@ -246,12 +246,6 @@ export function invalidateDiscovery() {
   lastRefreshedAt = 0
 }
 
-/** 手动注入发现条目（测试用）。 */
-export function setDiscoveredEntries(entries) {
-  cachedEntries = Array.isArray(entries) ? [...entries] : []
-  lastRefreshedAt = cachedEntries.length > 0 ? Date.now() : 0
-}
-
 /**
  * 通过直连 JSON 接口刷新豆包线上模型菜单，失败或未登录时静默返回当前模型表。
  * @param {object} opts - `{ postJson, force, now, botId }`。

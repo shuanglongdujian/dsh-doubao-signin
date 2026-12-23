@@ -6,6 +6,7 @@
  *
  * @module src/error-advisor.js
  */
+import pluginPackage from '../package.json' with { type: 'json' }
 import os from 'node:os'
 import { sanitizeUpstreamSnippet } from './hardening.js'
 
@@ -155,7 +156,7 @@ export function explainError(err) {
  * @returns {string} Markdown 报告正文。
  */
 export function formatDiagnosticMarkdown(report, meta = {}) {
-  const version = String(meta.version || '1.6.3')
+  const version = String(meta.version || pluginPackage.version)
   const nodeVer = String(meta.nodeVersion || process.versions.node)
   const plat = String(meta.platform || process.platform)
   const arch = String(meta.arch || process.arch)

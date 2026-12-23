@@ -36,6 +36,8 @@ const MUSE_LOGIN_CANCEL_PATH = '/plugins/dsh-doubao-signin/muse/login/cancel'
 const MUSE_OAUTH_START_PATH = '/plugins/dsh-doubao-signin/muse/oauth/start'
 const MUSE_OAUTH_POLL_PATH = '/plugins/dsh-doubao-signin/muse/oauth/poll'
 const MUSE_OAUTH_CANCEL_PATH = '/plugins/dsh-doubao-signin/muse/oauth/cancel'
+const CACHE_USAGE_PATH = '/plugins/dsh-doubao-signin/cache/usage'
+const CACHE_CLEAN_PATH = '/plugins/dsh-doubao-signin/cache/clean'
 const MEDIA_TOOLS = new Set(['doubao_image', 'doubao_video', 'doubao_show_media'])
 const MEDIA_KIND_BY_EXT = {
   png: 'image', jpg: 'image', jpeg: 'image', webp: 'image', gif: 'image', avif: 'image', bmp: 'image',
