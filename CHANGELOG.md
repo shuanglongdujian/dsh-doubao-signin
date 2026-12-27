@@ -2,6 +2,14 @@
 
 All notable changes to `dsh-doubao-signin` are documented in this file.
 
+## [1.7.2] - 2026-12-27
+
+### Added
+- Per-model visibility switches in Settings → Doubao → Models. Turning a model off hides it (and its `:local` variant) from the DSH model picker via the new `hiddenModels` config; the catalog in Settings still lists it so it can be turned back on.
+
+### Fixed
+- Standalone gateway `/ui` dashboard rendered a broken inline script (issue #3): `\/` inside the template string was unescaped to `/`, causing a SyntaxError that stopped every button and status poll. Escaped as `\\/` with a regression test.
+
 ## [1.7.1] - 2026-12-23
 
 ### Fixed

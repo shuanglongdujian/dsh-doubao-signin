@@ -175,7 +175,9 @@ export function createDoubaoAdapter(deps) {
       const includeWork = config.includeWorkModels !== false
       const includeLocal = includeWork && config.includeLocalModels !== false
       const catalog = getEffectiveModels()
-      const baseEntries = Object.entries(catalog).filter(([, m]) => includeWork || m.agentMode !== 1)
+      // 用户在设置页逐个关掉的模型不进选择器（按基础 id 匹配，云端与 :local 一起隐藏）。
+      const hidden = new Set(Array.isArray(config.hiddenModels) ? config.hiddenModels.map(String) : [])
+      const baseEntries = Object.entries(catalog).filter(([id, m]) => (includeWork || m.agentMode !== 1) && !hidden.has(id))
 
       if (!includeWork) {
         return baseEntries.map(([id, m]) => ({
@@ -193,6 +195,7 @@ export function createDoubaoAdapter(deps) {
       const gptEnabled = showAllCreative || (typeof isGptReady === 'function' ? Boolean(isGptReady()) : Boolean(gptEngine?.isReady?.()))
       const creativeModels = Object.entries(CREATIVE_MODELS)
         .filter(([id, m]) => {
+          if (hidden.has(id)) return false
           if (m.museDirectOnly) return museDirectEnabled
           if (isMuseModel(id)) return museEnabled
           if (isGptImageModel(id)) return gptEnabled

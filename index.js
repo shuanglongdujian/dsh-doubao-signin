@@ -106,6 +106,8 @@ export const DEFAULTS = {
   includeWorkModels: true,
   /** 暂不在选择器与网关默认暴露「本地（:local）」模式（需开启时在配置里设为 true）。 */
   includeLocalModels: false,
+  /** 在模型选择器中隐藏的模型 id（不含 :local 后缀）；设置页「模型」里逐个开关，隐藏后不影响 :local 与云端。 */
+  hiddenModels: [],
   /**
    * 无痕对话模式（默认 true，账号不留对话记录）：
    * - 对话面模型走 `/samantha/chat/completion` (`memory_type=2`)，服务端不建档；

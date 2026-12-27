@@ -78,6 +78,19 @@ test('includeWorkModels: false 才隐藏工作模式模型', async () => {
   assert.ok(models.length === 2)
 })
 
+test('hiddenModels：被隐藏的模型不进选择器（云端与 :local 一起隐藏），设置页目录仍列出', async () => {
+  const { adapter } = makeAdapter('', { config: { includeLocalModels: true, hiddenModels: ['doubao-auto', 'doubao-image'] } })
+  const models = await adapter.listModels('doubao')
+  assert.ok(!models.some(m => m.id === 'doubao-auto'), '隐藏的云端模型不应出现')
+  assert.ok(!models.some(m => m.id === 'doubao-auto:local'), '隐藏模型的 :local 也不应出现')
+  assert.ok(!models.some(m => m.id === 'doubao-image'), '隐藏的创作模型不应出现')
+  assert.ok(models.some(m => m.id === 'doubao'), '未隐藏的模型仍保留')
+  assert.ok(models.some(m => m.id === 'doubao:local'), '未隐藏模型的 :local 仍保留')
+  // 设置页的目录（describeEffectiveCatalog）不过滤，用户仍可重新打开
+  const { describeEffectiveCatalog } = await import('../src/discovery.js')
+  assert.ok(describeEffectiveCatalog().models.some(m => m.id === 'doubao-auto'))
+})
+
 test('resolveModel 给上下文窗口', async () => {
   const { adapter } = makeAdapter('')
   const r = await adapter.resolveModel('doubao', 'doubao')

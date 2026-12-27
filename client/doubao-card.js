@@ -482,9 +482,11 @@ window.__ModuleLoader__.load({
         'catalog.desc': '选择器默认展示豆包生图（doubao-image）、豆包生视频（doubao-video）及豆包云端模型；Muse 与 GPT Image 等可选扩展在完成配置后自动解锁显示，避免无用模型刷屏。',
         'catalog.col.name': '模型名称 / ID',
         'catalog.col.mode': '类型',
-        'catalog.col.ctx': '上下文',
-        'catalog.col.levels': '思考档',
-        'catalog.mode.chat': '对话',
+    'catalog.col.ctx': '上下文',
+    'catalog.col.levels': '思考档',
+    'catalog.col.show': '显示',
+    'catalog.show.hint': '关掉某个模型的「显示」后，它不再出现在 DSH 模型选择器里（云端与 :local 一起隐藏）；设置页这里仍可重新打开。',
+    'catalog.mode.chat': '对话',
         'catalog.mode.work': '工作',
         'catalog.count': '个可用模型',
         'field.includeLocalModels': '显示本地工具模式（:local）',
@@ -637,9 +639,11 @@ window.__ModuleLoader__.load({
         'catalog.desc': 'Shows Doubao Seedream/Seedance + 15 cloud models by default; optional Muse & GPT Image entries unlock automatically once configured.',
         'catalog.col.name': 'Model / ID',
         'catalog.col.mode': 'Type',
-        'catalog.col.ctx': 'Context',
-        'catalog.col.levels': 'Effort',
-        'catalog.mode.chat': 'Chat',
+    'catalog.col.ctx': 'Context',
+    'catalog.col.levels': 'Effort',
+    'catalog.col.show': 'Show',
+    'catalog.show.hint': 'Turn a model off to hide it from the DSH model picker (both cloud and :local). It stays listed here so you can turn it back on.',
+    'catalog.mode.chat': 'Chat',
         'catalog.mode.work': 'Work',
         'catalog.count': 'models',
         'field.includeLocalModels': 'Show local tool mode (:local)',
@@ -1708,7 +1712,7 @@ window.__ModuleLoader__.load({
         if (draft === null || typeof settingsScope?.set !== 'function') return
         for (const key of [
           'ephemeral', 'directFirst', 'allowBridgeFallback', 'relaunchClient',
-          'autoCheckin', 'includeWorkModels', 'includeLocalModels', 'openaiGatewayEnabled', 'openaiGatewayPort',
+          'autoCheckin', 'includeWorkModels', 'includeLocalModels', 'hiddenModels', 'openaiGatewayEnabled', 'openaiGatewayPort',
           'allowSpend', 'allowVideoSpend', 'notifyDesktop', 'minCreditsToKeep',
           'fallbackImageBaseUrl', 'fallbackImageModel', 'theme',
         ]) {
@@ -2456,7 +2460,13 @@ window.__ModuleLoader__.load({
         t('group.catalog'),
         (() => {
           const items = []
+          const hiddenList = Array.isArray(value.hiddenModels) ? value.hiddenModels : []
+          const setModelVisible = (id, visible) => {
+            const cur = Array.isArray(value.hiddenModels) ? value.hiddenModels : []
+            setField('hiddenModels', visible ? cur.filter(x => x !== id) : [...new Set([...cur, id])])
+          }
           items.push(h('p', { key: 'catalog-desc', className: 'dsm-doubao-signin-hint' }, t('catalog.desc')))
+          items.push(h('p', { key: 'catalog-show-hint', className: 'dsm-doubao-signin-hint' }, t('catalog.show.hint')))
           items.push(h('p', { key: 'catalog-ctx-note', className: 'dsm-doubao-signin-hint' },
             '各模型真实上下文上限：豆包对话面 128K · 豆包 2.1 系列 256K · 豆包工作面外部模型 300K（服务端硬上限）· Muse OAuth 直连模型 1M。可在「网关」页自定义档位。'))
           items.push(h('div', { key: 'catalog-table', className: 'dsm-doubao-signin-table' },
@@ -2464,7 +2474,8 @@ window.__ModuleLoader__.load({
               h('span', { key: 'n', className: 'dsm-doubao-signin-table-name' }, t('catalog.col.name')),
               h('span', { key: 'm', className: 'dsm-doubao-signin-table-meta' }, t('catalog.col.mode')),
               h('span', { key: 'c', className: 'dsm-doubao-signin-table-meta' }, t('catalog.col.ctx')),
-              h('span', { key: 'l', className: 'dsm-doubao-signin-table-meta' }, t('catalog.col.levels'))),
+              h('span', { key: 'l', className: 'dsm-doubao-signin-table-meta' }, t('catalog.col.levels')),
+              h('span', { key: 's', className: 'dsm-doubao-signin-table-meta' }, t('catalog.col.show'))),
             ...displayCatalog.map(m => {
               const rateText = m.rate || FALLBACK_RATE_BY_KEY[m.key] || ''
               return h('div', { key: 'row-' + m.id, className: 'dsm-doubao-signin-table-row' },
@@ -2476,7 +2487,14 @@ window.__ModuleLoader__.load({
                 h('span', { key: 'm', className: 'dsm-doubao-signin-table-meta' },
                   m.work ? t('catalog.mode.work') : t('catalog.mode.chat')),
                 h('span', { key: 'c', className: 'dsm-doubao-signin-table-meta' }, ctxLabel(m.ctx)),
-                h('span', { key: 'l', className: 'dsm-doubao-signin-table-meta' }, m.levels))
+                h('span', { key: 'l', className: 'dsm-doubao-signin-table-meta' }, m.levels),
+                h('span', { key: 's', className: 'dsm-doubao-signin-table-meta' },
+                  h('label', { className: 'dsm-doubao-signin-switch', title: t('catalog.col.show') },
+                    h('input', {
+                      type: 'checkbox',
+                      checked: !hiddenList.includes(m.id),
+                      onChange: event => setModelVisible(m.id, event.target.checked),
+                    }))))
             })))
           return items
         })(),
