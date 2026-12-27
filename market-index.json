@@ -57,12 +57,12 @@
       },
       "versions": [
         {
-          "version": "1.7.1",
-          "publishTimestamp": 1798000619,
+          "version": "1.7.2",
+          "publishTimestamp": 1798375733,
           "source": {
             "type": "git",
             "url": "https://github.com/shuanglongdujian/dsh-doubao-signin.git",
-            "commit": "dc7b924d2a80ec059e71afebcb23da525fd16ee1"
+            "commit": "cdef414be2df07cc2a2c796080dbbd5ee3eaa767"
           },
           "engines": {
             "dsh": ">=0.1.0-0 <1.0.0"
