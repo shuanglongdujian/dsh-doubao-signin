@@ -336,6 +336,7 @@ test('额度默认可见，定时刷新倒计时，失败清除旧额度，签�
   assert.equal(find(render(), 'total'), undefined)
   assert.equal(find(render(), 'unreadable').children[0], 'unavailable')
 
+  find(render(), 'tab-more').props.onClick()
   find(render(), 'tab-checkin').props.onClick()
   assert.equal(find(render(), 'panel-checkin').props.hidden, false)
   await find(render(), 'checkin-status').props.onClick()
@@ -479,6 +480,7 @@ test('设置卡一键体检面板：点击「体检」标签拉取 /doctor 并�
 
   render()
   await settle()
+  find(render(), 'tab-more').props.onClick()
   find(render(), 'tab-doctor').props.onClick()
   await settle()
 
@@ -635,6 +637,7 @@ test('设置卡任务面板：透传 taskId、完成态隐藏领奖按钮、刷�
   await settle()
   // 签到与任务已合并到同一个「签到 / 任务」标签
   assert.equal(find(render(), 'tab-tasks'), undefined, '旧的独立任务标签应已合并')
+  find(render(), 'tab-more').props.onClick()
   find(render(), 'tab-checkin').props.onClick()
   await settle()
 

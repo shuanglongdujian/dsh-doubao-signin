@@ -381,9 +381,11 @@ window.__ModuleLoader__.load({
         'tab.localGateway': '反代网关',
         'tab.gateway': '登录',
         'tab.models': '签到',
-        'tab.muse': 'Muse 引擎',
-        'tab.catalog': '模型',
-        'tab.tasks': '签到 · 任务',
+    'tab.muse': 'Muse 引擎',
+    'tab.catalog': '模型',
+    'tab.more': '更多 ▾',
+    'tab.less': '收起 ▴',
+    'tab.tasks': '签到 · 任务',
         'group.doctor': '一键体检（Doctor）',
         'group.gptEngine': '第三生图引擎（gpt-image，可选）',
         'doctor.run': '重新体检',
@@ -485,7 +487,7 @@ window.__ModuleLoader__.load({
     'catalog.col.ctx': '上下文',
     'catalog.col.levels': '思考档',
     'catalog.col.show': '显示',
-    'catalog.show.hint': '关掉某个模型的「显示」后，它不再出现在 DSH 模型选择器里（云端与 :local 一起隐藏）；设置页这里仍可重新打开。',
+    'catalog.show.hint': '开关控制模型是否出现在 DSH 模型选择器里：关掉后云端与 :local 一起隐藏，设置页这里仍可重新打开。',
     'catalog.mode.chat': '对话',
         'catalog.mode.work': '工作',
         'catalog.count': '个可用模型',
@@ -538,8 +540,10 @@ window.__ModuleLoader__.load({
         'tab.localGateway': 'Gateway',
         'tab.gateway': 'Sign in',
         'tab.models': 'Check-in',
-        'tab.muse': 'Muse',
-        'tab.catalog': 'Models',
+    'tab.muse': 'Muse',
+    'tab.catalog': 'Models',
+    'tab.more': 'More ▾',
+    'tab.less': 'Less ▴',
         'tab.tasks': 'Check-in · Tasks',
         'group.doctor': 'One-Click Diagnostics (Doctor)',
         'group.gptEngine': '3rd Image Engine (gpt-image, Optional)',
@@ -642,7 +646,7 @@ window.__ModuleLoader__.load({
     'catalog.col.ctx': 'Context',
     'catalog.col.levels': 'Effort',
     'catalog.col.show': 'Show',
-    'catalog.show.hint': 'Turn a model off to hide it from the DSH model picker (both cloud and :local). It stays listed here so you can turn it back on.',
+    'catalog.show.hint': 'Switches control what appears in the DSH model picker: turning one off hides both the cloud and :local variants; it stays listed here so you can turn it back on.',
     'catalog.mode.chat': 'Chat',
         'catalog.mode.work': 'Work',
         'catalog.count': 'models',
@@ -2442,6 +2446,13 @@ window.__ModuleLoader__.load({
           '配置上方 OAuth 直连或 LLM|... 密钥后，对话/编程/工具调用全部直连 https://api.meta.ai/v1，彻底无对话框、无 VM 延迟；网页通道仅用于生视频或备用生图，且默认自动清理副对话。'))))
 
       const modelPanel = []
+      const hiddenList = Array.isArray(value.hiddenModels) ? value.hiddenModels : []
+      const setModelVisible = (id, visible) => {
+        const cur = Array.isArray(value.hiddenModels) ? value.hiddenModels : []
+        setField('hiddenModels', visible ? cur.filter(x => x !== id) : [...new Set([...cur, id])])
+      }
+      const visibleSwitch = id => h('label', { key: 's', className: 'dsm-doubao-signin-switch', title: t('catalog.col.show') },
+        h('input', { type: 'checkbox', checked: !hiddenList.includes(id), onChange: event => setModelVisible(id, event.target.checked) }))
       modelPanel.push(group(
         'g-creative',
         t('group.creativeModels'),
@@ -2451,7 +2462,7 @@ window.__ModuleLoader__.load({
               m.name, h('span', { className: 'dsm-doubao-signin-table-name-id' }, m.id)),
             h('span', { className: 'dsm-doubao-signin-table-meta' }, m.mode),
             h('span', { className: 'dsm-doubao-signin-table-meta' }, '直达'),
-            h('span', { className: 'dsm-doubao-signin-table-meta' }, '自动')))),
+            h('span', { className: 'dsm-doubao-signin-table-meta' }, visibleSwitch(m.id))))),
         h('span', { className: 'dsm-doubao-signin-badge dsm-doubao-signin-badge-ok' }, `${CREATIVE_CATALOG.length} 个创作模型`),
       ))
       const displayCatalog = Array.isArray(liveModels) && liveModels.length ? liveModels : MODEL_CATALOG
@@ -2460,15 +2471,7 @@ window.__ModuleLoader__.load({
         t('group.catalog'),
         (() => {
           const items = []
-          const hiddenList = Array.isArray(value.hiddenModels) ? value.hiddenModels : []
-          const setModelVisible = (id, visible) => {
-            const cur = Array.isArray(value.hiddenModels) ? value.hiddenModels : []
-            setField('hiddenModels', visible ? cur.filter(x => x !== id) : [...new Set([...cur, id])])
-          }
-          items.push(h('p', { key: 'catalog-desc', className: 'dsm-doubao-signin-hint' }, t('catalog.desc')))
           items.push(h('p', { key: 'catalog-show-hint', className: 'dsm-doubao-signin-hint' }, t('catalog.show.hint')))
-          items.push(h('p', { key: 'catalog-ctx-note', className: 'dsm-doubao-signin-hint' },
-            '各模型真实上下文上限：豆包对话面 128K · 豆包 2.1 系列 256K · 豆包工作面外部模型 300K（服务端硬上限）· Muse OAuth 直连模型 1M。可在「网关」页自定义档位。'))
           items.push(h('div', { key: 'catalog-table', className: 'dsm-doubao-signin-table' },
             h('div', { key: 'th', className: 'dsm-doubao-signin-table-row' },
               h('span', { key: 'n', className: 'dsm-doubao-signin-table-name' }, t('catalog.col.name')),
@@ -2488,13 +2491,7 @@ window.__ModuleLoader__.load({
                   m.work ? t('catalog.mode.work') : t('catalog.mode.chat')),
                 h('span', { key: 'c', className: 'dsm-doubao-signin-table-meta' }, ctxLabel(m.ctx)),
                 h('span', { key: 'l', className: 'dsm-doubao-signin-table-meta' }, m.levels),
-                h('span', { key: 's', className: 'dsm-doubao-signin-table-meta' },
-                  h('label', { className: 'dsm-doubao-signin-switch', title: t('catalog.col.show') },
-                    h('input', {
-                      type: 'checkbox',
-                      checked: !hiddenList.includes(m.id),
-                      onChange: event => setModelVisible(m.id, event.target.checked),
-                    }))))
+                h('span', { key: 's', className: 'dsm-doubao-signin-table-meta' }, visibleSwitch(m.id)))
             })))
           return items
         })(),
@@ -2732,35 +2729,52 @@ window.__ModuleLoader__.load({
         })()),
       ]
 
-      const tabs = [
+      // 常用 4 个标签直接显示；体检 / 创作记录 / 签到任务 / Muse 收进「更多」，不再一排 8 个。
+      const primaryTabs = [
         ['credits', t('tab.overview')],
+        ['login', t('tab.gateway')],
+        ['catalog', t('tab.catalog')],
+        ['gateway', t('tab.localGateway')],
+      ]
+      const moreTabs = [
         ['doctor', t('tab.doctor')],
         ['studio', t('tab.studio')],
-        ['muse', t('tab.muse')],
-        ['gateway', t('tab.localGateway')],
-        ['login', t('tab.gateway')],
-        // 「签到」与「任务」合并为一个标签：两者都是同一活动页的领额度任务，分开太散。
         ['checkin', t('tab.tasks')],
-        ['catalog', t('tab.catalog')],
+        ['muse', t('tab.muse')],
       ]
+      const moreActive = moreTabs.some(([id]) => id === tab)
+      const [moreOpen, setMoreOpen] = react.useState(false)
+      const renderTab = ([id, label]) => h('button', {
+        key: `tab-${id}`,
+        type: 'button',
+        role: 'tab',
+        'aria-selected': tab === id,
+        className: `dsm-doubao-signin-panel-tab${tab === id ? ' dsm-doubao-signin-panel-tab-active' : ''}`,
+        onClick: () => {
+          setTab(id)
+          if (id === 'doctor') { void refreshDoctor(); void refreshActivity(); void refreshCacheUsage() }
+          else if (id === 'gateway') void refreshGptConfig()
+          else if (id === 'login') void refreshAccounts()
+          else if (id === 'studio') void refreshMediaJobs()
+          else if (id === 'muse') void refreshMuseStatus()
+          else if (id === 'checkin') void refreshTasks()
+          else if (id === 'catalog') void refreshCatalogModels(false)
+        },
+      }, label)
+      const showMore = moreOpen || moreActive
       const tabBar = h('div', { key: 'tabs', className: 'dsm-doubao-signin-panels', role: 'tablist' },
-        ...tabs.map(([id, label]) => h('button', {
-          key: `tab-${id}`,
+        ...primaryTabs.map(renderTab),
+        h('button', {
+          key: 'tab-more',
           type: 'button',
-          role: 'tab',
-          'aria-selected': tab === id,
-          className: `dsm-doubao-signin-panel-tab${tab === id ? ' dsm-doubao-signin-panel-tab-active' : ''}`,
+          className: `dsm-doubao-signin-panel-tab${moreActive ? ' dsm-doubao-signin-panel-tab-active' : ''}`,
+          'aria-expanded': showMore,
           onClick: () => {
-            setTab(id)
-            if (id === 'doctor') { void refreshDoctor(); void refreshActivity(); void refreshCacheUsage() }
-            else if (id === 'gateway') void refreshGptConfig()
-            else if (id === 'login') void refreshAccounts()
-            else if (id === 'studio') void refreshMediaJobs()
-            else if (id === 'muse') void refreshMuseStatus()
-            else if (id === 'checkin') void refreshTasks()
-            else if (id === 'catalog') void refreshCatalogModels(false)
+            if (showMore) { setMoreOpen(false); if (moreActive) setTab('credits') }
+            else setMoreOpen(true)
           },
-        }, label)))
+        }, showMore ? t('tab.less') : t('tab.more')),
+        ...(showMore ? moreTabs.map(renderTab) : []))
 
       const showSaveBar = settingsScope !== undefined && (tab === 'gateway' || dirty)
       const saveBar = !showSaveBar ? null : h('div', { key: 'savebar', className: 'dsm-doubao-signin-bar' },

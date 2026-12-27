@@ -2,6 +2,15 @@
 
 All notable changes to `dsh-doubao-signin` are documented in this file.
 
+## [1.7.4] - 2026-12-27
+
+### Added
+- Model visibility switches now cover cloud creative models too: every row in the Models tab (doubao-smart, doubao-image, doubao-video, Muse, gpt-image) has a show switch, hidden via the same `hiddenModels` list.
+
+### Changed
+- Slimmer settings panel: 8 tabs are reduced to 4 primary tabs (Credits, Login, Models, Gateway); Doctor, Media, Check-in & Tasks and Muse are folded under a "More" toggle.
+- The Models tab drops two verbose hint paragraphs and keeps a single line.
+
 ## [1.7.3] - 2026-12-27
 
 ### Fixed
