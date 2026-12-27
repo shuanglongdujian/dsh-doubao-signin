@@ -2,6 +2,12 @@
 
 All notable changes to `dsh-doubao-signin` are documented in this file.
 
+## [1.7.3] - 2026-12-27
+
+### Fixed
+- Settings switches in the DSH panel now actually save. The plugin exports a schemastery `Config` schema with volatile fields, so DSH's configForms exposes `settingsScope` and `settings.mutate` accepts edits (previously every save was a silent no-op). `apply()` reads the live config reference and unwraps volatile values, so changes take effect without restarting the plugin.
+- Per-model visibility switches (v1.7.2) now work end to end: hidden models disappear from the DSH model picker as soon as the list is refreshed.
+
 ## [1.7.2] - 2026-12-27
 
 ### Added

@@ -150,6 +150,68 @@ export const DEFAULTS = {
   contextWindowAllowExceed: false,
 }
 
+/**
+ * DSH 宿主提供的 schemastery。独立运行（单测 / `npm run gateway`）时没有宿主，优雅降级为无 schema。
+ */
+let z
+let schemaImportError = ''
+try {
+  z = (await import('@deepseek-ai/schemastery')).default
+} catch (error) { schemaImportError = String(error?.message ?? error) }
+
+/** 标 volatile：DSH 设置页可直接编辑，保存后提交到运行中的 config 引用（无需重启插件）。 */
+const live = schema => schema.extra('volatile', true)
+
+/**
+ * 插件 Config schema。DSH 的 configForms 只会给声明了 volatile 字段的插件生成可编辑表单；
+ * 没有这份 schema，设置页拿不到 settingsScope，点保存什么都不会发生。
+ * 字段与 DEFAULTS 一一对应，默认值也来自 DEFAULTS。
+ */
+export const Config = z ? z.object({
+  cdpPort: live(z.number().default(DEFAULTS.cdpPort)),
+  relaunchClient: live(z.boolean().default(DEFAULTS.relaunchClient)),
+  exePath: live(z.string().default(DEFAULTS.exePath)),
+  defaultModel: live(z.string().default(DEFAULTS.defaultModel)),
+  timeoutMs: live(z.number().default(DEFAULTS.timeoutMs)),
+  minIntervalMs: live(z.number().default(DEFAULTS.minIntervalMs)),
+  riskCooldownMs: live(z.number().default(DEFAULTS.riskCooldownMs)),
+  persistRiskState: live(z.boolean().default(DEFAULTS.persistRiskState)),
+  directFirst: live(z.boolean().default(DEFAULTS.directFirst)),
+  allowBridgeFallback: live(z.boolean().default(DEFAULTS.allowBridgeFallback)),
+  autoCheckin: live(z.boolean().default(DEFAULTS.autoCheckin)),
+  autoCheckinDelayMs: live(z.number().default(DEFAULTS.autoCheckinDelayMs)),
+  headlessBrowserCheckin: live(z.boolean().default(DEFAULTS.headlessBrowserCheckin)),
+  accountFailover: live(z.boolean().default(DEFAULTS.accountFailover)),
+  includeWorkModels: live(z.boolean().default(DEFAULTS.includeWorkModels)),
+  includeLocalModels: live(z.boolean().default(DEFAULTS.includeLocalModels)),
+  hiddenModels: live(z.array(z.string()).default(DEFAULTS.hiddenModels)),
+  ephemeral: live(z.boolean().default(DEFAULTS.ephemeral)),
+  museEphemeral: live(z.boolean().default(DEFAULTS.museEphemeral)),
+  statefulChat: live(z.boolean().default(DEFAULTS.statefulChat)),
+  openaiGatewayEnabled: live(z.boolean().default(DEFAULTS.openaiGatewayEnabled)),
+  openaiGatewayPort: live(z.number().default(DEFAULTS.openaiGatewayPort)),
+  openaiGatewayKey: live(z.string().default(DEFAULTS.openaiGatewayKey)),
+  openaiGatewayModelIds: live(z.array(z.string()).default(DEFAULTS.openaiGatewayModelIds)),
+  allowSpend: live(z.boolean().default(DEFAULTS.allowSpend)),
+  allowVideoSpend: live(z.boolean().default(DEFAULTS.allowVideoSpend)),
+  minCreditsToKeep: live(z.number().default(DEFAULTS.minCreditsToKeep)),
+  videoWaitGraceMs: live(z.number().default(DEFAULTS.videoWaitGraceMs)),
+  mediaOutputDir: live(z.string().default(DEFAULTS.mediaOutputDir)),
+  downloadSelectorMedia: live(z.boolean().default(DEFAULTS.downloadSelectorMedia)),
+  persistJobs: live(z.boolean().default(DEFAULTS.persistJobs)),
+  notifyDesktop: live(z.boolean().default(DEFAULTS.notifyDesktop)),
+  notifyWebhookUrl: live(z.string().default(DEFAULTS.notifyWebhookUrl)),
+  notifyMinDurationMs: live(z.number().default(DEFAULTS.notifyMinDurationMs)),
+  fallbackImageBaseUrl: live(z.string().default(DEFAULTS.fallbackImageBaseUrl)),
+  fallbackImageModel: live(z.string().default(DEFAULTS.fallbackImageModel)),
+  fallbackImageApiKey: live(z.string().default(DEFAULTS.fallbackImageApiKey)),
+  theme: live(z.string().default(DEFAULTS.theme)),
+  persistActivityLog: live(z.boolean().default(DEFAULTS.persistActivityLog)),
+  contextWindowPreset: live(z.string().default(DEFAULTS.contextWindowPreset)),
+  contextWindowCustom: live(z.number().default(DEFAULTS.contextWindowCustom)),
+  contextWindowAllowExceed: live(z.boolean().default(DEFAULTS.contextWindowAllowExceed)),
+}).loose() : undefined
+
 /** 聊天工具的参数 JSON Schema（隐式根对象，逐属性写 required）。 */
 const CHAT_PARAMETERS = {
   type: 'object',
@@ -287,8 +349,19 @@ export async function apply(ctx, rawConfig = {}) {
     }
   })()
   debugSink?.(`apply entered, pid=${process.pid}`)
+  debugSink?.(`Config schema: ${z ? 'present' : 'MISSING'}${z ? '' : ' — ' + schemaImportError}`)
 
-  const config = { ...DEFAULTS, ...rawConfig }
+  // DSH 的 volatile 字段是 live 引用（带 get()），保存设置时会就地提交到传入的 rawConfig；
+  // 不能拷贝成快照，否则拿不到更新后的值。读取时解包 volatile，缺省字段回退 DEFAULTS。
+  const config = new Proxy(rawConfig && typeof rawConfig === 'object' ? rawConfig : {}, {
+    get(target, key, receiver) {
+      const value = Reflect.get(target, key, receiver)
+      const plain = value !== null && typeof value === 'object' && Symbol.for('cosmokit.volatile.write') in value
+        ? value.get()
+        : value
+      return plain === undefined && Object.hasOwn(DEFAULTS, key) ? DEFAULTS[key] : plain
+    },
+  })
   const logger = makeLogger(ctx)
   const log = (...args) => {
     debugSink?.(args.map(a => String(a)).join(' '))

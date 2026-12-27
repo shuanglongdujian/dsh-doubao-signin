@@ -177,6 +177,7 @@ export function createDoubaoAdapter(deps) {
       const catalog = getEffectiveModels()
       // 用户在设置页逐个关掉的模型不进选择器（按基础 id 匹配，云端与 :local 一起隐藏）。
       const hidden = new Set(Array.isArray(config.hiddenModels) ? config.hiddenModels.map(String) : [])
+      log?.(`listModels: hidden=${JSON.stringify([...hidden])} includeLocal=${includeLocal}`)
       const baseEntries = Object.entries(catalog).filter(([id, m]) => (includeWork || m.agentMode !== 1) && !hidden.has(id))
 
       if (!includeWork) {
