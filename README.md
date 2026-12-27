@@ -48,6 +48,8 @@
 
 从 [GitHub Releases](https://github.com/shuanglongdujian/dsh-doubao-signin/releases) 下载所需版本的 **Source code (zip)** 并解压，或用 Git 克隆仓库。在解压或克隆后的项目根目录打开终端。
 
+每个版本的 Release 还附带离线包 `dsh-doubao-signin-<版本>.tgz`：解压源码包后运行 `node scripts/install-dsh.mjs --source <tgz 的完整路径>`，无需访问 npm 或 git 即可安装。
+
 **Windows PowerShell**
 
 ```powershell

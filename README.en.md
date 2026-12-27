@@ -29,6 +29,8 @@ Start [DeepSeek Harness Desktop](https://github.com/deepseek-ai/deepseek-harness
 
 If the marketplace is unavailable, download and extract a source archive from [Releases](https://github.com/shuanglongdujian/dsh-doubao-signin/releases). The [local installation steps](README.md#安装桌面插件) show how to use the installer on Windows, macOS, and Linux.
 
+Each release also ships an offline package `dsh-doubao-signin-<version>.tgz`: extract the source archive, then run `node scripts/install-dsh.mjs --source <full path to the .tgz>` to install without npm or git access.
+
 Use **Doctor** in the plugin to review browser cache usage and clear rebuildable files. Sign-in data stays in place. Complete any verification prompts yourself in the browser window. Verification does not send chat messages or delete conversations.
 
 ### Start the local dashboard
