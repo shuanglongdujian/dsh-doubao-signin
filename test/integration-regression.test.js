@@ -7,7 +7,7 @@ import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { DEFAULTS } from '../index.js'
-import { parseArgs, runInstaller, resolvePnpmCommand } from '../scripts/install-dsh.mjs'
+import { findNearbyRuntimePnpm, parseArgs, runInstaller, resolvePnpmCommand } from '../scripts/install-dsh.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -35,6 +35,21 @@ test('resolvePnpmCommand 找到可用运行时（内置 pnpm.cjs 或随 Node 的
   const r = resolvePnpmCommand(os.homedir())
   assert.equal(r.command, process.execPath)
   assert.ok(r.prefixArgs[0] && fs.existsSync(r.prefixArgs[0]), `运行时入口应真实存在: ${r.prefixArgs[0]}`)
+  if (findNearbyRuntimePnpm(ROOT)) assert.equal(r.kind, 'pnpm', '源码目录旁存在桌面版内置 pnpm.cjs 时应优先用它，而不是退回 npm')
+})
+
+test('findNearbyRuntimePnpm 能在自定义 DSH 安装目录附近找到内置 pnpm.cjs', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-nearby-pnpm-'))
+  try {
+    const repo = path.join(tmp, 'some-workspace', 'repo')
+    const pnpmCjs = path.join(tmp, 'harness', 'resources', 'runtime', 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.cjs')
+    fs.mkdirSync(repo, { recursive: true })
+    fs.mkdirSync(path.dirname(pnpmCjs), { recursive: true })
+    fs.writeFileSync(pnpmCjs, '// fake pnpm\n')
+    assert.equal(findNearbyRuntimePnpm(repo), pnpmCjs)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
 })
 
 test('runInstaller：Windows EINVAL 或退出码非 0 时不改 bundles 并回滚，dry-run 与参数注入不落盘', () => {

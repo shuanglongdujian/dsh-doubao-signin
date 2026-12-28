@@ -84,6 +84,45 @@ function findNpmCli() {
 }
 
 /**
+ * 从当前源码目录向上逐层查找 DSH 安装目录旁的桌面版内置 pnpm.cjs。
+ * 桌面版把 runtime 放在 `<DSH 安装目录>/resources/runtime/primary-runtime/...`，
+ * 而普通终端里的 Node 不在该目录下，process.execPath 的向上探测找不到它。
+ * @param {string} [startDir] - 源码根目录。
+ * @returns {string} pnpm.cjs 路径或空串。
+ */
+export function findNearbyRuntimePnpm(startDir = ROOT) {
+  const rel = ['resources', 'runtime', 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.cjs']
+  const candidates = base => [
+    path.join(base, ...rel),
+    path.join(base, 'harness', ...rel),
+  ]
+  const tryDir = dir => {
+    for (const c of candidates(dir)) if (fs.existsSync(c)) return c
+    return ''
+  }
+  let dir = path.resolve(startDir)
+  for (let depth = 0; depth < 4; depth++) {
+    const hitSelf = tryDir(dir)
+    if (hitSelf) return hitSelf
+    const parent = path.dirname(dir)
+    if (parent === dir) break
+    let entries = []
+    try {
+      entries = fs.readdirSync(parent, { withFileTypes: true })
+    } catch {
+      entries = []
+    }
+    for (const entry of entries.slice(0, 200)) {
+      if (!entry.isDirectory()) continue
+      const hit = tryDir(path.join(parent, entry.name))
+      if (hit) return hit
+    }
+    dir = parent
+  }
+  return ''
+}
+
+/**
  * 解析包管理命令：优先 DSH 内置 pnpm.cjs（支持桌面版 resources/runtime 布局与 ~/.dsh 布局），
  * 找不到则回退到用 Node 直跑 npm-cli.js（避免 Windows 无 shell 执行 pnpm.cmd 触发 EINVAL）。
  * @param {string} home
@@ -96,6 +135,7 @@ export function resolvePnpmCommand(home = os.homedir()) {
     path.join(home, '.dsh', 'dsh-runtimes', 'primary-runtime', relPnpm.join(path.sep)),
     // 桌面安装版布局：<install>/resources/runtime/primary-runtime/dependencies/pnpm/bin/pnpm.cjs
     findFileUp(process.execPath, ['resources', 'runtime', 'primary-runtime', ...relPnpm], 6),
+    findNearbyRuntimePnpm(ROOT),
     process.env.DSH_ROOT && path.join(process.env.DSH_ROOT, 'resources', 'runtime', 'primary-runtime', ...relPnpm),
     process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'deepseek-harness', 'resources', 'runtime', 'primary-runtime', ...relPnpm),
   ].filter(Boolean)

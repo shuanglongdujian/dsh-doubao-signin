@@ -6,7 +6,7 @@ All notable changes to `dsh-doubao-signin` are documented in this file.
 
 ### Added
 - Gateway API key management: when `openaiGatewayEnabled` is on without an explicit key, the plugin generates or reuses a local token in `~/.dsh/doubao-signin/gateway-local-token` (mode `0600`) and enforces Bearer / x-api-key auth. The token is displayed with a one-click copy button in Settings → Gateway.
-- New regression suites (`engine-fixes`, `frontend-fixes`, `gateway-fixes`, `security-fixes`, `integration-regression`, `audit-fixes-v175`); total test suite now covers 557 tests.
+- New regression suites (`engine-fixes`, `frontend-fixes`, `gateway-fixes`, `security-fixes`, `integration-regression`, `audit-fixes-v175`); total test suite now covers 558 tests.
 
 ### Changed
 - `openaiGatewayEnabled` remains `false` by default (aligned between `DEFAULTS` and `cordis.patch.yml`); `autoCheckin` stays `true` to preserve v1.7.4 behavior and now reacts to the settings toggle without a restart. `hiddenModels` defaults back to `[]` so upgrading does not hide models used by existing sessions.
@@ -26,6 +26,7 @@ All notable changes to `dsh-doubao-signin` are documented in this file.
 - Signer reads HttpOnly cookies via CDP `Network.getCookies` with strict fallback validation; check-in CDP clients are constructed with valid page `webSocketDebuggerUrl`s and closed in `finally`.
 - Browser relay (`src/browser-relay.js`) picks a free port when the default port is occupied, reuses instances owned by the plugin, tracks child processes without leaving detached orphans, and closes owned browsers via `closeBrowserRelay()` on plugin dispose.
 - `scripts/install-dsh.mjs`: resolves DSH-bundled `pnpm.cjs` or falls back to running Node's own `npm-cli.js` via `process.execPath` (no Windows `pnpm.cmd` `EINVAL`), adds `--` separator and source/profile validation, writes profile manifests atomically with rollback on failure, and makes `--dry-run` non-mutating and honest in output.
+- `scripts/install-dsh.mjs` now also locates DSH Desktop's bundled `pnpm.cjs` next to a custom installation directory when invoked from plain system Node (previously it fell back to npm, which cannot install profiles containing existing `link:` dependencies).
 - `scripts/build-index.mjs`: validates with `parseMarketIndex` in memory before atomically replacing the output file, supports asar module paths, and provides a non-empty English fallback.
 
 ### Security

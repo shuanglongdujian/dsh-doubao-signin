@@ -66,7 +66,7 @@ DSH_NODE="$HOME/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node
 "$DSH_NODE" scripts/install-dsh.mjs
 ```
 
-找不到 DSH 内置 Node 时，命令会使用系统的 Node.js，需要 22.19.0 或更新版本。不带 `--source` 直接运行脚本默认以 `link:` 方式指向当前解压目录（适合开发调试，移动或删除该目录后插件会失效；日常使用建议 `--source` 传 `.tgz` 或走官方插件管理器）。看到安装完成提示后，完全退出并重启 DSH。卸载时在安装命令末尾加上 `--uninstall`。
+找不到 DSH 内置 Node 时，命令会使用系统的 Node.js，需要 22.19.0 或更新版本；从源码目录运行时脚本会自动向上查找 DSH 桌面安装目录旁的 `resources/runtime/primary-runtime/dependencies/pnpm/bin/pnpm.cjs`，找不到时请设置环境变量 `DSH_PNPM_CJS` 指向该文件。不带 `--source` 直接运行脚本默认以 `link:` 方式指向当前解压目录（适合开发调试，移动或删除该目录后插件会失效；日常使用建议 `--source` 传 `.tgz` 或走官方插件管理器）。看到安装完成提示后，完全退出并重启 DSH。卸载时在安装命令末尾加上 `--uninstall`。
 
 </details>
 
