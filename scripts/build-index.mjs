@@ -23,7 +23,10 @@ function findDshModules() {
     process.env.DSH_MODULES,
     process.env.DSH_ROOT && path.join(process.env.DSH_ROOT, 'node_modules'),
     path.resolve(root, '..', '..', 'harness', 'resources', 'app', 'dsh', 'node_modules'),
+    path.resolve(root, '..', '..', 'harness', 'resources', 'app.asar', 'dsh', 'node_modules'),
+    path.resolve(root, '..', '..', 'harness', 'resources', 'app.asar.unpacked', 'node_modules'),
     process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'deepseek-harness', 'resources', 'app', 'dsh', 'node_modules'),
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'deepseek-harness', 'resources', 'app.asar', 'dsh', 'node_modules'),
   ].filter(Boolean)
   for (const c of candidates) {
     if (fs.existsSync(path.join(c, '@deepseek-ai', 'dsh-plugin-market-index'))) return c
@@ -69,8 +72,8 @@ function localized(field) {
     if (meta?.[field]) map[lang] = meta[field]
   }
   if (!map.en) {
-    // 没有英文 fallback 时拿包 description 顶，schema 会拒空 en
-    map.en = pkg.description
+    // 没有英文 fallback 时给一个非空英文兜底（pkg.description 可能是中文），schema 要求 en 必填。
+    map.en = 'Doubao models, free vision, media studio and check-in tools for DeepSeek Harness.'
   }
   return Object.keys(map).length === 1 && map.en ? map.en : map
 }
@@ -141,10 +144,7 @@ const index = {
   ],
 }
 
-fs.writeFileSync(out, JSON.stringify(index, null, 2) + '\n')
-console.log(`已生成 ${out}`)
-
-// —— 用真校验器过一遍 ——
+// —— 先在内存里用真校验器过一遍，通过后再原子替换目标文件（失败不留脏索引） ——
 const modules = findDshModules()
 const libUrl = pathToFileURL(
   path.join(modules, '@deepseek-ai', 'dsh-plugin-market-index', 'lib', 'index.js'),
@@ -153,9 +153,14 @@ const { parseMarketIndex, marketInstallTarget, MarketIndexError } = await import
 
 const fakeIndexUrl = 'https://raw.githubusercontent.com/shuanglongdujian/dsh-doubao-signin/main/market-index.json'
 try {
-  const parsed = parseMarketIndex(JSON.parse(fs.readFileSync(out, 'utf8')), fakeIndexUrl)
+  const serialized = JSON.stringify(index, null, 2) + '\n'
+  const parsed = parseMarketIndex(JSON.parse(serialized), fakeIndexUrl)
   const plugin = parsed.plugins[0]
   const target = marketInstallTarget(plugin.name, plugin.versions[0])
+  const tmpOut = `${out}.tmp-${process.pid}`
+  fs.writeFileSync(tmpOut, serialized)
+  fs.renameSync(tmpOut, out)
+  console.log(`已生成 ${out}`)
   console.log(`✅ parseMarketIndex 通过：${parsed.plugins.length} 个插件，${plugin.name}@${plugin.versions[0].version}`)
   console.log(`   安装命令形状: pnpm add ${target.spec}`)
 } catch (error) {

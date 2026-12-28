@@ -491,26 +491,7 @@ export async function runCheckin(opts = {}) {
 
   const targets = await listTargets(port)
   let target = targets.find(t => t.type === 'page' && (t.url ?? '').includes('agent-explore'))
-  const client = new CdpClient()
-  try {
-    if (!target) {
-      const page = targets.find(t => t.type === 'page')
-      if (!page) return { ok: false, state: 'error', message: '客户端没有可用的页面目标', before: null, after: null, client: exe }
-      await client.connect()
-      await client.call('Page.enable')
-      await client.call('Page.navigate', { url: CHECKIN_PAGE })
-      await sleep(4000)
-      const again = await listTargets(port)
-      const nav = again.find(t => t.type === 'page' && (t.url ?? '').includes('agent-explore'))
-      if (nav && nav.webSocketDebuggerUrl !== page.webSocketDebuggerUrl) {
-        client.close()
-        const fresh = new CdpClient(nav.webSocketDebuggerUrl)
-        await fresh.connect()
-        return await drive(fresh, { dryRun, timeoutMs, exe, port })
-      }
-      return await drive(client, { dryRun, timeoutMs, exe, port })
-    }
-
+  if (target) {
     const conn = new CdpClient(target.webSocketDebuggerUrl)
     await conn.connect()
     try {
@@ -518,6 +499,28 @@ export async function runCheckin(opts = {}) {
     } finally {
       conn.close()
     }
+  }
+
+  const page = targets.find(t => t.type === 'page' && t.webSocketDebuggerUrl)
+  if (!page) return { ok: false, state: 'error', message: '客户端没有可用的页面目标', before: null, after: null, client: exe }
+  const client = new CdpClient(page.webSocketDebuggerUrl)
+  try {
+    await client.connect()
+    await client.call('Page.enable')
+    await client.call('Page.navigate', { url: CHECKIN_PAGE })
+    await sleep(4000)
+    const again = await listTargets(port)
+    const nav = again.find(t => t.type === 'page' && (t.url ?? '').includes('agent-explore'))
+    if (nav && nav.webSocketDebuggerUrl !== page.webSocketDebuggerUrl) {
+      const fresh = new CdpClient(nav.webSocketDebuggerUrl)
+      try {
+        await fresh.connect()
+        return await drive(fresh, { dryRun, timeoutMs, exe, port })
+      } finally {
+        fresh.close()
+      }
+    }
+    return await drive(client, { dryRun, timeoutMs, exe, port })
   } finally {
     client.close()
   }

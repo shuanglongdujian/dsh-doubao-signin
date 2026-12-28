@@ -5,6 +5,7 @@ function apply(ctx) {
     const t = ctx.locale.bind(LOCALE_NAMESPACE)
     let settingsScope
     let liveDisposers = []
+    let boundScope
 
     const registerMediaUi = () => {
       for (const key of MEDIA_TOOLS) {
@@ -72,8 +73,10 @@ function apply(ctx) {
     }
 
     const rebind = () => {
+      if (liveDisposers.length > 0 && boundScope === settingsScope) return
       for (const dispose of liveDisposers) try { dispose() } catch {}
       liveDisposers = registerSlots()
+      boundScope = settingsScope
     }
 
     const bindForms = (forms) => {
@@ -90,6 +93,7 @@ function apply(ctx) {
         return () => {
           for (const dispose of liveDisposers) try { dispose() } catch {}
           liveDisposers = []
+          boundScope = undefined
         }
       }), 'dsh-doubao-signin: settings namespace binding')
       rebind()

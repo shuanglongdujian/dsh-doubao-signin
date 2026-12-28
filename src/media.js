@@ -12,6 +12,91 @@ import { createHash } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { extname, join } from 'node:path'
+import { isIP } from 'node:net'
+import { assertSafeRemoteUrl } from './upload.js'
+
+/** 豆包/字节跳动官方媒体与 CDN 可信根域（仅这些 HTTPS 域才允许携带会话 Cookie 与 Referer）。 */
+export const TRUSTED_MEDIA_COOKIE_DOMAINS = Object.freeze([
+  'doubao.com',
+  'bytecdn.cn',
+  'bytedance.net',
+  'douyinpic.com',
+  'douyinvod.com',
+  'byteimg.com',
+  'imagex.livedcdn.com',
+  'bytefcdn.com',
+  'bdurl.net',
+  'snssdk.com',
+  'pstatp.com',
+  'toutiaoimg.com',
+  'toutiaoimg.cn',
+  'ixigua.com',
+  'douyinstatic.com',
+  'zijieapi.com',
+  'volces.com',
+  'volcimagex.com',
+  'vodupload.com',
+  'bytedtos.com',
+])
+
+/**
+ * 判断 URL 是否属于可携带豆包 Cookie/Referer 的官方 HTTPS 域。
+ * @param {string|URL} url - 目标 URL。
+ * @returns {boolean} 是否可信。
+ */
+export function isTrustedMediaCookieUrl(url) {
+  try {
+    const u = url instanceof URL ? url : new URL(String(url))
+    if (u.protocol !== 'https:') return false
+    const host = u.hostname.toLowerCase().replace(/\.$/, '')
+    return TRUSTED_MEDIA_COOKIE_DOMAINS.some(d => host === d || host.endsWith(`.${d}`))
+  } catch {
+    return false
+  }
+}
+
+function parseContentLength(headers) {
+  const raw = headers?.get ? headers.get('content-length') : headers?.['content-length']
+  const n = Number(raw || 0)
+  return Number.isFinite(n) && n > 0 ? n : 0
+}
+
+async function readStreamWithCap(res, maxBytes, signal) {
+  const len = parseContentLength(res.headers)
+  if (len > maxBytes) {
+    try { await res.body?.cancel?.() } catch { /* ignore */ }
+    throw new Error(`媒体下载体积超过上限（${Math.round(maxBytes / 1024 / 1024)} MiB）`)
+  }
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const ab = await res.arrayBuffer()
+    const buf = Buffer.from(ab)
+    if (buf.length > maxBytes) throw new Error(`媒体下载体积超过上限（${Math.round(maxBytes / 1024 / 1024)} MiB）`)
+    return buf
+  }
+  const reader = res.body.getReader()
+  const chunks = []
+  let total = 0
+  try {
+    for (;;) {
+      if (signal?.aborted) {
+        try { await reader.cancel('aborted') } catch { /* ignore */ }
+        throw new Error('媒体下载已取消')
+      }
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value?.byteLength) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        try { await reader.cancel('size-limit') } catch { /* ignore */ }
+        throw new Error(`媒体下载体积超过上限（${Math.round(maxBytes / 1024 / 1024)} MiB）`)
+      }
+      chunks.push(Buffer.from(value))
+    }
+  } finally {
+    try { reader.releaseLock?.() } catch { /* ignore */ }
+  }
+  return Buffer.concat(chunks, total)
+}
 
 /** 异步生成流式等待端点（接收 `{ task_id, event_id }`）。 */
 export const ASYNC_STREAM_PATH = '/samantha/chat/async/stream'
@@ -883,20 +968,55 @@ export async function downloadMediaToLocal(url, opts = {}) {
     userAgent,
     fetchImpl = fetch,
     signal,
+    allowPrivateHosts = false,
   } = opts
-  const headers = {
-    'user-agent': userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36',
-    referer: 'https://www.doubao.com/',
-    ...(cookieHeader ? { cookie: cookieHeader } : {}),
+  const maxBytes = Number(opts.maxBytes) > 0
+    ? Number(opts.maxBytes)
+    : (expectedKind === 'video' ? 500 : 50) * 1024 * 1024
+  const userAgentStr = userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
+  const baseHeaders = { 'user-agent': userAgentStr }
+  const headersForUrl = targetUrl => {
+    if (!isTrustedMediaCookieUrl(targetUrl)) return { ...baseHeaders }
+    return {
+      ...baseHeaders,
+      referer: 'https://www.doubao.com/',
+      ...(cookieHeader ? { cookie: cookieHeader } : {}),
+    }
   }
-  const res = await fetchImpl(url, { headers, signal })
-  if (!res.ok) throw new Error(`媒体下载失败（HTTP ${res.status}）`)
-  const buf = Buffer.from(await res.arrayBuffer())
-  if (buf.length === 0) throw new Error('媒体下载返回空文件')
+
+  let currentUrl = String(url)
+  let buf = null
+  for (let hop = 0; hop <= 3; hop += 1) {
+    // 每一跳均做内网/私网地址校验（SSRF 防护），同时按白名单决定是否附带 Cookie。
+    // 字面 IP 始终检查；域名在真实 fetch 或显式 checkSsrf 时做 DNS 解析检查（避免 mock 假域名触发真实 DNS 失败）
+    const hostname = (() => { try { return new URL(currentUrl).hostname } catch { return '' } })()
+    if (isIP(hostname) || fetchImpl === fetch || opts.checkSsrf === true) {
+      await assertSafeRemoteUrl(currentUrl, { allowPrivateHosts, lookupFn: opts.lookupFn })
+    } else {
+      assertSafeUrlProtocol(currentUrl)
+    }
+    const res = await fetchImpl(currentUrl, { headers: headersForUrl(currentUrl), signal, redirect: 'manual' })
+    const status = Number(res?.status ?? (res?.ok ? 200 : 0))
+    if (status >= 300 && status < 400) {
+      try { await res.body?.cancel?.() } catch { /* ignore */ }
+      if (hop === 3) throw new Error('媒体下载重定向次数超过 3 次')
+      const loc = res.headers?.get ? res.headers.get('location') : res.headers?.location
+      if (!loc) throw new Error(`媒体下载返回 ${status} 但缺少 Location`)
+      currentUrl = new URL(loc, currentUrl).href
+      continue
+    }
+    if (!(res?.ok ?? (status >= 200 && status < 300))) {
+      try { await res.body?.cancel?.() } catch { /* ignore */ }
+      throw new Error(`媒体下载失败（HTTP ${status}）`)
+    }
+    buf = await readStreamWithCap(res, maxBytes, signal)
+    break
+  }
+  if (!buf || buf.length === 0) throw new Error('媒体下载返回空文件')
 
   let urlExt = ''
   try {
-    urlExt = extname(new URL(url).pathname).replace(/^\./, '').toLowerCase()
+    urlExt = extname(new URL(currentUrl).pathname).replace(/^\./, '').toLowerCase()
   } catch { /* ignore */ }
   const defaultByKind = expectedKind === 'video' ? 'mp4' : expectedKind === 'audio' ? 'mp3' : 'png'
   const ext = detectMediaExtension(buf, urlExt || defaultByKind)
@@ -912,4 +1032,10 @@ export async function downloadMediaToLocal(url, opts = {}) {
     ext,
     kind: MEDIA_KIND_BY_EXT[`.${ext}`] ?? expectedKind,
   }
+}
+
+function assertSafeUrlProtocol(urlString) {
+  let u
+  try { u = new URL(urlString) } catch { throw new Error(`无效媒体下载地址: ${urlString}`) }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error(`不允许的媒体下载协议: ${u.protocol}`)
 }

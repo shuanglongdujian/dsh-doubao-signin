@@ -8,12 +8,16 @@
  * 环境变量：
  *   DOUBAO_GATEWAY_HOST   监听地址，默认 127.0.0.1（设为 0.0.0.0 供局域网/Docker ComfyUI 访问时必须配合 DOUBAO_GATEWAY_KEY）
  *   DOUBAO_GATEWAY_PORT   监听端口，默认 8793
- *   DOUBAO_GATEWAY_KEY    可选网关 API Key（不设则仅本机回环免密访问）
+ *   DOUBAO_GATEWAY_KEY    网关 API Key（不设时自动生成/复用 ~/.dsh/doubao-signin/gateway-local-token）
  *   DOUBAO_CDP_PORT       豆包客户端调试端口，默认 9222
  *   DOUBAO_RELAUNCH       设为 1 允许自动带调试端口重启豆包客户端
  *   DOUBAO_EPHEMERAL      设为 0 关闭无痕（开启服务端会话记忆）
  */
 import pluginPackage from '../package.json' with { type: 'json' }
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { createDoubaoEngine } from '../src/doubao-engine.js'
 import { createOpenAIGateway } from '../src/openai-gateway.js'
 import { createMuseStore } from '../src/muse-store.js'
@@ -43,11 +47,31 @@ const argVal = name => {
 
 const host = argVal('host') ?? process.env.DOUBAO_GATEWAY_HOST ?? '127.0.0.1'
 const port = Number(argVal('port') ?? process.env.DOUBAO_GATEWAY_PORT ?? 8793)
-const key = argVal('key') ?? process.env.DOUBAO_GATEWAY_KEY ?? ''
+let key = String(argVal('key') ?? process.env.DOUBAO_GATEWAY_KEY ?? '').trim()
 const allowRemote = !['127.0.0.1', 'localhost', '::1'].includes(host)
-if (allowRemote && !String(key).trim()) {
+if (allowRemote && !key) {
   console.error('❌ 绑定非回环地址（--host ' + host + '）时必须同时设置 --key 或 DOUBAO_GATEWAY_KEY 以保护本机凭据安全。')
   process.exit(2)
+}
+const tokenFile = join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'doubao-signin', 'gateway-local-token')
+const explicitKey = Boolean(key)
+let usedAutoToken = false
+let generatedLocalToken = false
+if (!key && !allowRemote) {
+  usedAutoToken = true
+  try {
+    if (existsSync(tokenFile)) key = readFileSync(tokenFile, 'utf8').trim()
+    if (!key) {
+      key = randomBytes(24).toString('hex')
+      mkdirSync(dirname(tokenFile), { recursive: true })
+      writeFileSync(tokenFile, key + '\n', { encoding: 'utf8', mode: 0o600 })
+      generatedLocalToken = true
+    }
+  } catch (error) {
+    key = key || randomBytes(24).toString('hex')
+    generatedLocalToken = true
+    console.error(`⚠️ 读写本地 token 文件失败（${error.message}），本次使用临时生成的 Key。`)
+  }
 }
 const cdpPort = Number(argVal('cdp-port') ?? process.env.DOUBAO_CDP_PORT ?? 9222)
 const relaunchClient = hasFlag('relaunch') || process.env.DOUBAO_RELAUNCH === '1'
@@ -187,6 +211,7 @@ const server = createOpenAIGateway({
   includeWorkModels: true,
   timeoutMs: 180_000,
   hubActions,
+  requireKey: true,
 })
 
 server.listen(port, host, () => {
@@ -198,10 +223,14 @@ server.listen(port, host, () => {
   console.log(`  Anthropic Base URL         : http://${displayHost}:${port}`)
   console.log(`  HTTP MCP Endpoint          : http://${displayHost}:${port}/mcp`)
   console.log(`  Hub Status                 : http://${displayHost}:${port}/v1/hub/status`)
-  console.log(`  监听地址                   : ${host}:${port}${allowRemote ? '（局域网/Docker 已启用密钥鉴权）' : '（仅本机回环）'}`)
+  console.log(`  监听地址                   : ${host}:${port}${allowRemote ? '（局域网/Docker 已启用密钥鉴权）' : '（仅本机回环，已强制 API Key）'}`)
   console.log(`  无痕模式                   : ${ephemeral ? '开（账号零对话残留）' : '关（服务端真多轮）'}`)
   console.log(`  Muse 可用账号              : ${museStore.listAccounts().filter(a => a.enabled && a.essentialOk).length}`)
-  console.log(`  API Key 校验               : ${key ? '已开启' : '未设 Key（仅限本机回环访问）'}`)
+  console.log(`  API Key 校验               : 已开启（所有业务请求须带 Authorization: Bearer <Key>）`)
+  if (usedAutoToken && !explicitKey) {
+    console.log(`  本地 Key 持久化文件         : ${tokenFile}${generatedLocalToken ? '（本次已生成）' : ''}`)
+    console.log(`  调用示例                   : curl -H "Authorization: Bearer ${key}" http://${displayHost}:${port}/v1/models`)
+  }
 })
 
 const shutdown = () => {

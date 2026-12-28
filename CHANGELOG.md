@@ -2,6 +2,43 @@
 
 All notable changes to `dsh-doubao-signin` are documented in this file.
 
+## [1.7.5] - 2026-12-28
+
+### Added
+- Gateway API key management: when `openaiGatewayEnabled` is on without an explicit key, the plugin generates or reuses a local token in `~/.dsh/doubao-signin/gateway-local-token` (mode `0600`) and enforces Bearer / x-api-key auth. The token is displayed with a one-click copy button in Settings → Gateway.
+- New regression suites (`engine-fixes`, `frontend-fixes`, `gateway-fixes`, `security-fixes`, `integration-regression`); total test suite now covers 549 tests.
+
+### Changed
+- Defaults aligned between `DEFAULTS` and `cordis.patch.yml`: `autoCheckin` and `openaiGatewayEnabled` now default to `false`.
+- Cleaner default model picker: `hiddenModels` defaults to non-core models so only `doubao-smart`, `doubao`, and `doubao-expert` appear initially (existing saved lists are untouched; other models can be re-enabled in Settings → Models).
+- Gateway runs under a hot-reload controller: toggling `openaiGatewayEnabled` or changing port/key/hidden-model settings starts or stops the listener within ~1.5s without restarting DSH, and closes all connections on dispose.
+- Prompt budget now scales with model context (`contextWindow * 3`, clamped between 120,000 and 600,000 characters, or explicit `promptMaxChars`) instead of truncating at 32K. `applyPromptBudget` keeps the leading `[系统设定]` block plus recent turns.
+- LLM failures now carry host-standard `failure.code` values (`SERVER`, `TIMEOUT`, `ABORTED`, `ACCOUNT_RATE_LIMIT`, `ACCOUNT_SIGN_IN_REQUIRED`, etc.) for proper host retry/routing decisions, while preserving the original plugin code on `error.engineCode` and upstream code on `error.upstreamCode`. `RATE_LIMIT` and `ACCOUNT_RATE_LIMIT` are excluded from automatic retries to avoid worsening risk-control cooldowns.
+- npm package no longer bundles `docs/screenshots`, shrinking the tarball from ~1.48 MB to ~0.64 MB.
+- README updated for `npx` gateway commands, local token auth, and official plugin manager / `.tgz` installation.
+
+### Fixed
+- Settings panel: atomic save merge with full field whitelist, draft preserved on save failure with visible error, `subscribe`/`useSyncExternalStore` reactivity without `savedAt` churn, stable entry registration, 5-column Models table layout, and working check-in capsule action (`can_sign`).
+- `cleanForWire` no longer wipes ordinary long system prompts or text containing `operating mode` / `AGENTS.md`; it only strips exact host wrapper tags and specific runtime lines.
+- Local tool models (`:local`) cannot bypass `includeLocalModels: false` or `modelIds` whitelists via `:local` suffixes; explicit cloud model aliases still resolve to allowed canonical models. `hiddenModels` is enforced on gateway listing and calls.
+- Gateway SSE/non-stream timeouts now emit terminal error frames + `[DONE]` and end (or HTTP 504 for non-stream) instead of hanging forever on stalled generators.
+- `outputTokens` in adapter streams now accumulates across close blocks instead of resetting to 0.
+- Doubao engine cancellation vs timeout are distinguished; Pacer queueing is cancellable with late-lock release; direct fetch and CDP/signer streams abort on timeout and early exit; native ephemeral SSE throws immediately on 710012001/710012002 without waiting for EOF.
+- Account pool marks failing accounts in an in-memory cooldown and skips them during failover instead of retrying a broken preferred account; `:local` responder continues bounded post-stream polling instead of exiting at `seq===0`.
+- Signer reads HttpOnly cookies via CDP `Network.getCookies` with strict fallback validation; check-in CDP clients are constructed with valid page `webSocketDebuggerUrl`s and closed in `finally`.
+- Browser relay (`src/browser-relay.js`) picks a free port when the default port is occupied, reuses instances owned by the plugin, tracks child processes without leaving detached orphans, and closes owned browsers via `closeBrowserRelay()` on plugin dispose.
+- `scripts/install-dsh.mjs`: resolves DSH-bundled `pnpm.cjs` or falls back to running Node's own `npm-cli.js` via `process.execPath` (no Windows `pnpm.cmd` `EINVAL`), adds `--` separator and source/profile validation, writes profile manifests atomically with rollback on failure, and makes `--dry-run` non-mutating and honest in output.
+- `scripts/build-index.mjs`: validates with `parseMarketIndex` in memory before atomically replacing the output file, supports asar module paths, and provides a non-empty English fallback.
+
+### Security
+- Media downloads only attach cookies to HTTPS URLs under trusted Doubao domains, re-verify cookies/SSRF on every manual redirect hop (max 3), and enforce streamed size caps.
+- Reference image uploads/URLs enforce SSRF blocking (private/loopback IPs) and strict real-image magic-byte checks (PNG/JPEG/WebP/GIF where required).
+- Muse network decompression caps output size (`maxOutputLength`) to block zip bombs; Muse media downloads and API calls also follow the cookie-domain allowlist.
+- Gallery file deletion only unlinks non-symlink files inside the realpath of the primary media directory; files from extra external scan directories are only removed from the gallery index.
+- Muse and gpt-image credential files are persisted with `0o600` permissions. Changing GPT `baseUrl` clears the saved `apiKey` unless a new key is explicitly supplied, and non-HTTPS endpoints (except loopback) refuse to send Bearer keys. ComfyUI custom nodes only send the gateway Bearer key to the matching gateway origin.
+- `scripts/mcp-stdio.mjs` refuses to forward credentials/requests to non-loopback gateways unless explicitly allowed over HTTPS, and verifies `/health` identity before forwarding.
+- Plugin HTTP routes declare explicit `auth: 'required'` and rely on the host webServer's pre-handler admission (`peer`) plus loopback checks without re-reading an uninjected `ctx.connection` (which previously threw `without inject` and returned 503 for `/accounts`, `/quota`, `/login/*`); `/media` verifies realpath ownership against registered media jobs/scan directories.
+
 ## [1.7.4] - 2026-12-27
 
 ### Added

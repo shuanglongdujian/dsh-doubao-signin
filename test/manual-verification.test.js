@@ -187,7 +187,8 @@ test('Qwen 本地工具请求被拦截后，换豆包 Lite 仍报告首次拦截
   const restored = createDoubaoEngine(deps)
   assert.equal(restored.circuit.openUntil, deadline)
   await assert.rejects(restored.chatOnce({ model: 'doubao-2.1-lite:local', messages }), err => {
-    assert.equal(err.code, 'DOUBAO_CIRCUIT_OPEN')
+    assert.equal(err.code, 'ACCOUNT_RATE_LIMIT')
+    assert.equal(err.engineCode, 'DOUBAO_CIRCUIT_OPEN')
     assert.match(err.failure.message, /未向豆包发请求.*710022004.*未出现滑块.*共用冷却/)
     return true
   })

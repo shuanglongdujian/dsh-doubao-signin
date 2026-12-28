@@ -16,6 +16,7 @@ import json
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -79,10 +80,14 @@ def _http_json(
         ) from exc
 
 
-def _http_bytes(url: str, api_key: str = "", timeout_sec: int = 180) -> bytes:
+def _http_bytes(url: str, api_key: str = "", timeout_sec: int = 180, base_url: str = "") -> bytes:
     headers = {}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    # 仅在目标 URL 与 Hub base_url 同源（scheme + netloc 完全一致）时附带 Bearer，防止重定向/外链泄露 API Key
+    if api_key and base_url:
+        src = urllib.parse.urlsplit(base_url)
+        dst = urllib.parse.urlsplit(url)
+        if (src.scheme.lower(), src.netloc.lower()) == (dst.scheme.lower(), dst.netloc.lower()):
+            headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(url, headers=headers, method="GET")
     with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
         return resp.read()
@@ -214,7 +219,7 @@ class DoubaoMuseImageGen:
             if b64:
                 tensors.append(_bytes_to_tensor(base64.b64decode(b64)))
             elif url.startswith("http://") or url.startswith("https://"):
-                tensors.append(_bytes_to_tensor(_http_bytes(url, api_key=api_key, timeout_sec=timeout_sec)))
+                tensors.append(_bytes_to_tensor(_http_bytes(url, api_key=api_key, timeout_sec=timeout_sec, base_url=base_url)))
 
         if not tensors:
             raise RuntimeError("无法从网关响应解析图片字节数据。")
@@ -303,7 +308,7 @@ class DoubaoMuseVideoGen:
         if video_url.startswith("http://") or video_url.startswith("https://"):
             out_dir = _comfy_output_dir()
             out_file = os.path.join(out_dir, f"{model}_{job_id or int(time.time())}.mp4")
-            raw = _http_bytes(video_url, api_key=api_key, timeout_sec=timeout_sec)
+            raw = _http_bytes(video_url, api_key=api_key, timeout_sec=timeout_sec, base_url=base_url)
             with open(out_file, "wb") as fp:
                 fp.write(raw)
             local_path = out_file

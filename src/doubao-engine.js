@@ -276,10 +276,175 @@ function extractCidFromRaw(raw) {
  * @returns {Error} 异常对象。
  */
 function upstreamError(message, requestId, code = 'DOUBAO_UPSTREAM_ERROR') {
-  return Object.assign(new Error(message), {
-    code,
-    failure: { code, message, ...(requestId ? { requestId } : {}) },
+  const isNumeric = /^\d+$/.test(String(code))
+  const errCode = isNumeric ? 'DOUBAO_UPSTREAM_ERROR' : String(code)
+  const err = Object.assign(new Error(message), {
+    code: errCode,
+    failure: { code: errCode, message, ...(requestId ? { requestId } : {}) },
   })
+  if (isNumeric) err.upstreamCode = String(code)
+  return err
+}
+
+function makeEngineAbortError(reason) {
+  const err = new Error(reason?.message || (typeof reason === 'string' ? reason : '') || '请求已取消')
+  err.name = 'AbortError'
+  err.code = 'ABORTED'
+  err.failure = { code: 'ABORTED', message: err.message }
+  return err
+}
+
+function makeEngineTimeoutError(message = '请求超时') {
+  const err = new Error(message)
+  err.name = 'TimeoutError'
+  err.code = 'ETIMEDOUT'
+  err.upstreamCode = 'TIMEOUT'
+  return err
+}
+
+function combineSignals(parentSignal, timeoutMs) {
+  const ms = Number(timeoutMs)
+  if (!Number.isFinite(ms) || ms <= 0) return parentSignal
+  const timeoutSig = AbortSignal.timeout(ms)
+  if (!parentSignal) return timeoutSig
+  try {
+    return AbortSignal.any([parentSignal, timeoutSig])
+  } catch {
+    return parentSignal
+  }
+}
+
+/** 可取消地等待 Pacer 锁；若取消后锁才到手，立即 release 防止死锁泄漏。 */
+function beginPacerCancellable(pacer, signal) {
+  if (!signal) return pacer.begin()
+  if (signal.aborted) return Promise.reject(makeEngineAbortError(signal.reason))
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      reject(makeEngineAbortError(signal.reason))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    Promise.resolve(pacer.begin()).then(rawRelease => {
+      if (settled || signal.aborted) {
+        settled = true
+        try { rawRelease?.() } catch { /* 忽略 */ }
+        if (!signal.aborted) return
+        return
+      }
+      settled = true
+      signal.removeEventListener('abort', onAbort)
+      resolve(rawRelease)
+    }, error => {
+      if (settled) return
+      settled = true
+      signal.removeEventListener('abort', onAbort)
+      reject(error)
+    })
+  })
+}
+
+const HOST_LLM_CODES = new Set([
+  'EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'MALFORMED_RESPONSE', 'QUOTA', 'RATE_LIMIT',
+  'SERVER', 'STREAM_CLOSED', 'TIMEOUT', 'TRANSPORT', 'ABORTED', 'ACCOUNT_QUOTA',
+  'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_TOKEN_INVALID', 'AUTH', 'CONTENT_REFUSED',
+  'CONTEXT_WINDOW_EXCEEDED', 'INVALID_CREDENTIAL', 'INVALID_REQUEST', 'MISSING_CREDENTIAL',
+])
+
+/**
+ * 把内部/上游错误归类为宿主 @deepseek-ai/dsh-llm 认识的 LLM_FAILURE_CODES 分类码。
+ * @param {any} err - 原始错误。
+ * @param {AbortSignal} [signal] - 调用方主动取消信号。
+ * @returns {{code: string, message: string, status?: number, providerRetryAfterMs?: number}} 分类结果。
+ */
+export function classifyDoubaoLlmFailure(err, signal) {
+  const rawCode = String(err?.code ?? '')
+  const upstreamCode = String(err?.upstreamCode ?? '')
+  const msg = String(err?.message ?? err ?? '')
+  const haystack = `${rawCode} ${upstreamCode} ${msg}`
+  const status = Number(err?.status ?? err?.statusCode ?? err?.failure?.status)
+  const retryAfterMatch = /retry[-_ ]after[^0-9]*(\d+)/i.exec(msg)
+  const providerRetryAfterMs = Number(err?.providerRetryAfterMs) > 0
+    ? Number(err.providerRetryAfterMs)
+    : (retryAfterMatch ? Number(retryAfterMatch[1]) * 1000 : undefined)
+  const finish = (code, message = msg || code) => ({
+    code,
+    message,
+    ...(Number.isFinite(status) && status > 0 ? { status } : {}),
+    ...(providerRetryAfterMs ? { providerRetryAfterMs } : {}),
+  })
+
+  if (signal?.aborted) return finish('ABORTED', msg || '已取消')
+  if (err?.name === 'TimeoutError' || rawCode === 'ETIMEDOUT' || upstreamCode === 'TIMEOUT' || /timed?\s*out|请求超时|读取超时/i.test(msg)) {
+    return finish('TIMEOUT')
+  }
+  if (rawCode === 'ABORTED' || err?.name === 'AbortError') return finish('ABORTED')
+  if (/710012001|710012002/.test(haystack) || (status === 401) || /登录.*(?:失效|过期|未登录)|未登录.*客户端|凭据.*失效/.test(msg)) {
+    return finish('ACCOUNT_SIGN_IN_REQUIRED')
+  }
+  if (rawCode === 'DOUBAO_CIRCUIT_OPEN') {
+    if (/710022002/.test(haystack)) return finish('RATE_LIMIT')
+    if (/710022004/.test(haystack) || /冷却|熔断/.test(msg)) return finish('ACCOUNT_RATE_LIMIT', msg)
+    return finish('SERVER')
+  }
+  if (rawCode === 'DOUBAO_RISK_VERIFY' || /710022004|710010702/.test(haystack)) {
+    return finish('ACCOUNT_RATE_LIMIT', RISK_MESSAGE)
+  }
+  if (/710022002/.test(haystack)) return finish('RATE_LIMIT')
+  if (rawCode === 'DOUBAO_RISK' || (err?.kind === 'risk' && !/710022002/.test(haystack))) {
+    return finish('ACCOUNT_RATE_LIMIT', msg)
+  }
+  if (/710020202|invalid param|common invalid param/i.test(haystack) || status === 400) {
+    return finish('INVALID_REQUEST')
+  }
+  if (classifyFailure(msg).kind === 'moderated' || rawCode === 'CONTENT_REFUSED') {
+    return finish('CONTENT_REFUSED')
+  }
+  if (rawCode === 'ECONNRESET' || rawCode === 'EPIPE' || rawCode === 'EAI_AGAIN' || rawCode === 'ENOTFOUND'
+    || rawCode.startsWith('UND_ERR_') || /fetch failed|socket hang up|network error|connection reset/i.test(msg)) {
+    return finish('TRANSPORT')
+  }
+  if (rawCode === 'EMPTY_RESPONSE' || /空响应|empty response/i.test(msg)) return finish('EMPTY_RESPONSE')
+  if (rawCode === 'STREAM_CLOSED' || /stream closed|premature close|unexpected end of stream|流.*(?:中断|意外关闭)/i.test(msg)) {
+    return finish('STREAM_CLOSED')
+  }
+  if (rawCode === 'RATE_LIMIT' || status === 429) return finish('RATE_LIMIT')
+  if ((Number.isFinite(status) && status >= 500) || /HTTP 5\d\d/.test(msg) || rawCode === 'SERVER') return finish('SERVER')
+  if (rawCode === 'DOUBAO_UPSTREAM_ERROR') {
+    if (/出了点问题/.test(msg)) return finish('SERVER')
+    return finish('SERVER')
+  }
+  if (HOST_LLM_CODES.has(rawCode)) return finish(rawCode)
+  return finish(rawCode || 'UNKNOWN')
+}
+
+/**
+ * 把任意错误包装成带 own `code` 与 `failure` 快照的 Error（符合宿主 normalizeLlmFailure 契约）。
+ * @param {any} err - 原始错误。
+ * @param {AbortSignal} [signal] - 调用方信号（区分主动取消与超时）。
+ * @returns {Error} 归一化后的错误。
+ */
+export function toLlmFailureError(err, signal) {
+  const info = classifyDoubaoLlmFailure(err, signal)
+  if (err instanceof Error && err.code === info.code && err.failure?.code === info.code
+    && Object.prototype.hasOwnProperty.call(err, 'code')
+    && Object.prototype.hasOwnProperty.call(err, 'failure')) {
+    return err
+  }
+  const originalCode = err?.engineCode ?? err?.code
+  const wrapped = new Error(info.message)
+  if (err?.stack) wrapped.stack = err.stack
+  if (err?.cause !== undefined) wrapped.cause = err.cause
+  wrapped.name = info.code === 'ABORTED' ? 'AbortError' : 'Error'
+  if (originalCode !== undefined) wrapped.engineCode = String(originalCode)
+  if (err?.upstreamCode !== undefined) wrapped.upstreamCode = String(err.upstreamCode)
+  Object.defineProperty(wrapped, 'code', { value: info.code, enumerable: true, configurable: true, writable: true })
+  const failure = { code: info.code, message: info.message }
+  if (info.status) failure.status = info.status
+  if (info.providerRetryAfterMs) failure.providerRetryAfterMs = info.providerRetryAfterMs
+  Object.defineProperty(wrapped, 'failure', { value: failure, enumerable: true, configurable: true, writable: true })
+  return wrapped
 }
 
 /**
@@ -383,6 +548,19 @@ export function createDoubaoEngine(deps) {
     return out
   }
 
+  function promptBudgetLimit(modelProfile) {
+    const explicit = Number(config.promptMaxChars)
+    if (Number.isInteger(explicit) && explicit > 0) return explicit
+    const ctxWindow = Number(modelProfile?.contextWindow ?? modelProfile?.context_window)
+      || Number(optionsContextWindowFallback(config))
+      || 128_000
+    return Math.min(Math.max(ctxWindow * 3, 120_000), 600_000)
+  }
+
+  function optionsContextWindowFallback(cfg) {
+    return Number(cfg?.contextWindowTokens ?? cfg?.contextWindow) || 0
+  }
+
   function preparePayload(model, options) {
     const catalog = getEffectiveModels()
     const profile = catalog[model] ?? MODELS[model] ?? CREATIVE_MODELS[model]
@@ -417,7 +595,7 @@ export function createDoubaoEngine(deps) {
     if (nativeEphemeral) {
       let prompt = flattenMessages(msgs)
       if (combinedToolPrompt) prompt = `${combinedToolPrompt}\n\n${prompt}`
-      const budget = applyPromptBudget(prompt)
+      const budget = applyPromptBudget(prompt, promptBudgetLimit(profile))
       const effort = options.reasoningEffort
       const deepThink = effort === 'low'
         ? false
@@ -469,7 +647,7 @@ export function createDoubaoEngine(deps) {
     })
     const allBlocks = (body.messages ?? []).flatMap(m => (Array.isArray(m?.content_block) ? m.content_block : []))
     const textBlock = allBlocks.find(b => b?.block_type === 10000)?.content?.text_block
-    const budget = applyPromptBudget(textBlock?.text ?? '')
+    const budget = applyPromptBudget(textBlock?.text ?? '', promptBudgetLimit(profile))
     if (budget.truncated && textBlock) textBlock.text = budget.text
 
     return {
@@ -550,32 +728,60 @@ export function createDoubaoEngine(deps) {
     if (config.directFirst !== false) {
       const attemptDirect = async cookieHeader => {
         activeCookie = cookieHeader
-        return directChatStream({
-          body: prepared.body,
-          path: prepared.path,
-          identity,
-          getCookie: async () => cookieHeader,
-          signal: options.signal,
-          fetchImpl,
-        })
+        const timeoutMs = options.timeoutMs ?? config.timeoutMs ?? 180_000
+        const sig = combineSignals(options.signal, timeoutMs)
+        try {
+          const r = await directChatStream({
+            body: prepared.body,
+            path: prepared.path,
+            identity,
+            getCookie: async () => cookieHeader,
+            signal: sig,
+            timeoutMs,
+            fetchImpl,
+          })
+          if (options.signal?.aborted) throw makeEngineAbortError(options.signal.reason)
+          if (sig?.aborted) throw makeEngineTimeoutError(`直连请求超时（${timeoutMs}ms）`)
+          return r
+        } catch (err) {
+          if (options.signal?.aborted) throw makeEngineAbortError(options.signal.reason)
+          if (sig?.aborted || err?.name === 'TimeoutError' || err?.code === 'ETIMEDOUT') {
+            throw makeEngineTimeoutError(`直连请求超时（${timeoutMs}ms）`)
+          }
+          throw err
+        }
       }
 
       let directRes
-      if (usePool) {
-        const failover = await withFailover({
-          accounts: pooled,
-          call: async (cookieHeader, account) => {
-            const r = await attemptDirect(cookieHeader)
-            if (r.ok) log(`直连成功（账号 ${account.label ?? account.id}）`)
-            return r
-          },
-        })
-        if (!failover.ok && !failover.result) throw new Error(failover.message || '没有可用账号，请重新扫码。')
-        directRes = failover.ok
-          ? failover.result
-          : { ok: false, kind: failover.result?.kind ?? 'http', code: failover.result?.code, message: failover.message ?? '所有账号都失败了' }
-      } else {
-        directRes = await attemptDirect(cookiePre.header)
+      try {
+        if (usePool) {
+          const failover = await withFailover({
+            accounts: pooled,
+            call: async (cookieHeader, account) => {
+              const r = await attemptDirect(cookieHeader)
+              if (r.ok) log(`直连成功（账号 ${account.label ?? account.id}）`)
+              return r
+            },
+          })
+          if (!failover.ok && !failover.result) {
+            if (options.signal?.aborted) throw makeEngineAbortError(options.signal.reason)
+            throw upstreamError(failover.message || '没有可用账号，请重新扫码。', undefined, failover.message ? 'DOUBAO_UPSTREAM_ERROR' : 'ACCOUNT_SIGN_IN_REQUIRED')
+          }
+          directRes = failover.ok
+            ? failover.result
+            : { ok: false, kind: failover.result?.kind ?? 'http', code: failover.result?.code, message: failover.message ?? '所有账号都失败了' }
+        } else {
+          directRes = await attemptDirect(cookiePre.header)
+        }
+      } catch (attemptErr) {
+        if (options.signal?.aborted || attemptErr?.name === 'AbortError' || attemptErr?.code === 'ABORTED') {
+          throw makeEngineAbortError(options.signal?.reason ?? attemptErr)
+        }
+        if (attemptErr?.upstreamCode === 'TIMEOUT' || attemptErr?.code === 'ETIMEDOUT' || attemptErr?.name === 'TimeoutError') {
+          throw attemptErr
+        }
+        if (options.signal?.aborted) throw makeEngineAbortError(options.signal.reason)
+        throw attemptErr
       }
 
       if (directRes.ok) {
@@ -617,7 +823,7 @@ export function createDoubaoEngine(deps) {
 
       if (Number(directRes.code) === 710022002) {
         circuit.trip(710022002, 'direct')
-        throw upstreamError(UPSTREAM_ERROR_MESSAGES['710022002'], directRes.requestId)
+        throw upstreamError(UPSTREAM_ERROR_MESSAGES['710022002'], directRes.requestId, '710022002')
       }
       if (directRes.kind === 'risk') {
         circuit.flagAccount(primaryAccountKey)
@@ -666,7 +872,15 @@ export function createDoubaoEngine(deps) {
           log('直连触发 710022004 且未启用可用中转，已进入风控熔断冷却')
         }
         const msg = directRes.kind === 'risk' ? RISK_MESSAGE : directRes.message
-        throw directRes.code ? upstreamError(msg, directRes.requestId) : new Error(msg)
+        if (directRes.kind === 'auth') {
+          throw upstreamError(directRes.message || msg, directRes.requestId, '710012001')
+        }
+        if (directRes.status >= 500 && Number.isFinite(Number(directRes.status))) {
+          const httpErr = new Error(msg)
+          httpErr.status = directRes.status
+          throw httpErr
+        }
+        throw directRes.code ? upstreamError(msg, directRes.requestId, String(directRes.code)) : new Error(msg)
       }
       log(`直连失败(${directRes.kind})，降级 CDP 页面 fetch 通道: ${directRes.message}`)
     }
@@ -703,6 +917,7 @@ export function createDoubaoEngine(deps) {
         signer: client,
       }
     } catch (error) {
+      if (options.signal?.aborted) throw makeEngineAbortError(options.signal.reason)
       if (lastDirectErr?.kind === 'risk' && relaySwitchAllowed()) {
         log(`桌面客户端通道不可用(${error.message})，改走独立浏览器网页中转`)
         const relayRes = await browserRelay(prepared.promptText, {
@@ -778,6 +993,10 @@ export function createDoubaoEngine(deps) {
     }
     const executionMode = options.executionMode ?? parsedModel.mode
     const isLocalMode = executionMode === 'local'
+    // 整轮流（含读取、SSE 解析、工具本地桥接）受统一超时约束；options.signal 主动取消与超时区分开
+    const streamTimeoutMs = Number(options.timeoutMs ?? config.timeoutMs ?? 180_000)
+    const runSignal = combineSignals(options.signal, streamTimeoutMs)
+    let streamFinishedFlag = false
 
     const imgSources = [...(options.referenceImages ?? []), ...collectMessageImageSources(options.messages)]
     const fileSources = [...(options.referenceFiles ?? [])]
@@ -807,7 +1026,11 @@ export function createDoubaoEngine(deps) {
       || prepared.effectiveSkill === 'videoGen'
       || isVideoCreationPrompt(options.messages),
     )
-    const rawRelease = await pacer.begin()
+    const rawRelease = await beginPacerCancellable(pacer, runSignal).catch(err => {
+      if (options.signal?.aborted) throw makeEngineAbortError(options.signal.reason)
+      if (runSignal.aborted) throw makeEngineTimeoutError(`请求在排队/执行中超过 ${streamTimeoutMs}ms`)
+      throw err
+    })
     let pacerReleased = false
     const release = () => {
       if (pacerReleased) return
@@ -816,6 +1039,7 @@ export function createDoubaoEngine(deps) {
     }
     let preserveCidForAsyncMedia = false
 
+    let toolLocalStop = null
     let capturedCid
     let capturedQuestionId = ''
     let capturedAsyncTaskId = ''
@@ -868,7 +1092,8 @@ export function createDoubaoEngine(deps) {
     )
 
     try {
-      if (options.signal?.aborted) throw options.signal.reason ?? new Error('aborted')
+      if (options.signal?.aborted) throw makeEngineAbortError(options.signal.reason)
+      if (runSignal.aborted) throw makeEngineTimeoutError(`请求超时（${streamTimeoutMs}ms）`)
       checkCircuitOpen()
       let toolLocalOutcome = { calls: [], localRejected: false }
       let sseState = { thinkingIds: new Set(), seenMedia: new Set(), seenImageScores: new Map() }
@@ -877,6 +1102,9 @@ export function createDoubaoEngine(deps) {
 
       for (let attempt = 0; attempt < 2; attempt += 1) {
         streamFinished = false
+        streamFinishedFlag = false
+        toolLocalStop?.()
+        toolLocalStop = null
         pendingErrorCode = undefined
         fallbackHold = ''
         fallbackResolved = false
@@ -920,21 +1148,28 @@ export function createDoubaoEngine(deps) {
           && Boolean(channel.identity?.deviceId)
           && config.enableToolLocal !== false
           && options.enableToolLocal !== false
+        const toolLocalCtrl = new AbortController()
+        const bridgeSignal = combineSignals(toolLocalCtrl.signal, streamTimeoutMs)
+        let bridgeDone = false
+        toolLocalStop = () => {
+          bridgeDone = true
+          try { toolLocalCtrl.abort() } catch { /* 忽略 */ }
+        }
         const toolLocalPromise = shouldBridgeToolLocal
           ? runToolLocalResponder({
               uniqueKey: prepared.body.option.unique_key,
               deviceId: channel.identity.deviceId,
               aid: CHAT_AID,
               declaredTools: options.tools ?? [],
-              isStreamDone: () => streamFinished,
-              signal: options.signal,
+              isStreamDone: () => streamFinished || bridgeDone || toolLocalCtrl.signal.aborted,
+              signal: bridgeSignal,
               workspaceRoot: options.workspaceRoot ?? workspaceRoot,
               postJson: (p, b) => directPostJson({
                 path: p,
                 body: b,
                 identity: channel.identity,
                 getCookie: async () => channel.activeCookie || (await cookieSource().catch(() => ({ header: '' }))).header,
-                signal: options.signal,
+                signal: bridgeSignal,
                 fetchImpl,
               }),
             }).catch(() => ({ calls: [], localRejected: false }))
@@ -972,6 +1207,7 @@ export function createDoubaoEngine(deps) {
                 throw upstreamError(
                   UPSTREAM_ERROR_MESSAGES[code] ?? fail.message,
                   channel.getRequestId?.(),
+                  code ? String(code) : 'DOUBAO_UPSTREAM_ERROR',
                 )
               }
               appendContent(ev, eventsOut)
@@ -1009,6 +1245,14 @@ export function createDoubaoEngine(deps) {
             if (errCode === '710022004' || errCode === '710022002') {
               circuit.trip(errCode, channel.via)
               log(`SSE 流含风控码 ${errCode}（via=${channel.via}），已进入风控熔断冷却`)
+            }
+            // 登录失效等明确不可继续的错误立即抛出（不等 EOF），便于上层换号/续期
+            if (errCode === '710012001' || errCode === '710012002') {
+              throw upstreamError(
+                UPSTREAM_ERROR_MESSAGES[errCode] ?? `豆包登录已失效（${errCode}）。`,
+                channel.getRequestId?.(),
+                errCode,
+              )
             }
           }
 
@@ -1060,6 +1304,8 @@ export function createDoubaoEngine(deps) {
         }
 
         for await (const chunk of channel.stream) {
+          if (options.signal?.aborted) throw makeEngineAbortError(options.signal.reason)
+          if (runSignal.aborted) throw makeEngineTimeoutError(`请求超时（${streamTimeoutMs}ms）`)
           for (const line of splitter.push(chunk)) {
             for (const ev of processLine(line)) {
               if (ev.type === 'think') {
@@ -1092,6 +1338,8 @@ export function createDoubaoEngine(deps) {
           }
         }
         streamFinished = true
+        streamFinishedFlag = true
+        try { toolLocalCtrl.abort() } catch { /* 主流已结束，停止 responder 后台轮询 */ }
         toolLocalOutcome = await toolLocalPromise
 
         // 续聊被 710020202 拒绝且本轮未吐出任何正文/思考/媒体/工具调用时，清掉失效会话绑定并自动新建会话重试一次
@@ -1144,7 +1392,7 @@ export function createDoubaoEngine(deps) {
           message += ' 这是「豆包工作」模型，通用失败有时与工作权益有关；'
             + '若你账号没开通工作权益，可改选「豆包」或「豆包 专家」（对话面）。'
         }
-        throw upstreamError(message, channel.getRequestId?.())
+        throw upstreamError(message, channel.getRequestId?.(), pendingErrorCode ? String(pendingErrorCode) : 'DOUBAO_UPSTREAM_ERROR')
       }
 
       if (leftover) {
@@ -1463,14 +1711,19 @@ export function createDoubaoEngine(deps) {
       }
       yield { type: 'done' }
     } catch (err) {
-      if (err?.code !== 'DOUBAO_CIRCUIT_OPEN') {
+      let outErr = err
+      if (options.signal?.aborted) outErr = makeEngineAbortError(options.signal.reason)
+      else if (runSignal.aborted) outErr = makeEngineTimeoutError(`请求超时（${streamTimeoutMs}ms）`)
+      else if (err?.name === 'AbortError' && err?.code !== 'ABORTED') outErr = toLlmFailureError(err)
+      if (outErr?.code !== 'DOUBAO_CIRCUIT_OPEN' && outErr?.engineCode !== 'DOUBAO_CIRCUIT_OPEN') {
         const errMsg = err instanceof Error
           ? err.message
           : (typeof err === 'object' && err !== null ? JSON.stringify(err) : String(err))
         log(`请求失败(model=${resolvedModel}, via=${channel?.via ?? 'precheck'}): ${errMsg}`)
       }
-      throw err
+      throw outErr
     } finally {
+      toolLocalStop?.()
       release()
       // 取消/早停止损：若服务端已确认提问但流未正常完结，发送限时 3s 的 break_stream_msg 停止上游继续消耗额度
       if (!streamFinished && capturedCid && capturedQuestionId && config.stopUpstreamOnCancel !== false) {
@@ -1539,6 +1792,7 @@ export function createDoubaoEngine(deps) {
    * @returns {Promise<{text: string, thinking: string, toolCalls: Array<object>, media?: Array<object>, model: string, unknownFrames: number, notes: string[], requestId?: string}>} 汇总结果。
    */
   async function chatOnce(options = {}) {
+    try {
     let text = ''
     let thinking = ''
     const toolCalls = []
@@ -1571,6 +1825,9 @@ export function createDoubaoEngine(deps) {
       ...(meta.smartRoute ? { smartRoute: meta.smartRoute } : {}),
       notes: meta.notes ?? [],
       ...(meta.requestId ? { requestId: meta.requestId } : {}),
+    }
+    } catch (err) {
+      throw toLlmFailureError(err, options.signal)
     }
   }
 

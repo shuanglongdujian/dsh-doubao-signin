@@ -378,7 +378,7 @@ test('设置卡片包含独立「反代网关」标签页及 OpenAI / Anthropic 
   assert.match(SRC, /'tab\.localGateway': '反代网关'/, '应有独立「反代网关」标签文案')
   assert.match(SRC, /panel\('gateway', gatewayPanel\)/, '应渲染独立网关面板')
   assert.ok(SRC.includes('/v1'), '应展示 OpenAI Base URL')
-  assert.ok(SRC.includes('npm run gateway'), '应展示独立启动命令')
+  assert.ok(SRC.includes('doubao-gateway'), '应展示独立启动命令（npx doubao-gateway）')
 })
 
 test('Cordis 严格代理环境下未注入 uiConversation/configForms 仍能正常注册设置卡片', () => {

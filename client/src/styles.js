@@ -156,15 +156,21 @@ const CARD_CSS = `
 }
 .dsm-doubao-signin-table{
   display:flex;flex-direction:column;margin:0;padding:0;list-style:none;
-  border:1px solid var(--dsw-alias-border-l2,#3a3d45);border-radius:12px;overflow:hidden;
+  border:1px solid var(--dsw-alias-border-l2,#3a3d45);border-radius:12px;overflow-x:auto;
   background:var(--dsw-alias-bg-layer-2,#232529);
 }
 .dsm-doubao-signin-table-row{
-  display:grid;grid-template-columns:minmax(0,1fr) 54px 62px 66px;align-items:center;gap:10px;
+  display:grid;grid-template-columns:minmax(0,1fr) 54px 62px 66px 72px;align-items:center;gap:10px;
   padding:9px 14px;margin:0;border-top:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.24));font-size:12px;
 }
-.dsm-doubao-signin-table-row:first-child{
+.dsm-doubao-signin-table-row-creative{
+  grid-template-columns:minmax(0,1fr) 64px 62px 72px;
+}
+.dsm-doubao-signin-table-head{
   border-top:0;background:rgba(127,127,127,.07);font-weight:600;color:var(--dsw-alias-label-secondary,#c6c9d0);
+}
+.dsm-doubao-signin-table-head .dsm-doubao-signin-table-name{
+  font-size:12px;font-weight:600;color:inherit;
 }
 .dsm-doubao-signin-table-name{
   display:flex;align-items:baseline;gap:8px;min-width:0;overflow:hidden;

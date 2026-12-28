@@ -378,7 +378,11 @@ describe('710022004 无客户端独立浏览器中转与内容审核识别', () 
 
     await assert.rejects(
       () => engine.chatOnce({ model: 'doubao', messages: [{ role: 'user', content: '什么意思' }] }),
-      { code: 'DOUBAO_RISK_VERIFY' },
+      err => {
+        assert.equal(err.code, 'ACCOUNT_RATE_LIMIT')
+        assert.equal(err.engineCode, 'DOUBAO_RISK_VERIFY')
+        return true
+      },
     )
     assert.equal(engine.circuit.open, true)
     assert.ok(logs.some(m => m.includes('独立浏览器网页中转失败')))

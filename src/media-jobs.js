@@ -13,7 +13,7 @@
  * @module src/media-jobs.js
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path'
 import { isGptImageModel, isMuseModel } from './protocol.js'
@@ -197,16 +197,18 @@ export function createMediaStudio(deps = {}) {
 
   const primaryMediaDir = () => resolve(config.mediaOutputDir || defaultMediaDir())
 
-  const isPathInsideDir = (filePath, dirPath) => {
-    const f = resolve(filePath).toLowerCase()
-    const d = resolve(dirPath).toLowerCase()
-    return f === d || f.startsWith(`${d}${process.platform === 'win32' ? '\\' : '/'}`)
-  }
-
-  const isOwnedMediaPath = filePath => {
-    if (!filePath || !isAbsolute(filePath)) return false
-    const roots = [primaryMediaDir(), ...extraScanDirs]
-    return roots.some(r => isPathInsideDir(filePath, r))
+  // 物理删除仅允许主输出目录（config.mediaOutputDir / defaultMediaDir()）realpath 内的真实普通文件，
+  // 与 via==='disk' 无关；extraScanDirs 或主目录之外的文件一律只做逻辑移除，且禁止经符号链接越界删除。
+  const canUnlinkPrimaryMediaFile = filePath => {
+    try {
+      if (!filePath || !isAbsolute(filePath) || !existsSync(filePath)) return false
+      if (lstatSync(filePath).isSymbolicLink()) return false
+      const rootReal = realpathSync(primaryMediaDir()).toLowerCase()
+      const targetReal = realpathSync(filePath).toLowerCase()
+      return targetReal.startsWith(`${rootReal}${process.platform === 'win32' ? '\\' : '/'}`)
+    } catch {
+      return false
+    }
   }
 
   const pruneDaily = () => {
@@ -1304,9 +1306,12 @@ export function createMediaStudio(deps = {}) {
         if (p) paths.add(p)
       }
       let unlinked = 0
+      let skippedFileDelete = false
       for (const p of paths) {
         hiddenPaths.add(resolve(p).toLowerCase())
-        if (patch.deleteFile === true && isOwnedMediaPath(p) && existsSync(p)) {
+        const allowUnlink = patch.deleteFile === true && canUnlinkPrimaryMediaFile(p)
+        if (patch.deleteFile === true && !allowUnlink && existsSync(p)) skippedFileDelete = true
+        if (allowUnlink) {
           try {
             unlinkSync(p)
             unlinked += 1
@@ -1318,7 +1323,12 @@ export function createMediaStudio(deps = {}) {
       jobs.delete(id)
       controllers.delete(id)
       persistState()
-      return { ok: true, deleted: id, unlinked }
+      return {
+        ok: true,
+        deleted: id,
+        unlinked,
+        ...(skippedFileDelete ? { skippedFileDelete: true, note: '仅移除媒体索引：位于主输出目录之外的文件不做物理删除' } : {}),
+      }
     }
 
     if (typeof patch.favorite === 'boolean') job.favorite = patch.favorite

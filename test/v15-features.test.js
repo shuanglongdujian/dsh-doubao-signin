@@ -750,9 +750,47 @@ test('回归修复: adapter 与网关 gpt-image 路由、/v1/hub/status v1.5.0�
   assert.equal(capturedBody?.messages?.length, 2)
   assert.equal(capturedBody.messages[0].content_block[0].block_type, 10052)
   const msg1Text = capturedBody.messages[1].content_block[0].content.text_block.text
-  assert.match(msg1Text, /已截断/)
-  assert.match(msg1Text, /镜头缓慢推近/)
-  assert.ok(msg1Text.length < 70_000, '第二条消息中的超长文本应被 applyPromptBudget 截断')
+  assert.ok(msg1Text.includes('镜头缓慢推近'), '默认预算下 10 万字 prompt 不应再被 32K 旧上限砍尾')
+  assert.ok(msg1Text.length > 90_000, '默认预算应容纳 10 万字符而不再误截断')
+
+  // 显式配置 promptMaxChars 时仍应按预算截断并保留结尾
+  capturedBody = null
+  const cappedEngine = createDoubaoEngine({
+    config: { ephemeral: false, directFirst: true, allowBridgeFallback: false, minIntervalMs: 0, promptMaxChars: 30_000 },
+    listAccounts: () => [],
+    cookieSource: async () => ({
+      header: 'sessionid=1; sessionid_ss=1; sid_tt=1; sid_guard=1; uid_tt=1; ttwid=1; odin_tt=1; passport_csrf_token=1; s_v_web_id=1',
+      source: 'test',
+      ready: true,
+    }),
+    uploadImage: async () => ({
+      uri: 'tos-cn-i-demo/first.png',
+      cdnUrl: 'https://cdn.example.com/first.png',
+      name: 'first.png',
+      format: 'png',
+      width: 512,
+      height: 512,
+    }),
+    log: () => {},
+    fetchImpl: async (_url, init) => {
+      capturedBody = JSON.parse(init.body)
+      return new Response('event: message\ndata: {"event_type":2003,"event_data":"{}"}\n\n', {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    },
+  })
+  await cappedEngine.chatOnce({
+    model: 'doubao-video',
+    skill: 'videoGen',
+    ephemeral: false,
+    messages: [{ role: 'user', content: '风吹麦浪'.repeat(25_000) + '\n镜头缓慢推近。' }],
+    referenceImages: [TINY_PNG_URI],
+  })
+  const cappedText = capturedBody.messages[1].content_block[0].content.text_block.text
+  assert.match(cappedText, /已截断/)
+  assert.match(cappedText, /镜头缓慢推近/)
+  assert.ok(cappedText.length < 40_000, '显式配置 promptMaxChars=30000 时应截断到预算附近')
 
   // 5. /ui XSS 转义 + 一键体检 + client/doubao-card.js 胶囊状态校验
   const uiHtml = renderHubDashboardHtml({ version: '1.5.0', port: 8793 })

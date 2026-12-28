@@ -175,7 +175,13 @@ test('stream：保留后续上游帧里的错误码，不回显内部响应内�
   ].join('\n'))
   await assert.rejects(
     () => collect(adapter.stream({ model: 'doubao', messages: [] })),
-    { code: 'DOUBAO_UPSTREAM_ERROR', message: '豆包上游返回错误码 710099999。' },
+    err => {
+      assert.equal(err.code, 'SERVER')
+      assert.equal(err.failure?.code, 'SERVER')
+      assert.equal(err.engineCode, 'DOUBAO_UPSTREAM_ERROR')
+      assert.equal(err.message, '豆包上游返回错误码 710099999。')
+      return true
+    },
   )
 })
 
@@ -267,7 +273,8 @@ test('circuit.open 保留风控冷却剩余秒数与恢复路径，不被通用 
   await assert.rejects(
     () => collect(adapter.stream({ model: 'doubao', messages: [{ role: 'user', content: '什么意思' }] })),
     error => {
-      assert.equal(error.code, 'DOUBAO_CIRCUIT_OPEN')
+      assert.equal(error.code, 'ACCOUNT_RATE_LIMIT')
+      assert.equal(error.engineCode, 'DOUBAO_CIRCUIT_OPEN')
       assert.match(error.message, /熔断冷却中/)
       assert.match(error.message, /解除风控冷却/)
       return true

@@ -272,15 +272,21 @@ window.__ModuleLoader__.load({
     }
     .dsm-doubao-signin-table{
       display:flex;flex-direction:column;margin:0;padding:0;list-style:none;
-      border:1px solid var(--dsw-alias-border-l2,#3a3d45);border-radius:12px;overflow:hidden;
+      border:1px solid var(--dsw-alias-border-l2,#3a3d45);border-radius:12px;overflow-x:auto;
       background:var(--dsw-alias-bg-layer-2,#232529);
     }
     .dsm-doubao-signin-table-row{
-      display:grid;grid-template-columns:minmax(0,1fr) 54px 62px 66px;align-items:center;gap:10px;
+      display:grid;grid-template-columns:minmax(0,1fr) 54px 62px 66px 72px;align-items:center;gap:10px;
       padding:9px 14px;margin:0;border-top:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.24));font-size:12px;
     }
-    .dsm-doubao-signin-table-row:first-child{
+    .dsm-doubao-signin-table-row-creative{
+      grid-template-columns:minmax(0,1fr) 64px 62px 72px;
+    }
+    .dsm-doubao-signin-table-head{
       border-top:0;background:rgba(127,127,127,.07);font-weight:600;color:var(--dsw-alias-label-secondary,#c6c9d0);
+    }
+    .dsm-doubao-signin-table-head .dsm-doubao-signin-table-name{
+      font-size:12px;font-weight:600;color:inherit;
     }
     .dsm-doubao-signin-table-name{
       display:flex;align-items:baseline;gap:8px;min-width:0;overflow:hidden;
@@ -415,6 +421,11 @@ window.__ModuleLoader__.load({
         'tasks.status.已领取': '已领取',
         'tasks.status.进行中': '进行中',
         'tasks.status.未开始': '未开始',
+        'tasks.status.done': '已完成',
+        'tasks.status.ready': '可领取',
+        'tasks.status.': '任务状态',
+        'source.': '凭据来源',
+        'doctor.status.': '体检状态',
         'group.credits': '账号额度',
         'group.studio': '今日消耗统计与近期作品',
         'group.creativeModels': '生图 / 生视频与扩展通道',
@@ -454,6 +465,7 @@ window.__ModuleLoader__.load({
         'action.resetCheckinRisk': '清除今日风控计数',
         'action.save': '保存设置',
         'action.saved': '已保存',
+        'hint.saveFailed': '保存失败，请重试（更改已保留）',
         'hint.saveUnsaved': '有未保存的更改',
         'hint.credits': '每 30 秒自动刷新；读取失败会明确提示，不会静默显示 0。',
         'hint.login': '换号时请用另一个账号扫码。重复扫描同一账号会更新登录状态，原备注和优先设置会保留。',
@@ -464,7 +476,8 @@ window.__ModuleLoader__.load({
         'gw.mcp': 'HTTP MCP 地址（Claude Code / Cursor）',
         'gw.dashboard': '独立 Web 控制台（免 DSH 扫码/签到/识图）',
         'gw.stdioMcp': '标准 stdio MCP 启动命令（Claude Code / Cursor）',
-        'gw.comfyui': 'ComfyUI 零依赖节点安装命令',
+        'gw.comfyui': 'ComfyUI 节点安装说明',
+        'gw.comfyuiValue': '见 docs/integrations.md（设置页网关地址可直接接入）',
         'gw.cli': '不依赖 DSH 独立启动命令',
         'gw.keyTip': 'API Key：默认回环免密（随便填即可）；支持 doubao-image / doubao-video / muse-* / gpt-image 及 15 个豆包对话模型。',
         'tasks.milestones': '累计额度里程碑',
@@ -500,7 +513,7 @@ window.__ModuleLoader__.load({
         'field.relaunchClient': '允许自动带端口重启豆包客户端',
         'field.relaunchClient.desc': '仅在桌面版启用调试兜底或执行桌面签到且端口未开时触发。',
         'field.gatewayEnabled': '随 DSH 启动本机反代网关',
-        'field.gatewayEnabled.desc': '本机监听 127.0.0.1（OpenAI /v1 与 Anthropic /v1/messages），独立启动可运行 npm run gateway。',
+        'field.gatewayEnabled.desc': '本机监听 127.0.0.1（OpenAI /v1 与 Anthropic /v1/messages），独立启动可运行 npx -y --package dsh-doubao-signin doubao-gateway。',
         'field.gatewayPort': '网关监听端口',
         'total': '剩余额度合计',
         'resetIn': '重置',
@@ -574,6 +587,11 @@ window.__ModuleLoader__.load({
         'tasks.status.已领取': 'Claimed',
         'tasks.status.进行中': 'In progress',
         'tasks.status.未开始': 'Not started',
+        'tasks.status.done': 'Done',
+        'tasks.status.ready': 'Ready to claim',
+        'tasks.status.': 'Task status',
+        'source.': 'Source',
+        'doctor.status.': 'Check status',
         'group.credits': 'Credit breakdown',
         'group.studio': 'Today’s Media Usage & Recent Jobs',
         'group.creativeModels': 'Creative & Optional Engines',
@@ -613,6 +631,7 @@ window.__ModuleLoader__.load({
         'action.resetCheckinRisk': 'Reset risk counter',
         'action.save': 'Save settings',
         'action.saved': 'Saved',
+        'hint.saveFailed': 'Save failed — please retry (changes kept)',
         'hint.saveUnsaved': 'Unsaved changes',
         'hint.credits': 'Auto-refreshes every 30s. Failed reads show unavailable instead of 0.',
         'hint.login': 'Scan with a different account to add it. Scanning the same account refreshes its session and keeps its name and priority.',
@@ -623,7 +642,8 @@ window.__ModuleLoader__.load({
         'gw.mcp': 'HTTP MCP Endpoint (Claude Code / Cursor)',
         'gw.dashboard': 'Standalone Web Dashboard (QR Login / Check-in / Vision)',
         'gw.stdioMcp': 'Standard stdio MCP Command (Claude Code / Cursor)',
-        'gw.comfyui': 'ComfyUI Zero-Dep Nodes Installer',
+        'gw.comfyui': 'ComfyUI Nodes Setup',
+        'gw.comfyuiValue': 'See docs/integrations.md (connect to gateway URL above)',
         'gw.cli': 'Standalone CLI command',
         'gw.keyTip': 'API Key: any placeholder on localhost; supports doubao-image, doubao-video, muse-*, gpt-image, and 15 Doubao models.',
         'tasks.milestones': 'Points Milestones',
@@ -659,7 +679,7 @@ window.__ModuleLoader__.load({
         'field.relaunchClient': 'Allow restarting Doubao with debug port',
         'field.relaunchClient.desc': 'Needed only when desktop CDP relay or check-in runs while port 9222 is closed.',
         'field.gatewayEnabled': 'Start local OpenAI/Anthropic gateway with DSH',
-        'field.gatewayEnabled.desc': 'Listens on 127.0.0.1 (/v1/chat/completions & /v1/messages); standalone: npm run gateway.',
+        'field.gatewayEnabled.desc': 'Listens on 127.0.0.1 (/v1/chat/completions & /v1/messages); standalone: npx -y --package dsh-doubao-signin doubao-gateway.',
         'field.gatewayPort': 'Gateway port',
         'total': 'Remaining credits',
         'resetIn': 'resets',
@@ -679,10 +699,31 @@ window.__ModuleLoader__.load({
     // === [client/src/settings-card.js] ===
     function Doubaocard(props) {
       const { t, settingsScope } = props
-      const snapshot = typeof settingsScope?.getSnapshot === 'function' ? settingsScope.getSnapshot() : undefined
+      const canSyncExternal = typeof react.useSyncExternalStore === 'function'
+      const subscribeConfig = react.useCallback(cb => {
+        if (typeof settingsScope?.subscribe !== 'function') return () => {}
+        return settingsScope.subscribe(cb)
+      }, [settingsScope])
+      const getConfigSnapshot = react.useCallback(() => (
+        typeof settingsScope?.getSnapshot === 'function' ? settingsScope.getSnapshot() : undefined
+      ), [settingsScope])
+      const externalSnapshot = canSyncExternal
+        ? react.useSyncExternalStore(subscribeConfig, getConfigSnapshot)
+        : undefined
+      const [fallbackSnapshot, setFallbackSnapshot] = react.useState(getConfigSnapshot)
+      react.useEffect(() => {
+        if (canSyncExternal || typeof settingsScope?.subscribe !== 'function') return undefined
+        const handle = () => setFallbackSnapshot(getConfigSnapshot())
+        handle()
+        const unsubscribe = settingsScope.subscribe(handle)
+        return () => { if (typeof unsubscribe === 'function') unsubscribe() }
+      }, [canSyncExternal, settingsScope, getConfigSnapshot])
+      const snapshot = externalSnapshot ?? fallbackSnapshot
       const config = snapshot?.value ?? {}
       const [draft, setDraft] = react.useState(null)
       const [savedAt, setSavedAt] = react.useState(0)
+      const [saveError, setSaveError] = react.useState('')
+      const [saving, setSaving] = react.useState(false)
       const [status, setStatus] = react.useState(null)
       const [statusError, setStatusError] = react.useState(false)
       const [pluginStatus, setPluginStatus] = react.useState(null)
@@ -1225,7 +1266,7 @@ window.__ModuleLoader__.load({
           quotaRequest.current?.abort()
           quotaRequest.current = null
         }
-      }, [refreshStatus, refreshPluginStatus, refreshMediaJobs, refreshCatalogModels, savedAt])
+      }, [refreshStatus, refreshPluginStatus, refreshMediaJobs, refreshCatalogModels])
 
       const fmtNumber = n => Number.isFinite(n) ? n.toLocaleString('zh-CN') : '—'
 
@@ -1712,24 +1753,59 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const save = () => {
-        if (draft === null || typeof settingsScope?.set !== 'function') return
-        for (const key of [
+      const save = async () => {
+        if (draft === null || saving) return
+        const canMutate = typeof settingsScope?.mutate === 'function'
+        const canSet = typeof settingsScope?.set === 'function'
+        if (!canMutate && !canSet) return
+        const whitelist = [
           'ephemeral', 'directFirst', 'allowBridgeFallback', 'relaunchClient',
           'autoCheckin', 'includeWorkModels', 'includeLocalModels', 'hiddenModels', 'openaiGatewayEnabled', 'openaiGatewayPort',
           'allowSpend', 'allowVideoSpend', 'notifyDesktop', 'minCreditsToKeep',
           'fallbackImageBaseUrl', 'fallbackImageModel', 'theme',
-        ]) {
-          if (draft[key] !== undefined && draft[key] !== config[key]) {
-            try {
-              settingsScope.set(key, draft[key])
-            } catch (error) {
-              console.error('[dsh-doubao-signin] failed to save', key, error)
-            }
+          'contextWindowPreset', 'contextWindowCustom', 'contextWindowAllowExceed',
+        ]
+        const entries = []
+        for (const key of whitelist) {
+          if (!Object.prototype.hasOwnProperty.call(draft, key)) continue
+          if (draft[key] === undefined || draft[key] === config[key]) continue
+          let next = draft[key]
+          if (key === 'openaiGatewayPort') {
+            const port = next === '' || next === null ? NaN : Number(next)
+            if (!Number.isInteger(port) || port <= 0 || port > 65535) continue
+            next = port
           }
+          entries.push([key, next])
         }
-        setDraft(null)
-        setSavedAt(Date.now())
+        if (entries.length === 0) {
+          setDraft(null)
+          setSaveError('')
+          return
+        }
+        setSaving(true)
+        setSaveError('')
+        try {
+          let ok = false
+          if (canMutate) {
+            const ops = entries.map(([key, value]) => ({ op: 'set', path: [key], value }))
+            ok = (await settingsScope.mutate(ops, snapshot?.revision)) !== false
+          } else {
+            const results = await Promise.all(entries.map(([key, next]) => settingsScope.set(key, next)))
+            ok = results.every(result => result !== false)
+          }
+          if (!ok) {
+            setSaveError(t('hint.saveFailed'))
+            return
+          }
+          setDraft(null)
+          setSavedAt(Date.now())
+          void refreshPluginStatus()
+        } catch (error) {
+          console.error('[dsh-doubao-signin] failed to save settings:', error)
+          setSaveError(`${t('hint.saveFailed')}${error?.message ? `：${error.message}` : ''}`)
+        } finally {
+          setSaving(false)
+        }
       }
 
       const group = (key, title, children, rightEl = null) => h('section', { key, className: 'dsm-doubao-signin-section' },
@@ -1912,10 +1988,13 @@ window.__ModuleLoader__.load({
             copyRow('openai', t('gw.openai'), openAiUrl),
             copyRow('anthropic', t('gw.anthropic'), anthropicUrl),
             copyRow('mcp', t('gw.mcp'), mcpUrl),
-            copyRow('stdio-mcp', t('gw.stdioMcp'), 'npm run mcp'),
-            copyRow('comfyui', t('gw.comfyui'), 'npm run install:comfyui'),
-            copyRow('cli', t('gw.cli'), 'npm run gateway')),
-          h('p', { key: 'gw-key', className: 'dsm-doubao-signin-hint' }, t('gw.keyTip')),
+            ...(pluginStatus?.gatewayKey ? [copyRow('gw-api-key', 'API Key', pluginStatus.gatewayKey)] : []),
+            copyRow('stdio-mcp', t('gw.stdioMcp'), 'npx -y --package dsh-doubao-signin doubao-muse-mcp'),
+            copyRow('comfyui', t('gw.comfyui'), t('gw.comfyuiValue')),
+            copyRow('cli', t('gw.cli'), 'npx -y --package dsh-doubao-signin doubao-gateway')),
+          h('p', { key: 'gw-key', className: 'dsm-doubao-signin-hint' }, pluginStatus?.gatewayKey
+            ? 'API Key：已自动启用本机密钥保护（请求头 Authorization: Bearer <API Key>，或 x-api-key），点上方「复制」填入外部客户端即可。'
+            : t('gw.keyTip')),
         ],
         h('span', {
           className: `dsm-doubao-signin-badge${gwListening ? ' dsm-doubao-signin-badge-ok' : ' dsm-doubao-signin-badge-mute'}`,
@@ -1940,7 +2019,7 @@ window.__ModuleLoader__.load({
                   className: 'dsm-doubao-signin-input',
                   type: 'number',
                   value: value.openaiGatewayPort ?? 8793,
-                  onChange: e => setField('openaiGatewayPort', Number(e.target.value)),
+                  onChange: e => setField('openaiGatewayPort', e.target.value === '' ? '' : Number(e.target.value)),
                 }))),
             h('div', { key: 'f-mincredits', className: 'dsm-doubao-signin-field' },
               h('label', { className: 'dsm-doubao-signin-field-label' }, t('field.minCredits')),
@@ -2457,7 +2536,7 @@ window.__ModuleLoader__.load({
         'g-creative',
         t('group.creativeModels'),
         h('div', { key: 'creative-table', className: 'dsm-doubao-signin-table' },
-          ...CREATIVE_CATALOG.map(m => h('div', { key: 'crow-' + m.id, className: 'dsm-doubao-signin-table-row' },
+          ...CREATIVE_CATALOG.map(m => h('div', { key: 'crow-' + m.id, className: 'dsm-doubao-signin-table-row dsm-doubao-signin-table-row-creative' },
             h('span', { className: 'dsm-doubao-signin-table-name', title: m.desc },
               m.name, h('span', { className: 'dsm-doubao-signin-table-name-id' }, m.id)),
             h('span', { className: 'dsm-doubao-signin-table-meta' }, m.mode),
@@ -2473,7 +2552,7 @@ window.__ModuleLoader__.load({
           const items = []
           items.push(h('p', { key: 'catalog-show-hint', className: 'dsm-doubao-signin-hint' }, t('catalog.show.hint')))
           items.push(h('div', { key: 'catalog-table', className: 'dsm-doubao-signin-table' },
-            h('div', { key: 'th', className: 'dsm-doubao-signin-table-row' },
+            h('div', { key: 'th', className: 'dsm-doubao-signin-table-row dsm-doubao-signin-table-head' },
               h('span', { key: 'n', className: 'dsm-doubao-signin-table-name' }, t('catalog.col.name')),
               h('span', { key: 'm', className: 'dsm-doubao-signin-table-meta' }, t('catalog.col.mode')),
               h('span', { key: 'c', className: 'dsm-doubao-signin-table-meta' }, t('catalog.col.ctx')),
@@ -2778,9 +2857,11 @@ window.__ModuleLoader__.load({
 
       const showSaveBar = settingsScope !== undefined && (tab === 'gateway' || dirty)
       const saveBar = !showSaveBar ? null : h('div', { key: 'savebar', className: 'dsm-doubao-signin-bar' },
-        h('span', { className: 'dsm-doubao-signin-bar-status' }, dirty ? t('hint.saveUnsaved') : ''),
+        saveError
+          ? h('span', { key: 'save-error', className: 'dsm-doubao-signin-bar-status dsm-doubao-signin-error' }, saveError)
+          : h('span', { className: 'dsm-doubao-signin-bar-status' }, dirty ? t('hint.saveUnsaved') : ''),
         h('div', { className: 'dsm-doubao-signin-bar-actions' },
-          button('save', savedAt > 0 && !dirty ? t('action.saved') : t('action.save'), save, 'primary', !dirty)))
+          button('save', saving ? t('action.checking') : (savedAt > 0 && !dirty ? t('action.saved') : t('action.save')), save, 'primary', !dirty || saving)))
 
       return h('div', { className: 'dsm-doubao-signin-card', ...(activeTheme !== 'auto' ? { 'data-theme': activeTheme } : {}) },
         header,
@@ -3127,7 +3208,7 @@ window.__ModuleLoader__.load({
 
       if (!snap.loaded || (!snap.quotaOk && !snap.museUsable && !snap.checkinState)) return null
 
-      const canSign = snap.checkinState === 'claimable' || snap.checkinState === 'available'
+      const canSign = snap.checkinState === 'can_sign' || snap.checkinState === 'claimable' || snap.checkinState === 'available'
       const signed = ['already', 'already_signed', 'signed', 'claimed'].includes(snap.checkinState)
       const dotCls = snap.busy
         ? 'is-pending'
@@ -3201,6 +3282,7 @@ window.__ModuleLoader__.load({
         const t = ctx.locale.bind(LOCALE_NAMESPACE)
         let settingsScope
         let liveDisposers = []
+        let boundScope
 
         const registerMediaUi = () => {
           for (const key of MEDIA_TOOLS) {
@@ -3268,8 +3350,10 @@ window.__ModuleLoader__.load({
         }
 
         const rebind = () => {
+          if (liveDisposers.length > 0 && boundScope === settingsScope) return
           for (const dispose of liveDisposers) try { dispose() } catch {}
           liveDisposers = registerSlots()
+          boundScope = settingsScope
         }
 
         const bindForms = (forms) => {
@@ -3286,6 +3370,7 @@ window.__ModuleLoader__.load({
             return () => {
               for (const dispose of liveDisposers) try { dispose() } catch {}
               liveDisposers = []
+              boundScope = undefined
             }
           }), 'dsh-doubao-signin: settings namespace binding')
           rebind()

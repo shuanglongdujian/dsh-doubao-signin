@@ -309,9 +309,20 @@ export async function runToolLocalResponder(opts) {
   let seq = 0
   let postPolls = 0
 
+  const sleepInterruptible = ms => new Promise(resolve => {
+    if (signal?.aborted) return resolve()
+    const timer = setTimeout(done, ms)
+    function done() {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', done)
+      resolve()
+    }
+    signal?.addEventListener('abort', done, { once: true })
+  })
+
   while (!signal?.aborted) {
     if (isStreamDone?.()) {
-      if (seq === 0 || postPolls >= maxPostStreamPolls) break
+      if (postPolls >= maxPostStreamPolls) break
       postPolls += 1
     }
 
@@ -404,7 +415,7 @@ export async function runToolLocalResponder(opts) {
       continue
     }
 
-    await new Promise(resolve => setTimeout(resolve, pollIntervalMs))
+    await sleepInterruptible(pollIntervalMs)
   }
 
   return { calls, localRejected }

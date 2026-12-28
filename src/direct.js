@@ -38,6 +38,18 @@ export const CHAT_AID = '497858'
 /** 默认对齐当前桌面端版本。 */
 export const DEFAULT_PC_VERSION = '2.38.16'
 
+function buildTimeoutSignal(parentSignal, timeoutMs) {
+  const ms = Number(timeoutMs)
+  if (!Number.isFinite(ms) || ms <= 0) return parentSignal
+  const timeoutSig = AbortSignal.timeout(ms)
+  if (!parentSignal) return timeoutSig
+  try {
+    return AbortSignal.any([parentSignal, timeoutSig])
+  } catch {
+    return parentSignal
+  }
+}
+
 /** 必需的会话 cookie（缺任何一个都不能直连）。 */
 export const REQUIRED_COOKIE_NAMES = [
   'sessionid',
@@ -183,7 +195,9 @@ function hasContentPayload(text) {
  */
 export async function directChatStream(opts) {
   installSystemCaCertificates()
-  const { body, path = CHAT_PATH, identity, getCookie, signal, env = process.env, fetchImpl = fetch } = opts
+  const { body, path = CHAT_PATH, identity, getCookie, env = process.env, fetchImpl = fetch } = opts
+  const timeoutMs = opts.timeoutMs ?? opts.config?.timeoutMs
+  const signal = buildTimeoutSignal(opts.signal, timeoutMs)
   const cookie = await getCookie()
   const ready = cookieReadiness(cookie)
   if (!ready.ok) {
@@ -209,6 +223,18 @@ export async function directChatStream(opts) {
     })
   } catch (error) {
     const detail = error?.cause?.code || error?.cause?.message
+    if (opts.signal?.aborted) {
+      const abortErr = new Error(opts.signal.reason?.message || error?.message || '已取消')
+      abortErr.name = 'AbortError'
+      abortErr.code = 'ABORTED'
+      throw abortErr
+    }
+    if (signal?.aborted) {
+      const timeoutErr = new Error(error?.message || '直连请求超时')
+      timeoutErr.name = 'TimeoutError'
+      timeoutErr.code = 'ETIMEDOUT'
+      throw timeoutErr
+    }
     return { ok: false, kind: 'http', message: `直连请求失败: ${error.message}${detail ? ` (${detail})` : ''}` }
   }
 
@@ -271,6 +297,18 @@ export async function directChatStream(opts) {
     }
   } catch (error) {
     await reader.cancel().catch(() => {})
+    if (opts.signal?.aborted) {
+      const abortErr = new Error(opts.signal.reason?.message || error?.message || '已取消')
+      abortErr.name = 'AbortError'
+      abortErr.code = 'ABORTED'
+      throw abortErr
+    }
+    if (signal?.aborted) {
+      const timeoutErr = new Error(error?.message || '直连流读取超时')
+      timeoutErr.name = 'TimeoutError'
+      timeoutErr.code = 'ETIMEDOUT'
+      throw timeoutErr
+    }
     return { ok: false, kind: 'http', message: `直连流读取失败: ${error.message}` }
   }
 
@@ -280,6 +318,7 @@ export async function directChatStream(opts) {
   }
 
   async function* liveStream() {
+    let completed = eof
     try {
       for (const c of buffered) yield c
       if (eof) return
@@ -291,7 +330,9 @@ export async function directChatStream(opts) {
       }
       const tail = decoder.decode()
       if (tail) yield tail
+      completed = true
     } finally {
+      if (!completed) await reader.cancel().catch(() => {})
       reader.releaseLock?.()
     }
   }
@@ -323,7 +364,8 @@ export async function directChat(opts) {
  */
 export async function directPostJson(opts) {
   installSystemCaCertificates()
-  const { path, body, identity, getCookie, signal, env = process.env, fetchImpl = fetch } = opts
+  const { path, body, identity, getCookie, env = process.env, fetchImpl = fetch } = opts
+  const signal = buildTimeoutSignal(opts.signal, opts.timeoutMs ?? opts.config?.timeoutMs)
   const cookie = await getCookie()
   const ready = cookieReadiness(cookie)
   if (!ready.ok) {
@@ -347,6 +389,18 @@ export async function directPostJson(opts) {
     })
   } catch (error) {
     const detail = error?.cause?.code || error?.cause?.message
+    if (opts.signal?.aborted) {
+      const abortErr = new Error(opts.signal.reason?.message || error?.message || '已取消')
+      abortErr.name = 'AbortError'
+      abortErr.code = 'ABORTED'
+      throw abortErr
+    }
+    if (signal?.aborted) {
+      const timeoutErr = new Error(error?.message || '直连 JSON 请求超时')
+      timeoutErr.name = 'TimeoutError'
+      timeoutErr.code = 'ETIMEDOUT'
+      throw timeoutErr
+    }
     return { ok: false, kind: 'http', message: `直连 JSON 请求失败: ${error.message}${detail ? ` (${detail})` : ''}` }
   }
   if (!res.ok) {

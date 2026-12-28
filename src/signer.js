@@ -18,6 +18,35 @@ import { DEFAULT_PC_VERSION } from './direct.js'
 /** 绑定到页面的流式通道名。 */
 const STREAM_BINDING = '__dshDoubaoStream'
 
+function makeAbortError(message = '已取消') {
+  const err = new Error(message)
+  err.name = 'AbortError'
+  err.code = 'ABORTED'
+  return err
+}
+
+function withSignalRace(promise, signal, onAbort) {
+  if (!signal) return promise
+  if (signal.aborted) {
+    onAbort?.()
+    return Promise.reject(makeAbortError())
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => cleanup(() => reject(makeAbortError('操作超时'))), 0)
+    clearTimeout(timer)
+    const handler = () => cleanup(() => { onAbort?.(); reject(makeAbortError()) })
+    const cleanup = cb => {
+      signal.removeEventListener('abort', handler)
+      cb()
+    }
+    signal.addEventListener('abort', handler, { once: true })
+    Promise.resolve(promise).then(
+      value => { signal.removeEventListener('abort', handler); resolve(value) },
+      error => { signal.removeEventListener('abort', handler); reject(error) },
+    )
+  })
+}
+
 /** 默认 UA，与客户端内置 Chromium 对齐。 */
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.7727.149 Safari/537.36'
@@ -266,8 +295,28 @@ export class ClientSigner {
    * @returns {Promise<string>} `k=v; k2=v2` 形式的 Cookie。
    */
   async cookieHeader() {
-    const raw = await this.conn.evaluate('document.cookie')
-    return String(raw ?? '')
+    if (!this.conn) await this.connect()
+    let pairs = []
+    try {
+      await this.conn.call('Network.enable').catch(() => {})
+      const res = await this.conn.call('Network.getCookies', { urls: ['https://www.doubao.com/'] })
+      if (Array.isArray(res?.cookies)) {
+        pairs = res.cookies.filter(c => c?.name && c?.value).map(c => `${c.name}=${c.value}`)
+      }
+    } catch (error) {
+      this.log?.(`Network.getCookies 失败: ${error.message}`)
+    }
+    let header = pairs.join('; ')
+    if (!/(?:^|;\s*)sessionid=[^;\s]+/.test(header)) {
+      // 仅回退补齐，绝不拿不含 sessionid 的残缺结果返回
+      const domRaw = await this.conn.evaluate('document.cookie').catch(() => '')
+      const dom = String(domRaw ?? '').trim()
+      if (dom) header = header ? `${header}; ${dom}` : dom
+    }
+    if (!/(?:^|;\s*)sessionid=[^;\s]+/.test(header)) {
+      throw new Error('未能从客户端读取到有效 sessionid（HttpOnly Cookie），已拒绝返回残缺凭据')
+    }
+    return header
   }
 
   /**
@@ -341,6 +390,7 @@ export class ClientSigner {
       const ac = new AbortController();
       window.__dshDoubaoAbort = window.__dshDoubaoAbort || {};
       window.__dshDoubaoAbort[sid] = () => ac.abort();
+      const __timer = setTimeout(() => ac.abort(), ${JSON.stringify(timeoutMs)});
       try {
         const res = await fetch(${JSON.stringify(url)}, {
           method: 'POST',
@@ -373,8 +423,9 @@ export class ClientSigner {
         if (tail) push({ type: 'chunk', data: tail });
         push({ type: 'done' });
       } catch (e) {
-        push({ type: 'error', message: ac.signal.aborted ? '调用方取消' : ('客户端页面 fetch 失败: ' + String((e && e.message) || e)) });
+        push({ type: 'error', message: ac.signal.aborted ? '调用方取消或请求超时' : ('客户端页面 fetch 失败: ' + String((e && e.message) || e)) });
       } finally {
+        clearTimeout(__timer);
         if (window.__dshDoubaoAbort) delete window.__dshDoubaoAbort[sid];
       }
     })()`
@@ -384,7 +435,9 @@ export class ClientSigner {
       pushEvent({ type: 'error', message: error.message })
     })
 
+    const conn = this.conn
     async function* iterate() {
+      let completed = false
       try {
         while (true) {
           if (queue.length === 0) {
@@ -400,6 +453,7 @@ export class ClientSigner {
               throw new Error(ev.message || '客户端页面流式请求失败')
             } else if (ev.type === 'done') {
               finished = true
+              completed = true
               return
             }
           }
@@ -408,6 +462,9 @@ export class ClientSigner {
         finished = true
         unsubscribe()
         signal?.removeEventListener('abort', onAbort)
+        if (!completed) {
+          await conn?.evaluate(`window.__dshDoubaoAbort && window.__dshDoubaoAbort[${JSON.stringify(streamId)}] && window.__dshDoubaoAbort[${JSON.stringify(streamId)}]()`).catch(() => {})
+        }
         void evalPromise
       }
     }
@@ -440,25 +497,49 @@ export class ClientSigner {
    * @returns {Promise<object|null>} 解析后的 JSON。
    */
   async postJson(path, body, opts = {}) {
-    if (!this.conn) await this.connect()
-    await waitForPageReady(this.conn)
-    const pageParams = await waitForPageParams(this.conn)
+    const signal = opts.signal
+    const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : 15_000
+    const deadline = Date.now() + timeoutMs
+    const remaining = () => Math.max(1, deadline - Date.now())
+    const abortPage = sid => {
+      this.conn?.evaluate(`window.__dshDoubaoAbort && window.__dshDoubaoAbort[${JSON.stringify(sid)}] && window.__dshDoubaoAbort[${JSON.stringify(sid)}]()`).catch(() => {})
+    }
+    const sid = globalThis.crypto.randomUUID()
+    if (!this.conn) await withSignalRace(this.connect(), signal, () => this.close())
+    await withSignalRace(waitForPageReady(this.conn, Math.min(remaining(), 25_000)), signal)
+    const pageParams = await withSignalRace(waitForPageParams(this.conn, Math.min(remaining(), 10_000)), signal)
     const identity = getIdentitySafe().identity
     const url = buildPageUrl(path, identity, pageParams)
     const headers = { 'content-type': 'application/json', accept: 'application/json', ...(opts.headers ?? {}) }
     const expr = `(async () => {
-      const res = await fetch(${JSON.stringify(url)}, {
-        method: 'POST',
-        headers: ${JSON.stringify(headers)},
-        body: ${JSON.stringify(JSON.stringify(body))},
-      });
-      const text = await res.text();
-      return JSON.stringify({ ok: res.ok, status: res.status, text });
+      const ac = new AbortController();
+      const sid = ${JSON.stringify(sid)};
+      window.__dshDoubaoAbort = window.__dshDoubaoAbort || {};
+      window.__dshDoubaoAbort[sid] = () => ac.abort();
+      const timer = setTimeout(() => ac.abort(), ${JSON.stringify(remaining())});
+      try {
+        const res = await fetch(${JSON.stringify(url)}, {
+          method: 'POST',
+          headers: ${JSON.stringify(headers)},
+          body: ${JSON.stringify(JSON.stringify(body))},
+          signal: ac.signal,
+        });
+        const text = await res.text();
+        return JSON.stringify({ ok: res.ok, status: res.status, text });
+      } finally {
+        clearTimeout(timer);
+        if (window.__dshDoubaoAbort) delete window.__dshDoubaoAbort[sid];
+      }
     })()`
-    const raw = await this.conn.evaluateAsync(expr, 15_000)
-    const parsed = JSON.parse(raw)
-    if (!parsed.ok) throw new Error(`页面请求 ${path} HTTP ${parsed.status}: ${String(parsed.text).slice(0, 200)}`)
-    return JSON.parse(parsed.text)
+    try {
+      const raw = await withSignalRace(this.conn.evaluateAsync(expr, remaining()), signal, () => abortPage(sid))
+      if (signal?.aborted) throw makeAbortError()
+      const parsed = JSON.parse(raw)
+      if (!parsed.ok) throw new Error(`页面请求 ${path} HTTP ${parsed.status}: ${String(parsed.text).slice(0, 200)}`)
+      return JSON.parse(parsed.text)
+    } finally {
+      if (signal?.aborted) abortPage(sid)
+    }
   }
 
   /**

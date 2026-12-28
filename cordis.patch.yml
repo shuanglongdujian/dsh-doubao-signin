@@ -14,6 +14,8 @@
         includeLocalModels: false
         # 默认开启无痕模式：对话面走官方 memory_type=2，工作模型完结自动删会话，账号不留对话记录。
         ephemeral: true
-        # 开启本机 OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) 反代网关，供外部软件直接调用。
-        openaiGatewayEnabled: true
+        # 自动签到默认关闭，用户需要时在设置页开启（与 DEFAULTS.autoCheckin 保持一致）。
+        autoCheckin: false
+        # 本机 OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) 反代网关默认关闭，按需开启（与 DEFAULTS.openaiGatewayEnabled 保持一致）。
+        openaiGatewayEnabled: false
         openaiGatewayPort: 8793

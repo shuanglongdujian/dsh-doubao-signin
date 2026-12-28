@@ -499,12 +499,21 @@ async function withProxyFallback(targetUrl, explicitProxy, timeoutMs, fn) {
   }
 }
 
-function decompressBody(buf, encoding) {
+function decompressBody(buf, encoding, maxBytes = 64 * 1024 * 1024) {
   const enc = String(encoding ?? '').trim().toLowerCase()
   if (!buf.length || !enc || enc === 'identity') return buf
-  if (enc === 'gzip' || enc === 'x-gzip') return gunzipSync(buf)
-  if (enc === 'deflate') return inflateSync(buf)
-  if (enc === 'br') return brotliDecompressSync(buf)
+  // 使用调用方声明的响应体积上限作为解压后最大字节数（不超过 64 MiB），拦截高压缩比解压炸弹
+  const maxOutputLength = Math.min(64 * 1024 * 1024, Math.max(1, Number(maxBytes) || 64 * 1024 * 1024))
+  try {
+    if (enc === 'gzip' || enc === 'x-gzip') return gunzipSync(buf, { maxOutputLength })
+    if (enc === 'deflate') return inflateSync(buf, { maxOutputLength })
+    if (enc === 'br') return brotliDecompressSync(buf, { maxOutputLength })
+  } catch (err) {
+    if (err?.code === 'ERR_BUFFER_TOO_LARGE' || err instanceof RangeError) {
+      throw new Error(`响应解压后体积超过上限 ${maxOutputLength} 字节，已拦截解压炸弹（${enc}）`)
+    }
+    throw err
+  }
   return buf
 }
 
@@ -600,7 +609,7 @@ export async function museRequest(targetUrl, opts = {}) {
         cleanup()
         try {
           const raw = Buffer.concat(chunks, total)
-          const buf = decompressBody(raw, res.headers['content-encoding'])
+          const buf = decompressBody(raw, res.headers['content-encoding'], opts.maxDecompressedBytes ?? maxBytes)
           const setCookies = normalizeSetCookiesHeader(res.headers['set-cookie'])
           const headerGet = name => {
             const val = res.headers[String(name).toLowerCase()]

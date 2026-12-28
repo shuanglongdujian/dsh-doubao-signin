@@ -171,6 +171,7 @@ async function main() {
   if (upd.status !== 200) throw new Error(`ref 更新失败 ${upd.status}: ${JSON.stringify(upd.json)}`)
 
   if (argv.has('--prune-old')) {
+    console.warn('⚠️⚠️ 危险操作：--prune-old 将删除历史 Release 和 Tag，老用户锁定的 commit 链接会失效！请确认你真的需要这么做。')
     await pruneOldReleasesAndTags()
   }
 
@@ -220,33 +221,54 @@ async function main() {
       ? spawnSync('cmd.exe', ['/d', '/s', '/c', 'npm pack --silent'], { cwd: ROOT, encoding: 'utf8' })
       : spawnSync('npm', ['pack', '--silent'], { cwd: ROOT, encoding: 'utf8' })
     const packedName = (packRes.stdout ?? '').trim().split(/\r?\n/).pop()
-    if (packRes.status === 0 && packedName && fs.existsSync(path.join(ROOT, packedName))) {
-      const tgzPath = path.join(ROOT, packedName)
+    if (packRes.status !== 0 || !packedName || !fs.existsSync(path.join(ROOT, packedName))) {
+      throw new Error(`npm pack 失败，终止发布（未上传离线包）: ${packRes.stderr || packRes.stdout}`)
+    }
+    const tgzPath = path.join(ROOT, packedName)
+    try {
       const tgzBytes = fs.readFileSync(tgzPath)
+      const uploaded = []
+      try {
+        // 先传临时文件名，全部上传成功后再替换旧附件并改名，避免失败时 Release 丢失安装包。
+        const stamp = Date.now()
+        for (const [i, assetName] of [packedName, `${pkg.name}.tgz`].entries()) {
+          const tempName = `${assetName}.uploading-${stamp}-${i}`
+          const up = await fetch(`https://uploads.github.com/repos/${OWNER}/${REPO}/releases/${releaseId}/assets?name=${encodeURIComponent(tempName)}`, {
+            method: 'POST',
+            headers: {
+              Authorization: 'Bearer ' + t,
+              'User-Agent': 'dsh-publish',
+              'Content-Type': 'application/gzip',
+              'Content-Length': String(tgzBytes.length),
+            },
+            body: tgzBytes,
+          })
+          if (up.status !== 201) {
+            throw new Error(`上传 Release 附件 ${assetName} 失败，HTTP ${up.status}`)
+          }
+          const body = await up.json()
+          uploaded.push({ id: body.id, assetName })
+        }
+      } catch (err) {
+        // 清理残留临时附件
+        const listRes = await gh('GET', `/repos/${OWNER}/${REPO}/releases/${releaseId}/assets`).catch(() => ({ json: [] }))
+        for (const a of Array.isArray(listRes.json) ? listRes.json : []) {
+          if (String(a.name).includes('.uploading-')) await gh('DELETE', `/repos/${OWNER}/${REPO}/releases/assets/${a.id}`).catch(() => {})
+        }
+        throw err
+      }
       const existingAssets = await gh('GET', `/repos/${OWNER}/${REPO}/releases/${releaseId}/assets`)
       const assetList = Array.isArray(existingAssets.json) ? existingAssets.json : []
-      for (const assetName of [packedName, `${pkg.name}.tgz`]) {
-        const dup = assetList.find(a => a.name === assetName)
-        if (dup) await gh('DELETE', `/repos/${OWNER}/${REPO}/releases/assets/${dup.id}`)
-        const up = await fetch(`https://uploads.github.com/repos/${OWNER}/${REPO}/releases/${releaseId}/assets?name=${encodeURIComponent(assetName)}`, {
-          method: 'POST',
-          headers: {
-            Authorization: 'Bearer ' + t,
-            'User-Agent': 'dsh-publish',
-            'Content-Type': 'application/gzip',
-            'Content-Length': String(tgzBytes.length),
-          },
-          body: tgzBytes,
-        })
-        if (up.status !== 201) {
-          console.warn(`⚠️ 上传 Release 附件 ${assetName} 返回 ${up.status}`)
-        } else {
-          console.log(`📦 已上传离线安装包附件: ${assetName} (${(tgzBytes.length / 1024).toFixed(1)} KB)`)
+      for (const item of uploaded) {
+        for (const dup of assetList.filter(a => a.name === item.assetName)) {
+          await gh('DELETE', `/repos/${OWNER}/${REPO}/releases/assets/${dup.id}`)
         }
+        const renamed = await gh('PATCH', `/repos/${OWNER}/${REPO}/releases/assets/${item.id}`, { name: item.assetName })
+        if (renamed.status !== 200) throw new Error(`重命名附件为 ${item.assetName} 失败: HTTP ${renamed.status}`)
+        console.log(`📦 已上传离线安装包附件: ${item.assetName} (${(tgzBytes.length / 1024).toFixed(1)} KB)`)
       }
-      fs.unlinkSync(tgzPath)
-    } else {
-      console.warn(`⚠️ npm pack 失败，未上传离线 .tgz 附件: ${packRes.stderr || packRes.stdout}`)
+    } finally {
+      fs.rmSync(tgzPath, { force: true })
     }
   }
 
@@ -254,7 +276,7 @@ async function main() {
   console.log('  仓库:        https://github.com/' + OWNER + '/' + REPO)
   console.log('  插件提交:    ' + commit1)
   console.log('  索引提交:    ' + commit2)
-  console.log('  一键安装:    克隆后运行 node scripts/install-dsh.mjs（自动写入 dsh.profile.bundles）')
+  console.log('  推荐安装:    DSH 设置页插件管理器搜索安装，或下载离线 .tgz 后用官方插件管理器/安装脚本安装')
 }
 
 main().catch(e => { console.error('❌', e.message); process.exit(1) })

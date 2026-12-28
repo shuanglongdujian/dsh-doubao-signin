@@ -1,9 +1,30 @@
 function Doubaocard(props) {
   const { t, settingsScope } = props
-  const snapshot = typeof settingsScope?.getSnapshot === 'function' ? settingsScope.getSnapshot() : undefined
+  const canSyncExternal = typeof react.useSyncExternalStore === 'function'
+  const subscribeConfig = react.useCallback(cb => {
+    if (typeof settingsScope?.subscribe !== 'function') return () => {}
+    return settingsScope.subscribe(cb)
+  }, [settingsScope])
+  const getConfigSnapshot = react.useCallback(() => (
+    typeof settingsScope?.getSnapshot === 'function' ? settingsScope.getSnapshot() : undefined
+  ), [settingsScope])
+  const externalSnapshot = canSyncExternal
+    ? react.useSyncExternalStore(subscribeConfig, getConfigSnapshot)
+    : undefined
+  const [fallbackSnapshot, setFallbackSnapshot] = react.useState(getConfigSnapshot)
+  react.useEffect(() => {
+    if (canSyncExternal || typeof settingsScope?.subscribe !== 'function') return undefined
+    const handle = () => setFallbackSnapshot(getConfigSnapshot())
+    handle()
+    const unsubscribe = settingsScope.subscribe(handle)
+    return () => { if (typeof unsubscribe === 'function') unsubscribe() }
+  }, [canSyncExternal, settingsScope, getConfigSnapshot])
+  const snapshot = externalSnapshot ?? fallbackSnapshot
   const config = snapshot?.value ?? {}
   const [draft, setDraft] = react.useState(null)
   const [savedAt, setSavedAt] = react.useState(0)
+  const [saveError, setSaveError] = react.useState('')
+  const [saving, setSaving] = react.useState(false)
   const [status, setStatus] = react.useState(null)
   const [statusError, setStatusError] = react.useState(false)
   const [pluginStatus, setPluginStatus] = react.useState(null)
@@ -546,7 +567,7 @@ function Doubaocard(props) {
       quotaRequest.current?.abort()
       quotaRequest.current = null
     }
-  }, [refreshStatus, refreshPluginStatus, refreshMediaJobs, refreshCatalogModels, savedAt])
+  }, [refreshStatus, refreshPluginStatus, refreshMediaJobs, refreshCatalogModels])
 
   const fmtNumber = n => Number.isFinite(n) ? n.toLocaleString('zh-CN') : '—'
 
@@ -1033,24 +1054,59 @@ function Doubaocard(props) {
     }
   }
 
-  const save = () => {
-    if (draft === null || typeof settingsScope?.set !== 'function') return
-    for (const key of [
+  const save = async () => {
+    if (draft === null || saving) return
+    const canMutate = typeof settingsScope?.mutate === 'function'
+    const canSet = typeof settingsScope?.set === 'function'
+    if (!canMutate && !canSet) return
+    const whitelist = [
       'ephemeral', 'directFirst', 'allowBridgeFallback', 'relaunchClient',
       'autoCheckin', 'includeWorkModels', 'includeLocalModels', 'hiddenModels', 'openaiGatewayEnabled', 'openaiGatewayPort',
       'allowSpend', 'allowVideoSpend', 'notifyDesktop', 'minCreditsToKeep',
       'fallbackImageBaseUrl', 'fallbackImageModel', 'theme',
-    ]) {
-      if (draft[key] !== undefined && draft[key] !== config[key]) {
-        try {
-          settingsScope.set(key, draft[key])
-        } catch (error) {
-          console.error('[dsh-doubao-signin] failed to save', key, error)
-        }
+      'contextWindowPreset', 'contextWindowCustom', 'contextWindowAllowExceed',
+    ]
+    const entries = []
+    for (const key of whitelist) {
+      if (!Object.prototype.hasOwnProperty.call(draft, key)) continue
+      if (draft[key] === undefined || draft[key] === config[key]) continue
+      let next = draft[key]
+      if (key === 'openaiGatewayPort') {
+        const port = next === '' || next === null ? NaN : Number(next)
+        if (!Number.isInteger(port) || port <= 0 || port > 65535) continue
+        next = port
       }
+      entries.push([key, next])
     }
-    setDraft(null)
-    setSavedAt(Date.now())
+    if (entries.length === 0) {
+      setDraft(null)
+      setSaveError('')
+      return
+    }
+    setSaving(true)
+    setSaveError('')
+    try {
+      let ok = false
+      if (canMutate) {
+        const ops = entries.map(([key, value]) => ({ op: 'set', path: [key], value }))
+        ok = (await settingsScope.mutate(ops, snapshot?.revision)) !== false
+      } else {
+        const results = await Promise.all(entries.map(([key, next]) => settingsScope.set(key, next)))
+        ok = results.every(result => result !== false)
+      }
+      if (!ok) {
+        setSaveError(t('hint.saveFailed'))
+        return
+      }
+      setDraft(null)
+      setSavedAt(Date.now())
+      void refreshPluginStatus()
+    } catch (error) {
+      console.error('[dsh-doubao-signin] failed to save settings:', error)
+      setSaveError(`${t('hint.saveFailed')}${error?.message ? `：${error.message}` : ''}`)
+    } finally {
+      setSaving(false)
+    }
   }
 
   const group = (key, title, children, rightEl = null) => h('section', { key, className: 'dsm-doubao-signin-section' },
@@ -1233,10 +1289,13 @@ function Doubaocard(props) {
         copyRow('openai', t('gw.openai'), openAiUrl),
         copyRow('anthropic', t('gw.anthropic'), anthropicUrl),
         copyRow('mcp', t('gw.mcp'), mcpUrl),
-        copyRow('stdio-mcp', t('gw.stdioMcp'), 'npm run mcp'),
-        copyRow('comfyui', t('gw.comfyui'), 'npm run install:comfyui'),
-        copyRow('cli', t('gw.cli'), 'npm run gateway')),
-      h('p', { key: 'gw-key', className: 'dsm-doubao-signin-hint' }, t('gw.keyTip')),
+        ...(pluginStatus?.gatewayKey ? [copyRow('gw-api-key', 'API Key', pluginStatus.gatewayKey)] : []),
+        copyRow('stdio-mcp', t('gw.stdioMcp'), 'npx -y --package dsh-doubao-signin doubao-muse-mcp'),
+        copyRow('comfyui', t('gw.comfyui'), t('gw.comfyuiValue')),
+        copyRow('cli', t('gw.cli'), 'npx -y --package dsh-doubao-signin doubao-gateway')),
+      h('p', { key: 'gw-key', className: 'dsm-doubao-signin-hint' }, pluginStatus?.gatewayKey
+        ? 'API Key：已自动启用本机密钥保护（请求头 Authorization: Bearer <API Key>，或 x-api-key），点上方「复制」填入外部客户端即可。'
+        : t('gw.keyTip')),
     ],
     h('span', {
       className: `dsm-doubao-signin-badge${gwListening ? ' dsm-doubao-signin-badge-ok' : ' dsm-doubao-signin-badge-mute'}`,
@@ -1261,7 +1320,7 @@ function Doubaocard(props) {
               className: 'dsm-doubao-signin-input',
               type: 'number',
               value: value.openaiGatewayPort ?? 8793,
-              onChange: e => setField('openaiGatewayPort', Number(e.target.value)),
+              onChange: e => setField('openaiGatewayPort', e.target.value === '' ? '' : Number(e.target.value)),
             }))),
         h('div', { key: 'f-mincredits', className: 'dsm-doubao-signin-field' },
           h('label', { className: 'dsm-doubao-signin-field-label' }, t('field.minCredits')),
@@ -1778,7 +1837,7 @@ function Doubaocard(props) {
     'g-creative',
     t('group.creativeModels'),
     h('div', { key: 'creative-table', className: 'dsm-doubao-signin-table' },
-      ...CREATIVE_CATALOG.map(m => h('div', { key: 'crow-' + m.id, className: 'dsm-doubao-signin-table-row' },
+      ...CREATIVE_CATALOG.map(m => h('div', { key: 'crow-' + m.id, className: 'dsm-doubao-signin-table-row dsm-doubao-signin-table-row-creative' },
         h('span', { className: 'dsm-doubao-signin-table-name', title: m.desc },
           m.name, h('span', { className: 'dsm-doubao-signin-table-name-id' }, m.id)),
         h('span', { className: 'dsm-doubao-signin-table-meta' }, m.mode),
@@ -1794,7 +1853,7 @@ function Doubaocard(props) {
       const items = []
       items.push(h('p', { key: 'catalog-show-hint', className: 'dsm-doubao-signin-hint' }, t('catalog.show.hint')))
       items.push(h('div', { key: 'catalog-table', className: 'dsm-doubao-signin-table' },
-        h('div', { key: 'th', className: 'dsm-doubao-signin-table-row' },
+        h('div', { key: 'th', className: 'dsm-doubao-signin-table-row dsm-doubao-signin-table-head' },
           h('span', { key: 'n', className: 'dsm-doubao-signin-table-name' }, t('catalog.col.name')),
           h('span', { key: 'm', className: 'dsm-doubao-signin-table-meta' }, t('catalog.col.mode')),
           h('span', { key: 'c', className: 'dsm-doubao-signin-table-meta' }, t('catalog.col.ctx')),
@@ -2099,9 +2158,11 @@ function Doubaocard(props) {
 
   const showSaveBar = settingsScope !== undefined && (tab === 'gateway' || dirty)
   const saveBar = !showSaveBar ? null : h('div', { key: 'savebar', className: 'dsm-doubao-signin-bar' },
-    h('span', { className: 'dsm-doubao-signin-bar-status' }, dirty ? t('hint.saveUnsaved') : ''),
+    saveError
+      ? h('span', { key: 'save-error', className: 'dsm-doubao-signin-bar-status dsm-doubao-signin-error' }, saveError)
+      : h('span', { className: 'dsm-doubao-signin-bar-status' }, dirty ? t('hint.saveUnsaved') : ''),
     h('div', { className: 'dsm-doubao-signin-bar-actions' },
-      button('save', savedAt > 0 && !dirty ? t('action.saved') : t('action.save'), save, 'primary', !dirty)))
+      button('save', saving ? t('action.checking') : (savedAt > 0 && !dirty ? t('action.saved') : t('action.save')), save, 'primary', !dirty || saving)))
 
   return h('div', { className: 'dsm-doubao-signin-card', ...(activeTheme !== 'auto' ? { 'data-theme': activeTheme } : {}) },
     header,

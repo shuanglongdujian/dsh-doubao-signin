@@ -32,7 +32,9 @@ import { identityFromFingerprint } from './src/browser-fingerprint.js'
 import { findClientIdentity, loadCachedDesktopIdentity, saveCachedDesktopIdentity, toIdentity } from './src/identity.js'
 import { registerQuotaRoute } from './src/routes.js'
 import { createDoubaoAdapter, PROVIDER } from './src/doubao-adapter.js'
+import { randomBytes } from 'node:crypto'
 import { createOpenAIGateway } from './src/openai-gateway.js'
+import { closeBrowserRelay } from './src/browser-relay.js'
 import { createMediaStudio, defaultJobsPath } from './src/media-jobs.js'
 import { analyzeVision } from './src/doubao-vision.js'
 import { createMuseStore, parseMuseCookieInput } from './src/muse-store.js'
@@ -79,6 +81,7 @@ export const inject = ['tools', 'llm']
 
 /** 默认配置；patch 里的 config 会逐项覆盖。 */
 export const DEFAULTS = {
+  /** 默认不在选择器里铺开的非核心模型：新装用户默认只展示 doubao-smart / doubao / doubao-expert，设置页「模型」里可随时打开。 */
   cdpPort: 9222,
   relaunchClient: false,
   exePath: '',
@@ -94,8 +97,8 @@ export const DEFAULTS = {
   directFirst: true,
   /** 是否允许在直连失败后拉起/借助豆包桌面客户端 CDP 页面中继（默认 false，避免选豆包模型自动弹出桌面软件）。 */
   allowBridgeFallback: false,
-  /** 每日自动签到（启动后延迟 autoCheckinDelayMs 跑一次；今天跑过就跳过）。 */
-  autoCheckin: true,
+  /** 每日自动签到（默认关闭；开启后启动延迟 autoCheckinDelayMs 跑一次，今天跑过就跳过）。 */
+  autoCheckin: false,
   /** 自动签到启动延迟（毫秒）。 */
   autoCheckinDelayMs: 30_000,
   /** 遇到 710010702 且本机未安装豆包桌面版时，是否允许尝试无头 Edge/Chrome 浏览器通道（SamanthaDoubao UA + bdms 签名）。 */
@@ -107,7 +110,14 @@ export const DEFAULTS = {
   /** 暂不在选择器与网关默认暴露「本地（:local）」模式（需开启时在配置里设为 true）。 */
   includeLocalModels: false,
   /** 在模型选择器中隐藏的模型 id（不含 :local 后缀）；设置页「模型」里逐个开关，隐藏后不影响 :local 与云端。 */
-  hiddenModels: [],
+  hiddenModels: [
+    'doubao-auto', 'doubao-2.1-lite', 'doubao-2.1-pro',
+    'deepseek-v4.1-flash', 'qwen4-max', 'kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed', 'kimi-k3',
+    'glm-5.3', 'glm-5.3-flash', 'deepseek-v4-pro', 'qwen3.8-max', 'qwen3.8-flash',
+    'doubao-image', 'doubao-video',
+    'muse-image', 'muse-video', 'muse-spark', 'muse-spark-1.3-contributor', 'muse-spark-1.3',
+    'muse-wonder-1.0', 'muse-ember-1.0', 'gpt-image',
+  ],
   /**
    * 无痕对话模式（默认 true，账号不留对话记录）：
    * - 对话面模型走 `/samantha/chat/completion` (`memory_type=2`)，服务端不建档；
@@ -725,87 +735,160 @@ export async function apply(ctx, rawConfig = {}) {
     log('LLM provider 注册失败（工具仍可用）: ' + error.message)
   }
 
-  // —— 本机 OpenAI / Anthropic 兼容反代网关 ——
-  if (config.openaiGatewayEnabled === true) {
-    ctx.effect(() => {
-      const port = config.openaiGatewayPort
-      if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        log('反代网关未启动：openaiGatewayPort 必须是 1 到 65535 的整数。')
-        return
+  // —— 本机 OpenAI / Anthropic 兼容反代网关（支持运行期改配置/开关热启停） ——
+  let gatewayServer = null
+  let gatewayBoundPort = 0
+  let gatewayFingerprint = ''
+  let gatewayActiveKey = ''
+  const gatewayTokenFile = path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'doubao-signin', 'gateway-local-token')
+  const resolveGatewayKey = () => {
+    const explicit = String(process.env.DOUBAO_GATEWAY_KEY ?? config.openaiGatewayKey ?? '').trim()
+    if (explicit) return explicit
+    try {
+      if (fs.existsSync(gatewayTokenFile)) {
+        const existing = fs.readFileSync(gatewayTokenFile, 'utf8').trim()
+        if (existing) return existing
       }
-      const key = process.env.DOUBAO_GATEWAY_KEY ?? config.openaiGatewayKey ?? ''
-      let server
-      try {
-        server = createOpenAIGateway({
-          engine,
-          museEngine,
-          gptEngine,
-          mediaStudio,
-          mediaOutputDir: config.mediaOutputDir || undefined,
-          key,
-          modelIds: config.openaiGatewayModelIds,
-          includeWorkModels: config.includeWorkModels !== false,
-          includeLocalModels: config.includeLocalModels !== false,
-          timeoutMs: config.timeoutMs,
-          hubActions: {
-            readQuota: sig => readQuota(sig),
-            readDoctor: () => runDoctor({
-              cookieSource,
-              listAccounts: listEnabledAccounts,
-              resolveIdentity,
-              readCheckinStatus,
-              readCheckinRisk: () => readCheckinRiskSummary(),
-              readCircuit: () => ({
-                open: engine.circuit.open,
-                remainingSec: engine.circuit.open ? Math.ceil(engine.circuit.remainingMs / 1000) : 0,
-              }),
-              readMuseStatus: () => {
-                const list = museStore.listAccounts()
-                return { usableCount: list.filter(a => a.enabled && a.essentialOk).length }
-              },
-              readGatewayStatus: () => ({
-                gatewayEnabled: config.openaiGatewayEnabled === true,
-                gatewayPort: config.openaiGatewayPort,
-                gatewayListening,
-              }),
-              readGptStatus: () => gptEngine.getStatus(),
-            }),
+      fs.mkdirSync(path.dirname(gatewayTokenFile), { recursive: true })
+      const token = randomBytes(24).toString('hex')
+      fs.writeFileSync(gatewayTokenFile, token + '\n', { encoding: 'utf8', mode: 0o600 })
+      try { fs.chmodSync(gatewayTokenFile, 0o600) } catch { /* Windows 上 mode 尽力而为 */ }
+      return token
+    } catch (error) {
+      log('读写本地网关 token 失败：' + error.message)
+      return ''
+    }
+  }
+  const readGatewayPort = () => {
+    const raw = config.openaiGatewayPort
+    const port = raw === '' || raw === null || raw === undefined ? DEFAULTS.openaiGatewayPort : Number(raw)
+    return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null
+  }
+  const closeGatewayServer = () => {
+    const old = gatewayServer
+    gatewayServer = null
+    gatewayListening = false
+    gatewayBoundPort = 0
+    if (old) {
+      try { old.close() } catch { /* ignore */ }
+      try { old.closeAllConnections?.() } catch { /* ignore */ }
+    }
+  }
+  const syncGateway = () => {
+    const enabled = config.openaiGatewayEnabled === true
+    const port = readGatewayPort()
+    const key = enabled ? resolveGatewayKey() : ''
+    gatewayActiveKey = key
+    const nextFp = JSON.stringify({
+      enabled: enabled && port !== null,
+      port,
+      key,
+      modelIds: Array.isArray(config.openaiGatewayModelIds) ? config.openaiGatewayModelIds : [],
+      hiddenModels: Array.isArray(config.hiddenModels) ? config.hiddenModels : [],
+      includeWorkModels: config.includeWorkModels !== false,
+      includeLocalModels: config.includeLocalModels !== false,
+      timeoutMs: config.timeoutMs,
+    })
+    if (nextFp === gatewayFingerprint) return
+    closeGatewayServer()
+    gatewayFingerprint = nextFp
+    if (!enabled) return
+    if (port === null) {
+      log('反代网关未启动：openaiGatewayPort 必须是 1 到 65535 的整数。')
+      return
+    }
+    let server
+    try {
+      server = createOpenAIGateway({
+        engine,
+        museEngine,
+        gptEngine,
+        mediaStudio,
+        mediaOutputDir: config.mediaOutputDir || undefined,
+        key,
+        requireKey: Boolean(key),
+        modelIds: config.openaiGatewayModelIds,
+        hiddenModels: config.hiddenModels,
+        includeWorkModels: config.includeWorkModels !== false,
+        includeLocalModels: config.includeLocalModels !== false,
+        timeoutMs: config.timeoutMs,
+        hubActions: {
+          readQuota: sig => readQuota(sig),
+          readDoctor: () => runDoctor({
+            cookieSource,
+            listAccounts: listEnabledAccounts,
+            resolveIdentity,
             readCheckinStatus,
-            runCheckin: () => executePluginCheckin({ dryRun: false }),
-            resetCheckinRisk: () => clearAllCheckinRiskAttempts(),
-            readTasks: async () => {
-              const cookie = await cookieSource().catch(() => ({ header: '' }))
-              if (!cookie.header) return { ok: false, tasks: [], milestones: [], message: '没有登录凭据，先扫码登录。' }
-              const { queryTasks } = await import('./src/doubao-tasks.js')
-              return queryTasks({ cookieHeader: cookie.header, ids: resolveIdentity() })
+            readCheckinRisk: () => readCheckinRiskSummary(),
+            readCircuit: () => ({
+              open: engine.circuit.open,
+              remainingSec: engine.circuit.open ? Math.ceil(engine.circuit.remainingMs / 1000) : 0,
+            }),
+            readMuseStatus: () => {
+              const list = museStore.listAccounts()
+              return { usableCount: list.filter(a => a.enabled && a.essentialOk).length }
             },
-            claimTask: async opts => {
-              const cookie = await cookieSource().catch(() => ({ header: '' }))
-              if (!cookie.header) return { ok: false, message: '没有登录凭据，先扫码登录。' }
-              if (opts?.taskCode === 'daily_signin') return executePluginCheckin({ cookie, dryRun: false })
-              const { claimTaskReward } = await import('./src/doubao-task-actions.js')
-              return claimTaskReward({ cookieHeader: cookie.header, taskId: opts?.taskId, taskCode: opts?.taskCode, fields: opts?.fields, ids: resolveIdentity() })
-            },
+            readGatewayStatus: () => ({
+              gatewayEnabled: config.openaiGatewayEnabled === true,
+              gatewayPort: gatewayBoundPort || port,
+              gatewayListening,
+            }),
+            readGptStatus: () => gptEngine.getStatus(),
+          }),
+          readCheckinStatus,
+          runCheckin: () => executePluginCheckin({ dryRun: false }),
+          resetCheckinRisk: () => clearAllCheckinRiskAttempts(),
+          readTasks: async () => {
+            const cookie = await cookieSource().catch(() => ({ header: '' }))
+            if (!cookie.header) return { ok: false, tasks: [], milestones: [], message: '没有登录凭据，先扫码登录。' }
+            const { queryTasks } = await import('./src/doubao-tasks.js')
+            return queryTasks({ cookieHeader: cookie.header, ids: resolveIdentity() })
           },
-        })
-      } catch (error) {
-        log('反代网关未启动：' + error.message)
-        return
-      }
-      server.on('error', error => {
-        gatewayListening = false
-        log('反代网关监听失败：' + (error.code ?? error.name))
+          claimTask: async opts => {
+            const cookie = await cookieSource().catch(() => ({ header: '' }))
+            if (!cookie.header) return { ok: false, message: '没有登录凭据，先扫码登录。' }
+            if (opts?.taskCode === 'daily_signin') return executePluginCheckin({ cookie, dryRun: false })
+            const { claimTaskReward } = await import('./src/doubao-task-actions.js')
+            return claimTaskReward({ cookieHeader: cookie.header, taskId: opts?.taskId, taskCode: opts?.taskCode, fields: opts?.fields, ids: resolveIdentity() })
+          },
+        },
       })
-      server.listen(port, '127.0.0.1', () => {
-        gatewayListening = true
-        log(`豆包反代网关已启动：OpenAI http://127.0.0.1:${port}/v1 | Anthropic http://127.0.0.1:${port}${key ? '' : '（仅本机回环免密）'}`)
-      })
+    } catch (error) {
+      log('反代网关未启动：' + error.message)
+      gatewayFingerprint = ''
+      return
+    }
+    server.on('error', error => {
+      gatewayListening = false
+      log('反代网关监听失败：' + (error.code ?? error.name))
+    })
+    server.listen(port, '127.0.0.1', () => {
+      if (gatewayServer !== server) return
+      gatewayListening = true
+      const addr = server.address()
+      gatewayBoundPort = typeof addr === 'object' && addr ? addr.port : port
+      log(`豆包反代网关已启动：OpenAI http://127.0.0.1:${gatewayBoundPort}/v1 | Anthropic http://127.0.0.1:${gatewayBoundPort}${key ? '' : '（仅本机回环免密）'}`)
+    })
+    gatewayServer = server
+  }
+  syncGateway()
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => {
+      syncGateway()
+      // 宿主对 volatile 字段热更新不会重跑插件 apply；轻量轮询配置指纹以在 1.5s 内启停/换端口。
+      const timer = setInterval(() => {
+        try { syncGateway() } catch (err) { log('反代网关同步配置异常：' + err.message) }
+      }, 1500)
+      timer.unref?.()
       return () => {
-        gatewayListening = false
-        server.close()
-        server.closeAllConnections?.()
+        clearInterval(timer)
+        closeGatewayServer()
+        gatewayFingerprint = ''
       }
     }, 'doubao: OpenAI/Anthropic gateway')
+  }
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => { void closeBrowserRelay() }, 'doubao: browser relay cleanup')
   }
 
   // —— doubao_accounts：账号池管理 ——
@@ -1227,8 +1310,8 @@ export async function apply(ctx, rawConfig = {}) {
       parts.push(`无痕模式: ${config.ephemeral !== false ? '开（零会话记录）' : '关（云端会话）'}`)
       parts.push(
         config.openaiGatewayEnabled === true
-          ? `本机反代网关: ${gatewayListening ? '运行中' : '已配置未监听'} -> http://127.0.0.1:${config.openaiGatewayPort}/v1`
-          : '本机反代网关: 未启用（设置 openaiGatewayEnabled: true 或运行 npm run gateway）',
+          ? `本机反代网关: ${gatewayListening ? '运行中' : '已配置未监听'} -> http://127.0.0.1:${gatewayBoundPort || readGatewayPort() || config.openaiGatewayPort}/v1`
+          : '本机反代网关: 未启用（可在设置页打开 openaiGatewayEnabled）',
       )
       if (engine.circuit.open) {
         parts.push(`风控冷却: 熔断中（还剩 ${Math.ceil(engine.circuit.remainingMs / 1000)}s；本插件的豆包模型共用冷却，清除本地计时无法解除服务端限制）`)
@@ -1266,7 +1349,7 @@ export async function apply(ctx, rawConfig = {}) {
         readMuseStatus: () => ({ usableCount: museStore.listAccounts().filter(a => a.enabled && a.essentialOk).length }),
         readGatewayStatus: () => ({
           gatewayEnabled: config.openaiGatewayEnabled === true,
-          gatewayPort: config.openaiGatewayPort,
+          gatewayPort: gatewayBoundPort || readGatewayPort() || config.openaiGatewayPort,
           gatewayListening,
         }),
         readGptStatus: () => gptEngine.getStatus(),
@@ -1722,8 +1805,9 @@ export async function apply(ctx, rawConfig = {}) {
         directFirst: config.directFirst !== false,
         allowBridgeFallback: config.allowBridgeFallback !== false,
         gatewayEnabled: config.openaiGatewayEnabled === true,
-        gatewayPort: config.openaiGatewayPort,
+        gatewayPort: gatewayBoundPort || readGatewayPort() || config.openaiGatewayPort,
         gatewayListening,
+        gatewayKey: gatewayActiveKey || undefined,
         accountCount: listEnabledAccounts().length,
         circuitOpen: engine.circuit.open,
         rateLimited: engine.circuit.open && engine.circuit.reasonCode === 710022002,
@@ -1749,7 +1833,7 @@ export async function apply(ctx, rawConfig = {}) {
         },
         readGatewayStatus: () => ({
           gatewayEnabled: config.openaiGatewayEnabled === true,
-          gatewayPort: config.openaiGatewayPort,
+          gatewayPort: gatewayBoundPort || readGatewayPort() || config.openaiGatewayPort,
           gatewayListening,
         }),
         readGptStatus: () => gptEngine.getStatus(),

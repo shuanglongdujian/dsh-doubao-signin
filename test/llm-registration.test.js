@@ -215,7 +215,7 @@ test('Harness 将豆包上游的通用失败提示记录为失败，不显示成
     type: 'finish',
     reason: {
       kind: 'error',
-      failure: { code: 'DOUBAO_UPSTREAM_ERROR', message: '豆包上游只返回了通用失败提示，未提供具体错误码。' },
+      failure: { code: 'SERVER', message: '豆包上游只返回了通用失败提示，未提供具体错误码。' },
     },
   })
 })

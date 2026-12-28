@@ -82,9 +82,17 @@ test('cleanForWire 剥掉 system-reminder 块', () => {
   assert.equal(s, '真实问题  请回答')
 })
 
-test('cleanForWire 丢弃宿主 system 前言（长块）', () => {
+test('cleanForWire 保留普通长 system 提示（不按长度误杀）', () => {
   const long = '系统前言。'.repeat(500) // > 2000
-  assert.equal(cleanForWire(long, 'system'), '')
+  assert.equal(cleanForWire(long, 'system'), long)
+})
+
+test('cleanForWire 剥掉精确宿主包裹标签但保留用户自己的 system 指令', () => {
+  const s = '<system-reminder>Instructions from: AGENTS.md\n操作守则</system-reminder>Please follow operating mode rules'
+  assert.ok(s.includes('operating mode'))
+  const cleaned = cleanForWire(s, 'system')
+  assert.ok(!cleaned.includes('Instructions from: AGENTS.md'), '宿主 reminder 标签块应被剥掉')
+  assert.ok(cleaned.includes('Please follow operating mode rules'), '含 operating mode 的正常 system 指令必须保留')
 })
 
 test('cleanForWire 丢弃带宿主标记的 system 块（短块也丢）', () => {

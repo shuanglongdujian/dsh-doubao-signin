@@ -27,6 +27,7 @@ import { CdpClient, listTargets } from './checkin.js'
 import { cleanForWire } from './hardening.js'
 import { findBrowser } from './login.js'
 import { defaultMediaDir, detectMediaExtension } from './media.js'
+import { assertRealImageBytes, fetchRemoteBytesSafe } from './upload.js'
 import { createMuseDirectClient, isMuseDirectOnlyModel } from './muse-direct.js'
 import { createMuseHatchClient } from './muse-hatch.js'
 import {
@@ -268,30 +269,31 @@ function pickMediaExtension(mime, url, buffer, expect) {
   return expect === 'video' ? 'mp4' : 'png'
 }
 
-async function normalizeReferenceImage(input, signal) {
+export async function normalizeReferenceImage(input, signal, opts = {}) {
   const s = String(input ?? '').trim()
   if (!s) throw new Error('参考图地址为空')
   if (s.startsWith('data:')) {
     const idx = s.indexOf(',')
-    const meta = idx > -1 ? s.slice(5, idx) : ''
-    const mime = meta.split(';')[0].trim() || 'image/png'
     const b64 = idx > -1 ? s.slice(idx + 1).trim() : ''
+    const bytes = Buffer.from(b64, 'base64')
+    const { mime } = assertRealImageBytes(bytes, '参考图 data URL')
     return { b64, mime }
   }
   if (/^https?:\/\//i.test(s)) {
-    const res = await fetch(s, {
+    const { bytes } = await fetchRemoteBytesSafe(s, {
+      maxBytes: 20 * 1024 * 1024,
       headers: { 'user-agent': 'Mozilla/5.0' },
       signal: signal ?? AbortSignal.timeout(25_000),
+      label: '参考图',
+      allowPrivateHosts: opts.allowPrivateHosts === true,
+      ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
     })
-    if (!res.ok) throw new Error(`下载参考图失败: HTTP ${res.status}`)
-    const buf = Buffer.from(await res.arrayBuffer())
-    const mime = (res.headers.get('content-type') || 'image/png').split(';')[0].trim()
-    return { b64: buf.toString('base64'), mime }
+    const { mime } = assertRealImageBytes(bytes, '下载的参考图')
+    return { b64: bytes.toString('base64'), mime }
   }
   if (existsSync(s)) {
     const buf = readFileSync(s)
-    const ext = detectMediaExtension(buf, extname(s).replace(/^\./, '') || 'png')
-    const mime = ext === 'jpg' ? 'image/jpeg' : `image/${ext}`
+    const { mime } = assertRealImageBytes(buf, `参考图 ${s}`)
     return { b64: buf.toString('base64'), mime }
   }
   throw new Error(`找不到参考图文件: ${s}`)

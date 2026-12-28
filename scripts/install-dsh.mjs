@@ -59,26 +59,60 @@ export function parseArgs(argv) {
   return args
 }
 
+function findFileUp(startDir, relSegments, maxUp = 5) {
+  let cur = path.resolve(startDir)
+  for (let i = 0; i <= maxUp; i++) {
+    const candidate = path.join(cur, ...relSegments)
+    if (fs.existsSync(candidate)) return candidate
+    const parent = path.dirname(cur)
+    if (parent === cur) break
+    cur = parent
+  }
+  return ''
+}
+
+/** 查找随 Node 一起安装的 npm-cli.js（可用 process.execPath 直接执行，不走 .cmd / shell）。 */
+function findNpmCli() {
+  const nodeDir = path.dirname(process.execPath)
+  const candidates = [
+    process.env.DSH_NPM_CLI,
+    path.join(nodeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    path.join(nodeDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+  ].filter(Boolean)
+  for (const c of candidates) if (fs.existsSync(c)) return c
+  return ''
+}
+
 /**
- * 查找 DSH 附带的 pnpm.cjs 路径，找不到时回退到系统 PATH 里的 pnpm。
+ * 解析包管理命令：优先 DSH 内置 pnpm.cjs（支持桌面版 resources/runtime 布局与 ~/.dsh 布局），
+ * 找不到则回退到用 Node 直跑 npm-cli.js（避免 Windows 无 shell 执行 pnpm.cmd 触发 EINVAL）。
  * @param {string} home
  */
 export function resolvePnpmCommand(home = os.homedir()) {
-  const bundled = path.join(
-    home,
-    '.dsh',
-    'dsh-runtimes',
-    'dsh-primary-runtime',
-    'dependencies',
-    'pnpm',
-    'bin',
-    'pnpm.cjs',
-  )
-  if (fs.existsSync(bundled)) {
-    return { command: process.execPath, prefixArgs: [bundled], bundled: true }
+  const relPnpm = ['dependencies', 'pnpm', 'bin', 'pnpm.cjs']
+  const candidates = [
+    process.env.DSH_PNPM_CJS,
+    path.join(home, '.dsh', 'dsh-runtimes', 'dsh-primary-runtime', relPnpm.join(path.sep)),
+    path.join(home, '.dsh', 'dsh-runtimes', 'primary-runtime', relPnpm.join(path.sep)),
+    // 桌面安装版布局：<install>/resources/runtime/primary-runtime/dependencies/pnpm/bin/pnpm.cjs
+    findFileUp(process.execPath, ['resources', 'runtime', 'primary-runtime', ...relPnpm], 6),
+    process.env.DSH_ROOT && path.join(process.env.DSH_ROOT, 'resources', 'runtime', 'primary-runtime', ...relPnpm),
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'deepseek-harness', 'resources', 'runtime', 'primary-runtime', ...relPnpm),
+  ].filter(Boolean)
+  for (const c of candidates) {
+    if (fs.existsSync(c)) {
+      return { command: process.execPath, prefixArgs: [c], bundled: true, kind: 'pnpm' }
+    }
   }
-  const cmd = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'
-  return { command: cmd, prefixArgs: [], bundled: false }
+  const npmCli = findNpmCli()
+  if (npmCli) {
+    return { command: process.execPath, prefixArgs: [npmCli], bundled: true, kind: 'npm' }
+  }
+  // 最后兜底：非 Windows 直接 pnpm；Windows 绝不裸跑 pnpm.cmd（EINVAL），用 shell:false 不可行时给清晰报错。
+  if (process.platform !== 'win32') {
+    return { command: 'pnpm', prefixArgs: [], bundled: false, kind: 'pnpm' }
+  }
+  throw new Error('找不到 DSH 内置 pnpm 或随 Node 自带的 npm-cli.js，请设置环境变量 DSH_PNPM_CJS 指向 pnpm.cjs 后重试。')
 }
 
 /**
@@ -106,17 +140,59 @@ export function syncProfileBundles(profileDir, pkgName = PKG_NAME, mode = 'add')
   const changed = JSON.stringify(prev) !== JSON.stringify(next)
   manifest.dsh.profile.bundles = next
   if (changed) {
-    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8')
+    // 原子写入：先写同目录临时文件再 rename 替换，避免进程中断写坏 profile package.json。
+    const tmpPath = path.join(profileDir, `.package.json.${process.pid}.${Date.now()}.tmp`)
+    try {
+      fs.writeFileSync(tmpPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8')
+      fs.renameSync(tmpPath, manifestPath)
+    } catch (err) {
+      try { fs.rmSync(tmpPath, { force: true }) } catch { /* ignore */ }
+      throw err
+    }
   }
   return { changed, bundles: next, manifestPath }
+}
+
+function buildInstallArgs(pm, source, hasWorkspace, registry, isNpmFallback = pm.kind === 'npm') {
+  if (typeof source !== 'string' || !source.trim() || source.trim().startsWith('-')) {
+    throw new Error(`非法安装源参数（不能为空或以 '-' 开头）：${source}`)
+  }
+  const src = source.trim()
+  if (isNpmFallback) {
+    return [
+      ...pm.prefixArgs,
+      'install',
+      '--no-audit',
+      '--no-fund',
+      '--package-lock=false',
+      '--legacy-peer-deps',
+      ...(registry ? [`--registry=${registry}`] : []),
+      '--',
+      src,
+    ]
+  }
+  return [
+    ...pm.prefixArgs,
+    'add',
+    ...(hasWorkspace ? ['-w'] : []),
+    '--config.auto-install-peers=false',
+    ...(registry ? [`--registry=${registry}`] : []),
+    '--',
+    src,
+  ]
 }
 
 /**
  * 执行安装或卸载流程。
  * @param {ReturnType<typeof parseArgs>} opts
+ * @param {object} [deps] - 可注入 `{ spawnImpl }` 便于测试。
  */
-export function runInstaller(opts) {
+export function runInstaller(opts, deps = {}) {
+  const spawnImpl = deps.spawnImpl || spawnSync
   const home = os.homedir()
+  if (!opts.dir && (typeof opts.profile !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(opts.profile))) {
+    throw new Error(`非法的 profile 名称：${opts.profile}（只允许字母、数字、下划线、短横线，禁止 ..）`)
+  }
   const profileDir = opts.dir
     ? path.resolve(opts.dir)
     : path.join(home, '.dsh', 'profiles', opts.profile)
@@ -130,69 +206,77 @@ export function runInstaller(opts) {
 
   const hasWorkspace = fs.existsSync(path.join(profileDir, 'pnpm-workspace.yaml'))
   const pnpm = resolvePnpmCommand(home)
+  const isNpm = pnpm.kind === 'npm'
+  const pmLabel = isNpm ? '随 Node 自带的 npm（pnpm 未找到时的回退）' : (pnpm.bundled ? 'DSH 内置 pnpm' : '系统 pnpm')
+  const runPm = args => spawnImpl(pnpm.command, args, {
+    cwd: profileDir,
+    stdio: opts.dryRun ? 'pipe' : 'inherit',
+    shell: false,
+    windowsHide: true,
+    env: { ...process.env, PNPM_CONFIG_AUTO_INSTALL_PEERS: 'false' },
+  })
 
   if (opts.uninstall) {
-    const pnpmArgs = [
-      ...pnpm.prefixArgs,
-      'remove',
-      ...(hasWorkspace ? ['-w'] : []),
-      PKG_NAME,
-    ]
+    const pnpmArgs = isNpm
+      ? [...pnpm.prefixArgs, 'uninstall', '--no-audit', '--no-fund', '--package-lock=false', '--legacy-peer-deps', '--', PKG_NAME]
+      : [...pnpm.prefixArgs, 'remove', ...(hasWorkspace ? ['-w'] : []), '--', PKG_NAME]
     console.log(`[install-dsh] Profile: ${profileDir}`)
     console.log(`[install-dsh] 执行: ${pnpm.command} ${pnpmArgs.join(' ')}`)
     if (!opts.dryRun) {
-      const res = spawnSync(pnpm.command, pnpmArgs, { cwd: profileDir, stdio: 'inherit' })
-      if (res.status !== 0) {
-        console.warn(`[install-dsh] pnpm remove 退出码 ${res.status}，将继续清理 bundles 注册项`)
-      }
+      const res = runPm(pnpmArgs)
       const { changed } = syncProfileBundles(profileDir, PKG_NAME, 'remove')
       console.log(changed ? `[install-dsh] 已从 dsh.profile.bundles 移除 ${PKG_NAME}` : `[install-dsh] dsh.profile.bundles 中已无 ${PKG_NAME}`)
+      if (res?.error || res?.status !== 0) {
+        throw new Error(`卸载命令失败（${res?.error?.message || `退出码 ${res?.status}`}）；已从 dsh.profile.bundles 移除注册项。`)
+      }
+      console.log('[install-dsh] 卸载完成。请完全退出并重启 DeepSeek Harness。')
+    } else {
+      console.log('[dry-run] 未做任何修改。')
     }
-    console.log('[install-dsh] 完成。请完全退出并重启 DeepSeek Harness。')
     return { profileDir, action: 'uninstall' }
   }
 
-  let source = opts.source.trim()
+  let source = String(opts.source ?? '').trim()
   if (!source) {
     source = ROOT
   } else if (fs.existsSync(path.resolve(source))) {
     source = path.resolve(source)
   }
+  if (source.startsWith('-')) throw new Error(`非法安装源：${source}`)
 
-  const pnpmArgs = [
-    ...pnpm.prefixArgs,
-    'add',
-    ...(hasWorkspace ? ['-w'] : []),
-    '--config.auto-install-peers=false',
-    ...(opts.registry ? [`--registry=${opts.registry}`] : []),
-    source,
-  ]
+  const isLocalLink = !opts.source || source === ROOT || path.resolve(source) === path.resolve(ROOT)
+  const pnpmArgs = buildInstallArgs(pnpm, source, hasWorkspace, opts.registry)
 
   console.log(`[install-dsh] Profile: ${profileDir}`)
   console.log(`[install-dsh] 安装源:  ${source}`)
-  console.log(`[install-dsh] pnpm:    ${pnpm.bundled ? 'DSH 内置 pnpm' : '系统 pnpm'}`)
+  console.log(`[install-dsh] 包管理:  ${pmLabel}`)
   console.log(`[install-dsh] 执行:    ${pnpm.command} ${pnpmArgs.join(' ')}`)
-
-  if (!opts.dryRun) {
-    const res = spawnSync(pnpm.command, pnpmArgs, {
-      cwd: profileDir,
-      stdio: 'inherit',
-      env: {
-        ...process.env,
-        PNPM_CONFIG_AUTO_INSTALL_PEERS: 'false',
-      },
-    })
-    if (res.status !== 0) {
-      throw new Error(`pnpm add 失败（退出码 ${res.status ?? 'null'}）。若从 GitHub 安装超时，请改用离线 .tgz 或本地目录安装。`)
-    }
-    const { changed } = syncProfileBundles(profileDir, PKG_NAME, 'add')
-    console.log(
-      changed
-        ? `[install-dsh] 已将 "${PKG_NAME}" 注册到 ${path.join(profileDir, 'package.json')} -> dsh.profile.bundles`
-        : `[install-dsh] "${PKG_NAME}" 已在 dsh.profile.bundles 中，无需重复注册`,
-    )
+  if (isLocalLink) {
+    console.log('[install-dsh] 提示: 本次会把 profile 依赖指向当前源码目录（link 模式），移动或删除该源码目录会导致插件失效。日常使用推荐在 DSH 设置页「插件管理器」安装，或打包成 .tgz 离线包后用 --source <文件.tgz> 安装。')
   }
 
+  if (opts.dryRun) {
+    console.log('[dry-run] 仅预览命令，未修改 profile 文件，也未安装依赖。')
+    return { profileDir, source, action: 'dry-run' }
+  }
+
+  const manifestPath = path.join(profileDir, 'package.json')
+  const originalManifest = fs.readFileSync(manifestPath, 'utf8')
+  try {
+    const res = runPm(pnpmArgs)
+    if (res?.error || res?.status !== 0) {
+      throw new Error(
+        `安装命令失败（${res?.error ? `启动错误 ${res.error.message}` : `退出码 ${res?.status}`}）。` +
+        `请改用 DSH 设置页「插件管理器」安装，或下载 Release 里的离线 .tgz 后重试。`,
+      )
+    }
+    syncProfileBundles(profileDir, PKG_NAME, 'add')
+  } catch (err) {
+    // 失败回滚 profile manifest，保持原状。
+    try { fs.writeFileSync(manifestPath, originalManifest, 'utf8') } catch { /* ignore */ }
+    throw err
+  }
+  console.log(`[install-dsh] 已将 "${PKG_NAME}" 确认注册到 dsh.profile.bundles。`)
   console.log('\n✅ 安装并注册完成！请【完全退出并重启 DeepSeek Harness】使插件生效。')
   return { profileDir, source, action: 'install' }
 }

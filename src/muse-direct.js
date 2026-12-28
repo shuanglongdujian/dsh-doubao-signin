@@ -14,7 +14,7 @@
  * @module src/muse-direct.js
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { defaultMediaDir, detectMediaExtension } from './media.js'
@@ -336,6 +336,7 @@ export function createMuseDirectStore(opts = {}) {
 
   function load() {
     if (!persist || !existsSync(filePath)) return
+    try { chmodSync(filePath, 0o600) } catch { /* ignore */ }
     try {
       const raw = JSON.parse(readFileSync(filePath, 'utf8'))
       if (Array.isArray(raw?.accounts)) {
@@ -367,6 +368,7 @@ export function createMuseDirectStore(opts = {}) {
     if (!persist) return
     mkdirSync(dirname(filePath), { recursive: true })
     writeFileSync(filePath, JSON.stringify({ version: 1, accounts }, null, 2) + '\n', { mode: 0o600 })
+    try { chmodSync(filePath, 0o600) } catch { /* ignore */ }
   }
 
   load()

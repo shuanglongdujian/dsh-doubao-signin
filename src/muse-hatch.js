@@ -13,6 +13,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defaultMediaDir, detectMediaExtension } from './media.js'
+import { assertRealImageBytes, assertSafeRemoteUrl, fetchRemoteBytesSafe } from './upload.js'
 import { museRequest, openWebSocket } from './muse-net.js'
 import {
   decodeServiceResponse,
@@ -347,18 +348,40 @@ function pickApprovalDecision(rec) {
   return offered.values().next().value || ''
 }
 
-function inferImageMimeFromBytes(buf, fallbackExt = '') {
-  if (buf?.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png'
-  if (buf?.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg'
-  if (buf?.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp'
-  if (buf?.length >= 6 && buf.subarray(0, 3).toString('ascii') === 'GIF') return 'image/gif'
-  return {
-    '.png': 'image/png',
-    '.jpg': 'image/jpeg',
-    '.jpeg': 'image/jpeg',
-    '.webp': 'image/webp',
-    '.gif': 'image/gif',
-  }[String(fallbackExt).toLowerCase()] || 'image/png'
+function inferImageMimeFromBytes(buf, _fallbackExt = '') {
+  return assertRealImageBytes(buf).mime
+}
+
+const MUSE_TRUSTED_COOKIE_DOMAINS = ['muse.ai', 'meta.ai', 'meta.com', 'metaaivm.com']
+
+/**
+ * 仅允许向 Muse 官方域或账号 API host（HTTPS）发送 Cookie。
+ * @param {string} targetUrl - 下载地址。
+ * @param {string} [siteUrl] - 账号站点地址。
+ * @param {string} [extraBaseUrl] - 可选额外 API baseUrl。
+ * @returns {boolean} 是否可信。
+ */
+export function isTrustedMuseCookieUrl(targetUrl, siteUrl = MUSE_ORIGIN, extraBaseUrl = '') {
+  try {
+    const u = new URL(String(targetUrl))
+    if (u.protocol !== 'https:') return false
+    const host = u.hostname.toLowerCase().replace(/\.$/, '')
+    if (MUSE_TRUSTED_COOKIE_DOMAINS.some(d => host === d || host.endsWith(`.${d}`))) return true
+    for (const base of [siteUrl, extraBaseUrl].filter(Boolean)) {
+      const b = new URL(base)
+      if (b.protocol !== 'https:') continue
+      const bh = b.hostname.toLowerCase()
+      if (host === bh || host.endsWith(`.${bh}`)) return true
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+function cookieHeaderForMuseUrl(url, cookies, siteUrl, extraBaseUrl) {
+  if (!isTrustedMuseCookieUrl(url, siteUrl, extraBaseUrl)) return ''
+  return formatCookieHeader(cookies)
 }
 
 /**
@@ -367,7 +390,7 @@ function inferImageMimeFromBytes(buf, fallbackExt = '') {
  * @param {{ proxy?: string, signal?: AbortSignal }} [opts] - 选项。
  * @returns {Promise<Array<object>>} Muse 图片 item 列表。
  */
-export async function prepareMuseImageItems(refs = [], { proxy = '', signal } = {}) {
+export async function prepareMuseImageItems(refs = [], { proxy = '', signal, allowPrivateHosts = false, fetchImpl } = {}) {
   const list = Array.isArray(refs) ? refs.filter(Boolean) : [refs].filter(Boolean)
   const items = []
   let idx = 0
@@ -382,26 +405,44 @@ export async function prepareMuseImageItems(refs = [], { proxy = '', signal } = 
       mime = inferImageMimeFromBytes(buffer)
     } else if (ref && typeof ref === 'object' && Buffer.isBuffer(ref.buffer)) {
       buffer = ref.buffer
-      mime = ref.mimeType || ref.mime || inferImageMimeFromBytes(buffer, extname(ref.filename || ''))
+      mime = assertRealImageBytes(buffer, '参考图 buffer').mime
       if (ref.filename) filename = ref.filename
     } else if (typeof ref === 'string') {
       const s = ref.trim()
       if (/^data:/i.test(s)) {
         const m = s.match(/^data:([^;]+);base64,(.+)$/i)
         if (!m) throw new Error('参考图片 data URL 格式无效')
-        mime = m[1]
         buffer = Buffer.from(m[2], 'base64')
+        mime = assertRealImageBytes(buffer, '参考图 data URL').mime
       } else if (/^https?:\/\//i.test(s)) {
-        const res = await museRequest(s, { proxy, timeoutMs: 30_000, signal, maxBytes: 16 * 1024 * 1024 })
-        if (res.status !== 200) throw new Error(`下载参考图片失败 (HTTP ${res.status})`)
-        buffer = res.body
-        mime = String(res.headers.get('content-type') || '').split(';')[0].trim()
+        if (fetchImpl) {
+          const out = await fetchRemoteBytesSafe(s, { maxBytes: 16 * 1024 * 1024, allowPrivateHosts, fetchImpl, signal, label: '参考图片' })
+          buffer = out.bytes
+        } else {
+          let target = s
+          let res = null
+          for (let hop = 0; hop <= 3; hop += 1) {
+            await assertSafeRemoteUrl(target, { allowPrivateHosts })
+            res = await museRequest(target, { proxy, timeoutMs: 30_000, signal, maxBytes: 16 * 1024 * 1024 })
+            if (res.status >= 300 && res.status < 400) {
+              const loc = res.headers.get('location')
+              if (!loc) throw new Error(`下载参考图片返回 ${res.status} 但缺少 Location`)
+              if (hop === 3) throw new Error('下载参考图片重定向次数超过 3 次')
+              target = new URL(loc, target).href
+              continue
+            }
+            break
+          }
+          if (res.status !== 200) throw new Error(`下载参考图片失败 (HTTP ${res.status})`)
+          buffer = res.body
+        }
+        mime = assertRealImageBytes(buffer, '下载的参考图片').mime
       } else {
         const localPath = /^file:\/\//i.test(s) ? fileURLToPath(s) : s
         if (!existsSync(localPath)) throw new Error(`参考图片不存在: ${localPath}`)
         buffer = readFileSync(localPath)
         const ext = extname(localPath)
-        mime = inferImageMimeFromBytes(buffer, ext)
+        mime = assertRealImageBytes(buffer, `参考图 ${localPath}`).mime
         filename = `reference_${idx}${ext || '.png'}`
       }
     } else {
@@ -412,7 +453,7 @@ export async function prepareMuseImageItems(refs = [], { proxy = '', signal } = 
     if (buffer.length > 10 * 1024 * 1024) {
       throw new Error(`参考图片体积过大 (${Math.round(buffer.length / 1024 / 1024)} MiB > 10 MiB)，请压缩后重试`)
     }
-    if (!/^image\//i.test(mime)) mime = inferImageMimeFromBytes(buffer)
+    mime = assertRealImageBytes(buffer, '参考图片').mime
     const ext = mime.split('/')[1]?.replace('jpeg', 'jpg') || 'png'
     items.push({
       type: 'image',
@@ -505,7 +546,7 @@ export async function bootstrapMuseVm(opts = {}) {
       'sec-fetch-site': 'same-origin',
       'sec-fetch-mode': 'cors',
       'sec-fetch-dest': 'empty',
-      cookie: formatCookieHeader(jar),
+      ...(cookieHeaderForMuseUrl(`${site}${path}`, jar, siteUrl) ? { cookie: cookieHeaderForMuseUrl(`${site}${path}`, jar, siteUrl) } : {}),
     }
     let bodyStr
     if (bodyObj !== undefined) {
@@ -1136,9 +1177,8 @@ export async function downloadMuseMediaAsset({
         method: 'GET',
         headers: {
           'user-agent': MUSE_USER_AGENT,
-          origin: siteUrl,
-          referer: `${siteUrl}/`,
-          cookie: formatCookieHeader(cookies),
+          ...(isTrustedMuseCookieUrl(ref.url, siteUrl) ? { origin: siteUrl, referer: `${siteUrl.replace(/\/+$/, '')}/` } : {}),
+          ...(cookieHeaderForMuseUrl(ref.url, cookies, siteUrl) ? { cookie: cookieHeaderForMuseUrl(ref.url, cookies, siteUrl) } : {}),
         },
         proxy,
         timeoutMs: 180_000,
@@ -1166,7 +1206,7 @@ export async function downloadMuseMediaAsset({
           'user-agent': MUSE_USER_AGENT,
           origin: siteUrl,
           referer: `${siteUrl}/`,
-          cookie: formatCookieHeader(cookies),
+          ...(cookieHeaderForMuseUrl(handleUrl, cookies, siteUrl) ? { cookie: cookieHeaderForMuseUrl(handleUrl, cookies, siteUrl) } : {}),
         },
         proxy,
         timeoutMs: 180_000,

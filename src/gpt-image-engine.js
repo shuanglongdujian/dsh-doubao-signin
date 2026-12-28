@@ -12,7 +12,7 @@
  * @module src/gpt-image-engine.js
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { defaultMediaDir, detectMediaExtension, downloadMediaToLocal } from './media.js'
@@ -64,6 +64,7 @@ export function createGptImageEngine(opts = {}) {
   const loadConfig = () => {
     let disk = {}
     if (configPath && existsSync(configPath)) {
+      try { chmodSync(configPath, 0o600) } catch { /* ignore */ }
       try {
         disk = JSON.parse(readFileSync(configPath, 'utf8')) || {}
       } catch {
@@ -106,7 +107,10 @@ export function createGptImageEngine(opts = {}) {
       updatedAt: new Date().toISOString(),
       mode: patch?.mode === 'browser' ? 'browser' : (patch?.mode === 'api' ? 'api' : cur.mode),
       baseUrl: patch?.baseUrl !== undefined ? String(patch.baseUrl ?? '').trim().replace(/\/+$/, '') : cur.baseUrl,
-      apiKey: patch?.apiKey !== undefined ? String(patch.apiKey ?? '').trim() : cur.apiKey,
+      // 切换 baseUrl 时若未显式提供新 apiKey，清空旧 key，防止凭据泄露到新端点
+      apiKey: patch?.apiKey !== undefined
+        ? String(patch.apiKey ?? '').trim()
+        : (patch?.baseUrl !== undefined && String(patch.baseUrl ?? '').trim().replace(/\/+$/, '') !== cur.baseUrl ? '' : cur.apiKey),
       model: patch?.model !== undefined ? (String(patch.model ?? '').trim() || 'gpt-image-1') : cur.model,
       cdpPort: patch?.cdpPort !== undefined ? (Number(patch.cdpPort) || 9222) : cur.cdpPort,
       enabled: patch?.enabled !== undefined ? patch.enabled !== false : cur.enabled,
@@ -114,7 +118,8 @@ export function createGptImageEngine(opts = {}) {
     memoryConfig = next
     if (configPath) {
       mkdirSync(dirname(configPath), { recursive: true })
-      writeFileSync(configPath, JSON.stringify(next, null, 2) + '\n', 'utf8')
+      writeFileSync(configPath, JSON.stringify(next, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
+      try { chmodSync(configPath, 0o600) } catch { /* ignore */ }
     }
     return getStatus()
   }
@@ -147,6 +152,15 @@ export function createGptImageEngine(opts = {}) {
     const endpoint = cfg.baseUrl.endsWith('/images/generations')
       ? cfg.baseUrl
       : `${cfg.baseUrl}/images/generations`
+    if (cfg.apiKey) {
+      let u
+      try { u = new URL(endpoint) } catch { throw new Error(`gpt-image baseUrl 无效: ${cfg.baseUrl}`) }
+      const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+      const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1'
+      if (u.protocol !== 'https:' && !isLoopback) {
+        throw new Error(`安全拦截：gpt-image baseUrl 非 HTTPS（${u.protocol}//${u.hostname}），拒绝携带 Bearer API Key 发送明文请求`)
+      }
+    }
     const headers = {
       'content-type': 'application/json',
       ...(cfg.apiKey ? { authorization: `Bearer ${cfg.apiKey}` } : {}),

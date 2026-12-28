@@ -17,7 +17,7 @@
  *
  * @module src/routes.js
  */
-import { appendFileSync, createReadStream, mkdirSync, statSync } from 'node:fs'
+import { appendFileSync, createReadStream, lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path'
 import { mediaKindForPath } from './media.js'
@@ -215,27 +215,64 @@ export function originIsLoopback(origin, localAddress) {
  * @param {object} ctx - cordis 上下文。
  * @param {object} req - HTTP 请求。
  * @param {object} res - HTTP 响应。
+ * @param {object} [peer] - 宿主 webServer 完成 `auth` 校验后传入的 Peer。
  * @returns {boolean} 通过返回 true，已拒绝返回 false。
  */
-export function passHostAccess(ctx, req, res) {
+export async function passHostAccess(ctx, req, res, peer) {
+  // 宿主 webServer 对注册策略为 auth:'required' 的路由已先行完成 Host/Origin 与凭据认证，
+  // 并将认证后的 peer 传入 handler。此时直接信任宿主结果，避免二次读取 connection 触发
+  // cordis 跨 fiber 未声明 inject（without inject）而误把所有合法请求打成 503。
+  if (peer !== undefined && peer !== null) return true
   let connection
   try {
     connection = typeof ctx?.get === 'function' ? ctx.get('connection') : ctx?.connection
   } catch {
     connection = undefined
   }
-  if (typeof connection?.requestRejection === 'function') {
-    const rejection = connection.requestRejection({
-      headers: req.headers,
-      url: req.url,
-      method: req.method,
-    })
-    if (typeof rejection === 'number') {
-      logRejectedRoute(`host-auth-${rejection}`, req)
-      res.writeHead(rejection, { 'content-type': 'application/json', 'cache-control': 'no-store' })
-      res.end(JSON.stringify({ error: 'unauthorized' }))
-      return false
+  const reject = code => {
+    logRejectedRoute(`host-auth-${code}`, req)
+    res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+    res.end(JSON.stringify({ error: 'unauthorized' }))
+    return false
+  }
+  const facts = {
+    headers: req.headers,
+    url: req.url,
+    method: req.method,
+    socket: req.socket,
+  }
+  try {
+    // 新版宿主优先使用 admit（Host/Origin/sec-fetch-site 信任校验 + 凭据 Peer 准入）
+    let admitFn = null
+    let requestRejectionFn = null
+    try {
+      if (connection) admitFn = connection.admit
+      if (connection) requestRejectionFn = connection.requestRejection
+    } catch (propErr) {
+      // cordis 在调用方未声明 inject: ['connection'] 时访问属性会抛 "without inject"；
+      // 路由本身已有 webServer auth:'required' 与 passLoopback 双重防护，回退放行而非 503 误杀。
+      logRejectedRoute(`host-auth-skip: ${propErr?.message ?? propErr}`, req)
+      return true
     }
+    if (typeof admitFn === 'function') {
+      const decision = await connection.admit(facts)
+      if (decision && typeof decision === 'object' && 'rejection' in decision) {
+        return reject(Number(decision.rejection) || 403)
+      }
+      if (decision && typeof decision === 'object' && decision.peer) return true
+      return reject(503)
+    }
+    if (typeof requestRejectionFn === 'function') {
+      const rejection = await connection.requestRejection({
+        headers: req.headers,
+        url: req.url,
+        method: req.method,
+      })
+      if (typeof rejection === 'number') return reject(rejection)
+    }
+  } catch (err) {
+    logRejectedRoute(`host-auth-error: ${err?.message ?? err}`, req)
+    return reject(503)
   }
   return true
 }
@@ -332,6 +369,7 @@ export function registerQuotaRoute(ctx, {
   readMediaAssets,
   mutateMediaAssets,
   runMediaMontage,
+  readMediaScanDirs,
   readMuseStatus,
   importMuseAccount,
   actionMuseAccount,
@@ -351,9 +389,10 @@ export function registerQuotaRoute(ctx, {
     const disposers = []
     const route = entry => disposers.push(server.register({
       ...entry,
-      handler: async (req, res) => {
-        if (!passHostAccess(ctx, req, res)) return
-        return entry.handler(req, res)
+      auth: entry.auth ?? 'required',
+      handler: async (req, res, peer) => {
+        if (!(await passHostAccess(ctx, req, res, peer))) return
+        return entry.handler(req, res, peer)
       },
     }))
 
@@ -1088,6 +1127,51 @@ export function registerQuotaRoute(ctx, {
         if (!mediaKindForPath(resolved)) {
           json(res, 403, { error: 'unsupported-media-extension' })
           return
+        }
+
+        // 若上层提供了媒体归属信息（scanDirs / 已入库 localPath），严格限制只能读取归属目录或已入库文件，
+        // 并校验 realpath 与符号链接，阻断 `?path=...` 越权读取任意路径（生产 index.js 恒传 readMediaJobs）。
+        if (typeof readMediaJobs === 'function' || typeof readMediaScanDirs === 'function') {
+          try {
+            let stL
+            try { stL = lstatSync(resolved) } catch { json(res, 404, { error: 'media-not-found' }); return }
+            if (stL.isSymbolicLink()) { json(res, 403, { error: 'symlink-not-allowed' }); return }
+            const targetReal = realpathSync(resolved).toLowerCase()
+            const insideDir = (dirPath) => {
+              try {
+                const rootReal = realpathSync(resolve(String(dirPath))).toLowerCase()
+                return targetReal.startsWith(`${rootReal}${process.platform === 'win32' ? '\\' : '/'}`)
+              } catch { return false }
+            }
+            let scanDirs = []
+            if (typeof readMediaScanDirs === 'function') scanDirs = (await readMediaScanDirs()) ?? []
+            let gallery = null
+            if (typeof readMediaJobs === 'function') {
+              gallery = await readMediaJobs({ limit: 200 })
+              if (Array.isArray(gallery?.scanDirs)) scanDirs = [...scanDirs, ...gallery.scanDirs]
+            }
+            const ownedFiles = new Set()
+            const collectItems = list => {
+              for (const item of Array.isArray(list) ? list : []) {
+                const p = item?.localPath || item?.local_path
+                if (p) {
+                  try { ownedFiles.add(realpathSync(resolve(String(p))).toLowerCase()) } catch { /* ignore */ }
+                }
+                if (Array.isArray(item?.items)) collectItems(item.items)
+              }
+            }
+            if (gallery) {
+              collectItems(gallery.items)
+              collectItems(gallery.jobs)
+            }
+            if (!scanDirs.some(insideDir) && !ownedFiles.has(targetReal)) {
+              json(res, 403, { error: 'media-outside-owned-roots' })
+              return
+            }
+          } catch {
+            json(res, 403, { error: 'media-path-check-failed' })
+            return
+          }
         }
 
         let stat

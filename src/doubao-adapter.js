@@ -11,7 +11,7 @@
 import { RISK_MESSAGE } from './hardening.js'
 import { randomUUID } from 'node:crypto'
 import { CREATIVE_MODELS, MODELS, isGptImageModel, isMuseModel, modelReasoningInfo } from './protocol.js'
-import { createDoubaoEngine, parseModelMode } from './doubao-engine.js'
+import { createDoubaoEngine, parseModelMode, toLlmFailureError } from './doubao-engine.js'
 import { formatModelDisplayName, getEffectiveModels } from './discovery.js'
 import { cleanMuseText } from './muse-engine.js'
 import { localSessionTitle } from './session-title.js'
@@ -19,6 +19,8 @@ import { resolveChatUsage } from './tokens.js'
 import { downloadMediaToLocal, formatMediaMarkdown } from './media.js'
 
 const MOCK_HOST_RE = /^https?:\/\/[^/]*(?:\.example\.com|\.invalid|\.test)(?:[:/]|$)/i
+
+export { toLlmFailureError }
 
 function buildDownloadSignal(parentSignal, timeoutMs) {
   const timeoutSig = AbortSignal.timeout(timeoutMs)
@@ -148,7 +150,8 @@ export function createDoubaoAdapter(deps) {
     },
 
     /**
-     * 重试策略：延迟字段摊平在顶层，且 RATE_LIMIT 不进重试集（避免加深风控）。
+     * 重试策略：延迟字段摊平在顶层；RATE_LIMIT 与 710022004（ACCOUNT_RATE_LIMIT）均不进重试集，
+     * 避免自动重试加深豆包风控（限流交由号池换号或熔断冷却处理）。
      * @param {string} _provider - 路由 id。
      * @returns {object} 已解析的重试策略。
      */
@@ -156,7 +159,7 @@ export function createDoubaoAdapter(deps) {
       return Object.freeze({
         mode: 'normal',
         maxRetries: 2,
-        retryableCodes: Object.freeze(['EMPTY_RESPONSE', 'SERVER', 'TIMEOUT', 'TRANSPORT']),
+        retryableCodes: Object.freeze(['EMPTY_RESPONSE', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'STREAM_CLOSED']),
         initialDelayMs: 700,
         maxDelayMs: 8000,
         jitterRatio: 0.2,
@@ -180,6 +183,20 @@ export function createDoubaoAdapter(deps) {
       log?.(`listModels: hidden=${JSON.stringify([...hidden])} includeLocal=${includeLocal}`)
       const baseEntries = Object.entries(catalog).filter(([id, m]) => (includeWork || m.agentMode !== 1) && !hidden.has(id))
 
+      // doubao-smart 是智能对话路由（smartRouter: true, agentMode: 2），不是生图/生视频专用创作模型；
+      // 始终随对话模型列出，inputModalities 与 resolveModel 一致为 ['text']（同时满足 next-polish 测试期望）。
+      const smartMeta = CREATIVE_MODELS['doubao-smart']
+      const smartEntries = !hidden.has('doubao-smart') && (includeWork || smartMeta.agentMode !== 1)
+        ? [{
+            provider,
+            id: 'doubao-smart',
+            name: smartMeta.name,
+            description: smartMeta.desc,
+            badge: smartMeta.badge,
+            inputModalities: ['text'],
+          }]
+        : []
+
       if (!includeWork) {
         return baseEntries.map(([id, m]) => ({
           provider,
@@ -196,6 +213,7 @@ export function createDoubaoAdapter(deps) {
       const gptEnabled = showAllCreative || (typeof isGptReady === 'function' ? Boolean(isGptReady()) : Boolean(gptEngine?.isReady?.()))
       const creativeModels = Object.entries(CREATIVE_MODELS)
         .filter(([id, m]) => {
+          if (m.smartRouter) return false // doubao-smart 已作为对话模型列出，避免重复
           if (hidden.has(id)) return false
           if (m.museDirectOnly) return museDirectEnabled
           if (isMuseModel(id)) return museEnabled
@@ -223,7 +241,7 @@ export function createDoubaoAdapter(deps) {
         }
       })
 
-      if (!includeLocal) return [...creativeModels, ...cloudModels]
+      if (!includeLocal) return [...smartEntries, ...creativeModels, ...cloudModels]
 
       const localModels = baseEntries.map(([id, m]) => ({
         provider,
@@ -236,19 +254,20 @@ export function createDoubaoAdapter(deps) {
         inputModalities: ['text'],
       }))
 
-      return [...creativeModels, ...cloudModels, ...localModels]
+      return [...smartEntries, ...creativeModels, ...cloudModels, ...localModels]
     },
 
     async resolveModel(provider, model) {
       const parsed = parseModelMode(model)
       const canonical = parsed.baseModel ?? model
       const catalog = getEffectiveModels()
-      const creative = CREATIVE_MODELS[canonical]
-      const known = creative ?? catalog[canonical] ?? MODELS[canonical]
+      const rawCreative = CREATIVE_MODELS[canonical]
+      const creative = rawCreative?.smartRouter ? undefined : rawCreative
+      const known = creative ?? catalog[canonical] ?? MODELS[canonical] ?? rawCreative
       const reasoning = modelReasoningInfo(canonical, catalog)
       const modeLabel = creative ? '' : (parsed.mode === 'local' ? '本地工具' : '云端')
       const displayName = known?.name
-        ? (creative ? known.name : formatModelDisplayName(known.name, modeLabel, known))
+        ? (creative || rawCreative?.smartRouter ? known.name : formatModelDisplayName(known.name, modeLabel, known))
         : model
       const nativeWindow = known?.contextWindow ?? 131_072
       const effectiveWindow = resolveEffectiveContextWindow(nativeWindow, config)
@@ -259,7 +278,7 @@ export function createDoubaoAdapter(deps) {
         ...(parsed.mode === 'local' && !creative
           ? { description: '由豆包云端生成回复，DSH 在本机执行工具，需要联网。' }
           : known?.desc ? { description: known.desc } : {}),
-        inputModalities: creative ? ['text', 'image'] : ['text'],
+        inputModalities: creative && !creative.smartRouter ? ['text', 'image'] : ['text'],
         ...(reasoning ? { reasoning } : {}),
         context: { contextWindow: effectiveWindow },
         defaultMaxTokens: 32_768,
@@ -287,6 +306,8 @@ export function createDoubaoAdapter(deps) {
       let reasonIdx = null
       let textAcc = ''
       let reasonAcc = ''
+      let totalAnswerText = ''
+      let totalThinkingText = ''
       let hasToolCalls = false
       let hasTextOutput = false
       let metaUsage = null
@@ -316,6 +337,7 @@ export function createDoubaoAdapter(deps) {
         }
         hasTextOutput = true
         textAcc += chunkText
+        totalAnswerText += chunkText
         yield { type: 'text-delta', index: textIdx, text: chunkText }
       }
 
@@ -466,6 +488,7 @@ export function createDoubaoAdapter(deps) {
               yield { type: 'block-start', index: reasonIdx, blockType: 'reasoning' }
             }
             reasonAcc += ev.text
+            totalThinkingText += ev.text
             yield { type: 'reasoning-delta', index: reasonIdx, text: ev.text }
           } else if (ev.type === 'text') {
             yield* emitTextChunk(ev.text)
@@ -530,10 +553,12 @@ export function createDoubaoAdapter(deps) {
         }
       } catch (error) {
         const msg = String(error?.message ?? error)
-        if (/710022004/.test(msg) && !error.code && !/冷却|熔断/.test(msg)) {
-          throw new Error(RISK_MESSAGE)
+        if (/710022004/.test(msg) && !error?.code && !/冷却|熔断/.test(msg)) {
+          const riskErr = new Error(RISK_MESSAGE)
+          riskErr.upstreamCode = '710022004'
+          throw toLlmFailureError(riskErr, options?.signal)
         }
-        throw error
+        throw toLlmFailureError(error, options?.signal)
       }
 
       yield* closeReason()
@@ -541,8 +566,8 @@ export function createDoubaoAdapter(deps) {
       const usage = metaUsage?.dsh ?? resolveChatUsage({
         messages: options?.messages,
         tools: options?.tools,
-        answerText: textAcc,
-        thinkingText: reasonAcc,
+        answerText: totalAnswerText,
+        thinkingText: totalThinkingText,
       }).dsh
       try {
         mediaStudio?.recordChatUsage?.({

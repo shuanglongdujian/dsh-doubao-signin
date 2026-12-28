@@ -26,6 +26,25 @@ import { readJsonSafeWithBackup } from './hardening.js'
 export const POOL_SCHEMA = 'doubao-signin/accounts/v1'
 export const SAVED_ACCOUNT_ID = '@saved'
 
+/** 内存级账号冷却（不写入 cookie 文件或 pool.json，避免污染持久化状态）。 */
+const accountCooldowns = new Map()
+const DEFAULT_FAILURE_COOLDOWN_MS = 120_000
+const PERMANENT_FAILURE_COOLDOWN_MS = 30 * 60_000
+
+function isInCooldown(id, now = Date.now()) {
+  const until = accountCooldowns.get(id)
+  return typeof until === 'number' && until > now
+}
+
+function cooldownUntilOf(id) {
+  return accountCooldowns.get(id) ?? 0
+}
+
+/** 清除所有内存冷却（测试或重置用）。 */
+export function clearAccountCooldowns() {
+  accountCooldowns.clear()
+}
+
 function userId(cookies) {
   return cookies?.find(c => c?.name === 'uid_tt')?.value
 }
@@ -238,6 +257,11 @@ export function markAccountFailed(id, reason, permanent = false) {
   if (!a) return null
   a.lastError = reason
   a.lastUsedAt = new Date().toISOString()
+  const text = String(reason ?? '')
+  const ms = permanent
+    ? PERMANENT_FAILURE_COOLDOWN_MS
+    : (/710022004|风控|频控|710022002|timeout|超时/i.test(text) ? 5 * 60_000 : DEFAULT_FAILURE_COOLDOWN_MS)
+  accountCooldowns.set(id, Date.now() + ms)
   if (permanent) {
     a.disabledReason = reason
     a.enabled = false
@@ -253,6 +277,7 @@ export function markAccountFailed(id, reason, permanent = false) {
  * @returns {object|null} 更新后的账号条目。
  */
 export function markAccountOk(id, quota) {
+  accountCooldowns.delete(id)
   const pool = loadPool()
   const a = pool.accounts.find(x => x.id === id)
   if (!a) return null
@@ -274,15 +299,22 @@ export function markAccountOk(id, quota) {
 export function pickAccount(accounts) {
   const usable = accounts.filter(a => a.enabled !== false && !a.disabledReason)
   if (!usable.length) return undefined
-  const preferred = usable.find(a => a.preferred === true)
+  const now = Date.now()
+  const active = usable.filter(a => !isInCooldown(a.id, now))
+  // 只有所有可用账号都在冷却中时才兜底选冷却最早结束的；preferred 冷却中同样跳过。
+  const pool = active.length
+    ? active
+    : [...usable].sort((x, y) => cooldownUntilOf(x.id) - cooldownUntilOf(y.id))
+  if (!active.length) return pool[0]
+  const preferred = pool.find(a => a.preferred === true)
   if (preferred) return preferred
-  const withQuota = usable.filter(a => typeof a.quota?.total === 'number')
+  const withQuota = pool.filter(a => typeof a.quota?.total === 'number')
   if (withQuota.length) {
     return withQuota.sort((x, y) => (y.quota.total - x.quota.total) || 0)[0]
   }
-  const never = usable.filter(a => !a.lastUsedAt)
+  const never = pool.filter(a => !a.lastUsedAt)
   if (never.length) return never[0]
-  return usable.sort((x, y) => String(x.lastUsedAt).localeCompare(String(y.lastUsedAt)))[0]
+  return pool.sort((x, y) => String(x.lastUsedAt).localeCompare(String(y.lastUsedAt)))[0]
 }
 
 /**
@@ -312,6 +344,7 @@ export function listPoolAccounts() {
 
 /** 启用或停用指定账号。 */
 export function setAccountEnabled(id, enabled) {
+  if (enabled) accountCooldowns.delete(id)
   const pool = loadPool()
   const a = pool.accounts.find(x => x.id === id)
   if (!a) return { ok: false, error: `未找到账号：${id}` }
@@ -357,6 +390,7 @@ export function renameAccount(id, label) {
 
 /** 从账号池移除账号并安全清理其独立凭据目录。 */
 export function removeAccount(id) {
+  accountCooldowns.delete(id)
   const pool = loadPool()
   const target = pool.accounts.find(x => x.id === id)
   if (!target) return { ok: false, error: `未找到账号：${id}` }
@@ -393,9 +427,27 @@ export async function withAccountFailover({ call, accounts } = {}) {
   }
 
   const tried = []
-  const ordered = [picked, ...list.filter(a => a.id !== picked.id && a.enabled !== false && !a.disabledReason)]
+  const seen = new Set()
+  const ordered = []
+  const pushUnique = a => {
+    if (!a || seen.has(a.id)) return
+    seen.add(a.id)
+    ordered.push(a)
+  }
+  pushUnique(picked)
+  // 剩余候选按 pickAccount 顺序/额度排序（非冷却优先），且不重复尝试刚失败的号
+  const rest = list.filter(a => a.id !== picked.id && a.enabled !== false && !a.disabledReason)
+  while (rest.length) {
+    const next = pickAccount(rest)
+    if (!next) break
+    pushUnique(next)
+    const idx = rest.indexOf(next)
+    if (idx >= 0) rest.splice(idx, 1)
+    else rest.shift()
+  }
   let lastMessage = ''
   for (const account of ordered) {
+    if (tried.some(t => t === account.id)) continue
     const cookie = accountCookieHeader(account)
     if (!cookie) {
       tried.push(account.id + '(无凭据)')

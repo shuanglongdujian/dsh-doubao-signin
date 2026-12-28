@@ -5,11 +5,13 @@
  * 仅处理 Muse 会话所需的 `hatch_sess`、`hatch_vml`、`hatch_native_auth_device`、`hatch_gw` Cookie，
  * 支持任意格式导入（Cookie 请求头 / Chrome 导出 JSON 数组 / 键值对象），
  * 并支持通过 `/api/session` + `/api/hatch/vm/wake` 续签会话与唤醒云端 VM。
+ * 凭据以 JSON 明文保存在本地文件，依赖 `0o600` 文件权限（POSIX ACL）限制为仅当前用户可读写，
+ * Windows 下继承用户私有 `%USERPROFILE%\.dsh` 目录的 NTFS ACL。
  *
  * @module src/muse-store.js
  */
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { museFetch } from './muse-net.js'
@@ -353,8 +355,9 @@ function writeAtomicJson(filePath, value) {
   mkdirSync(dir, { recursive: true })
   const tmp = join(dir, `.muse-tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.json`)
   try {
-    writeFileSync(tmp, JSON.stringify(value, null, 2), 'utf8')
+    writeFileSync(tmp, JSON.stringify(value, null, 2), { encoding: 'utf8', mode: 0o600 })
     renameSync(tmp, filePath)
+    try { chmodSync(filePath, 0o600) } catch { /* Windows 等不支持完整 POSIX mode 的平台忽略 */ }
   } finally {
     if (existsSync(tmp)) {
       try { unlinkSync(tmp) } catch { /* ignore */ }

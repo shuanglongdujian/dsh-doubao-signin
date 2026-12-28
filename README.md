@@ -48,7 +48,7 @@
 
 从 [GitHub Releases](https://github.com/shuanglongdujian/dsh-doubao-signin/releases) 下载所需版本的 **Source code (zip)** 并解压，或用 Git 克隆仓库。在解压或克隆后的项目根目录打开终端。
 
-每个版本的 Release 还附带离线包 `dsh-doubao-signin-<版本>.tgz`：解压源码包后运行 `node scripts/install-dsh.mjs --source <tgz 的完整路径>`，无需访问 npm 或 git 即可安装。
+每个版本的 Release 还附带离线包 `dsh-doubao-signin-<版本>.tgz`：可以直接在 DSH 设置页的**官方插件管理器**里从本地文件安装；也可以用脚本 `node scripts/install-dsh.mjs --source <tgz 的完整路径>`（脚本会自动使用 DSH 内置 pnpm 或随 Node 自带的 npm，失败时自动回滚 profile 配置）。
 
 **Windows PowerShell**
 
@@ -66,7 +66,7 @@ DSH_NODE="$HOME/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node
 "$DSH_NODE" scripts/install-dsh.mjs
 ```
 
-找不到 DSH 内置 Node 时，命令会使用系统的 Node.js，需要 22.19.0 或更新版本。看到安装完成提示后，完全退出并重启 DSH。卸载时在安装命令末尾加上 `--uninstall`。
+找不到 DSH 内置 Node 时，命令会使用系统的 Node.js，需要 22.19.0 或更新版本。不带 `--source` 直接运行脚本默认以 `link:` 方式指向当前解压目录（适合开发调试，移动或删除该目录后插件会失效；日常使用建议 `--source` 传 `.tgz` 或走官方插件管理器）。看到安装完成提示后，完全退出并重启 DSH。卸载时在安装命令末尾加上 `--uninstall`。
 
 </details>
 
@@ -117,7 +117,7 @@ npm run gateway
 |---|---|
 | **Muse 多模态通道**（`muse-image` / `muse-video` / `muse-spark`） | 在 DSH「设置 → 豆包 → Muse 引擎」登录或导入 Cookie 后自动解锁，支持与 Seedream 同屏 A/B 对比及卡死页自动恢复 |
 | **第三生图引擎 `gpt-image`** | 在 DSH「反代网关」或 `/ui` 填写 OpenAI 兼容 `/images/generations` 地址（或切换本机已登录浏览器模式），共用同一份 `~/.dsh/doubao-signin/gpt-image.json`，就绪后自动解锁并加入三引擎 A/B/C 对比 |
-| **OpenAI / Anthropic / Vision / MCP 网关** | 在设置页开启 `openaiGatewayEnabled` 或独立跑 `npm run gateway` / `npm run mcp`；支持 `--host 0.0.0.0 --key`（远程访问强制鉴权） |
+| **OpenAI / Anthropic / Vision / MCP 网关** | 在设置页开启 `openaiGatewayEnabled`（保存后约 1.5 秒内自动启停生效）或用 `npx -y --package dsh-doubao-signin doubao-gateway` 独立运行；未手动设 Key 时自动生成/复用 `~/.dsh/doubao-signin/gateway-local-token` 强制鉴权 |
 | **ComfyUI 零依赖节点包** | 执行 `npm run install:comfyui -- --comfyui "你的ComfyUI目录"`，零额外 pip 依赖直接接入 5 个云端节点与 3 套拖入即跑工作流 |
 
 ---
@@ -223,9 +223,11 @@ curl -s http://127.0.0.1:8793/mcp -H "Content-Type: application/json" -d '{"json
 | 配置项 / 环境变量 | 默认值 | 说明 |
 |---|---|---|
 | `ephemeral` / `DOUBAO_EPHEMERAL` | `true` (`1`) | 优先使用原生无痕。工作模型完成后尝试用原账号清理本次会话，清理失败时上游可能保留记录。 |
-| `openaiGatewayEnabled` | `false`（patch 默认 `true`） | 是否随 DSH 启动本机 OpenAI / Anthropic / Vision / MCP 网关 |
+| `autoCheckin` | `false` | 是否在插件启动后自动执行每日签到（默认关闭，可在设置页开启） |
+| `hiddenModels` | 非核心模型列表 | 默认只让 `doubao-smart`、`doubao`、`doubao-expert` 出现在模型选择器；其余模型在设置页「模型」里勾选即可重新显示 |
+| `openaiGatewayEnabled` | `false`（patch 同样为 `false`） | 是否随 DSH 启动本机 OpenAI / Anthropic / Vision / MCP 网关（修改后热生效） |
 | `openaiGatewayPort` / `DOUBAO_GATEWAY_PORT` | `8793` | 网关监听端口（默认仅绑定 `127.0.0.1`） |
-| `openaiGatewayKey` / `DOUBAO_GATEWAY_KEY` | `""` | 可选访问密钥（`--host 0.0.0.0` 远程访问时强制要求） |
+| `openaiGatewayKey` / `DOUBAO_GATEWAY_KEY` | `""`（自动生成） | 网关访问密钥；留空时自动读写 `~/.dsh/doubao-signin/gateway-local-token` 并强制 Bearer/x-api-key 鉴权，设置页网关面板可复制 |
 | `allowSpend` / `allowVideoSpend` | `true` / `true` | 生图 / 生视频消费总开关（关闭后仅放行 `dryRun`） |
 | `minCreditsToKeep` | `0` | 余额保护底线（剩余额度 `<=` 此值自动停用创作并触发 `doubao-smart` 省流） |
 | `notifyDesktop` / `notifyWebhookUrl` | `true` / `""` | 长任务完结桌面通知与飞书/钉钉/企微/Telegram 汇总推送 |

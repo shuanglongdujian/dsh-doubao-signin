@@ -9,7 +9,9 @@
  * @module src/upload.js
  */
 import { createHash, createHmac } from 'node:crypto'
+import { lookup as dnsLookup } from 'node:dns/promises'
 import { readFileSync, statSync } from 'node:fs'
+import { isIP } from 'node:net'
 import { basename, extname } from 'node:path'
 
 /** 单次参考图/文件上传体积上限（20 MiB，先 stat 再读盘，防大文件撑爆内存）。 */
@@ -31,6 +33,198 @@ export function sniffImageMagic(buf) {
   if (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp' && /(?:avif|avis|heic|mif1)/.test(buf.subarray(8, 12).toString('ascii'))) return 'avif'
   return ''
 }
+
+/**
+ * 严格图片魔数检测（仅 PNG/JPEG/WebP/GIF，不含 BMP/AVIF 等可选格式）。
+ * @param {Buffer|Uint8Array} bytes - 文件字节。
+ * @returns {''|'png'|'jpg'|'webp'|'gif'} 图片格式标识，不匹配返回空串。
+ */
+export function sniffStrictImageMagic(bytes) {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes ?? [])
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+    && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) return 'png'
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpg'
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'webp'
+  if (buf.length >= 6 && (buf.subarray(0, 6).toString('ascii') === 'GIF87a' || buf.subarray(0, 6).toString('ascii') === 'GIF89a')) return 'gif'
+  return ''
+}
+
+/**
+ * 校验字节是否为受支持的真实图片（PNG/JPEG/WebP/GIF），不匹配直接抛错。
+ * @param {Buffer|Uint8Array} bytes - 图片字节。
+ * @param {string} [label] - 错误提示中的来源描述。
+ * @returns {{format: string, mime: string}} 图片格式与 MIME。
+ */
+export function assertRealImageBytes(bytes, label = '参考图片') {
+  const format = sniffStrictImageMagic(bytes)
+  if (!format) {
+    throw new Error(`安全拦截：${label} 不是有效的图片文件（仅允许 PNG/JPEG/WebP/GIF，魔数校验未通过）`)
+  }
+  const mime = format === 'jpg' ? 'image/jpeg' : `image/${format}`
+  return { format, mime }
+}
+
+function isPrivateIpv4(address) {
+  const parts = address.split('.').map(Number)
+  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return true
+  const [a, b] = parts
+  return a === 0
+    || a === 10
+    || a === 127
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168)
+    || a >= 224
+}
+
+/**
+ * 判断 IP 地址是否为回环、私网、链路本地、ULA 或保留地址（IPv4-mapped IPv6 亦会被识别）。
+ * @param {string} address - IP 地址。
+ * @returns {boolean} 是否属于内网/特殊地址。
+ */
+export function isPrivateOrLocalIp(address) {
+  const raw = String(address ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0]
+  const mapped = raw.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/)
+  if (mapped) return isPrivateIpv4(mapped[1])
+  const family = isIP(raw)
+  if (family === 4) return isPrivateIpv4(raw)
+  if (family === 6) {
+    return raw === '::' || raw === '::1' || raw.startsWith('fc') || raw.startsWith('fd') || /^fe[89ab]/.test(raw) || raw.startsWith('ff:')
+  }
+  return true
+}
+
+function isLoopbackIp(address) {
+  const raw = String(address ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0]
+  if (raw === '::1') return true
+  const mapped = raw.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/)
+  if (mapped) return mapped[1].startsWith('127.')
+  return isIP(raw) === 4 && raw.startsWith('127.')
+}
+
+/**
+ * 校验远端 URL 协议与目标主机 IP，拦截 SSRF（回环/私网/链路本地/0.0.0.0/IPv6 ULA 等）。
+ * @param {string} urlString - 待访问 URL。
+ * @param {object} [opts] - `{ allowPrivateHosts, lookupFn, allowLoopback }`。
+ * @returns {Promise<URL>} 解析后的 URL 对象。
+ */
+export async function assertSafeRemoteUrl(urlString, opts = {}) {
+  const { allowPrivateHosts = false, lookupFn = dnsLookup, allowLoopback = false } = opts
+  const u = urlString instanceof URL ? urlString : new URL(String(urlString))
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new Error(`不支持的下载协议（SSRF 防护）: ${u.protocol}`)
+  }
+  if (allowPrivateHosts) return u
+  const hostname = u.hostname.replace(/^\[|\]$/g, '')
+  if (isIP(hostname)) {
+    if (allowLoopback && isLoopbackIp(hostname)) return u
+    if (isPrivateOrLocalIp(hostname)) throw new Error(`安全拦截：禁止访问内网/本地地址 ${hostname}（SSRF 防护）`)
+    return u
+  }
+  let records
+  try {
+    records = await lookupFn(hostname, { all: true, verbatim: true })
+  } catch (err) {
+    throw new Error(`无法解析目标主机 ${hostname}（SSRF 检查失败）: ${err?.message ?? err}`)
+  }
+  const list = Array.isArray(records) ? records : (records ? [records] : [])
+  if (!list.length) throw new Error(`目标主机 ${hostname} 无 DNS 解析结果`)
+  for (const rec of list) {
+    const addr = typeof rec === 'string' ? rec : rec?.address
+    if (allowLoopback && isLoopbackIp(addr)) continue
+    if (isPrivateOrLocalIp(addr)) {
+      throw new Error(`安全拦截：目标主机 ${hostname} 解析到内网/保留地址 ${addr}（SSRF 防护）`)
+    }
+  }
+  return u
+}
+
+/**
+ * 通过流式 reader 读取响应体，边读边累计字节并在超限时立即取消流（避免 arrayBuffer 全量入内存）。
+ * @param {object} res - fetch Response 兼容对象。
+ * @param {number} maxBytes - 最大字节数。
+ * @param {string} [label] - 错误描述标签。
+ * @returns {Promise<Buffer>} 响应字节。
+ */
+export async function readResponseBodyWithLimit(res, maxBytes, label = '下载内容') {
+  const limit = Math.max(1, Number(maxBytes) || 1)
+  const contentLength = Number(res?.headers?.get?.('content-length') || res?.headers?.['content-length'] || 0)
+  if (Number.isFinite(contentLength) && contentLength > limit) {
+    try { await res.body?.cancel?.() } catch { /* ignore */ }
+    throw new Error(`${label}超过大小上限（Content-Length ${contentLength} > ${limit} bytes）`)
+  }
+  const chunks = []
+  let total = 0
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader()
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!value?.byteLength) continue
+        total += value.byteLength
+        if (total > limit) {
+          try { await reader.cancel('exceeded limit') } catch { /* ignore */ }
+          throw new Error(`${label}超过大小上限 ${limit} bytes（流式累计超限已取消）`)
+        }
+        chunks.push(Buffer.from(value))
+      }
+    } finally {
+      try { reader.releaseLock?.() } catch { /* ignore */ }
+    }
+  } else if (typeof res.arrayBuffer === 'function') {
+    const ab = await res.arrayBuffer()
+    const buf = Buffer.from(ab)
+    total = buf.length
+    if (total > limit) throw new Error(`${label}超过大小上限 ${limit} bytes`)
+    chunks.push(buf)
+  } else {
+    throw new Error(`${label}响应对象不支持流式读取`)
+  }
+  return Buffer.concat(chunks, total)
+}
+
+/**
+ * 安全下载 http(s) 资源（SSRF 地址校验 + manual 重定向最多 3 次 + 流式体积上限）。
+ * 供参考图、Muse 参考图等链路共用（不依赖 DOM）。
+ * @param {string} url - 初始 URL。
+ * @param {object} [opts] - `{ maxBytes, allowPrivateHosts, fetchImpl, signal, headers, lookupFn, label }`。
+ * @returns {Promise<{bytes: Buffer, response: object, finalUrl: string}>} 下载结果。
+ */
+export async function fetchRemoteBytesSafe(url, opts = {}) {
+  const {
+    maxBytes = MAX_UPLOAD_MEDIA_BYTES,
+    allowPrivateHosts = false,
+    fetchImpl = fetch,
+    signal,
+    headers = {},
+    lookupFn = dnsLookup,
+    label = '远端资源',
+  } = opts
+  let current = String(url)
+  const maxRedirects = 3
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    await assertSafeRemoteUrl(current, { allowPrivateHosts, lookupFn })
+    const res = await fetchImpl(current, { method: 'GET', headers, redirect: 'manual', signal })
+    const status = Number(res?.status ?? (res?.ok ? 200 : 0))
+    if (status >= 300 && status < 400) {
+      try { await res.body?.cancel?.() } catch { /* ignore */ }
+      if (hop === maxRedirects) throw new Error(`${label}重定向次数超过 ${maxRedirects} 次`)
+      const loc = res.headers?.get?.('location') || res.headers?.location
+      if (!loc) throw new Error(`${label}返回 ${status} 但缺少 Location`)
+      current = new URL(loc, current).href
+      continue
+    }
+    if (!(res?.ok ?? (status >= 200 && status < 300))) {
+      try { await res.body?.cancel?.() } catch { /* ignore */ }
+      throw new Error(`下载${label}失败（HTTP ${status}）`)
+    }
+    const bytes = await readResponseBodyWithLimit(res, maxBytes, label)
+    return { bytes, response: res, finalUrl: current }
+  }
+  throw new Error(`${label}下载重定向失败`)
+}
+
 import { crc32 } from 'node:zlib'
 import { buildDirectHeaders, buildDirectQuery, installSystemCaCertificates } from './direct.js'
 
@@ -194,8 +388,8 @@ export async function resolveMediaSourceBytes(source, opts = {}) {
       throw new Error(`媒体文件体积 (${Math.round(buf.length / 1024 / 1024 * 10) / 10} MiB) 超过上限 ${Math.round(maxBytes / 1024 / 1024)} MiB`)
     }
     const detected = sniffImageMagic(buf)
-    if (requireImage && !detected) {
-      throw new Error(`安全拦截：${label} 不是受支持的真实图片文件（魔数校验未通过，仅允许 PNG/JPEG/WEBP/GIF/BMP/AVIF）`)
+    if (requireImage && !['png', 'jpg', 'gif', 'webp'].includes(detected)) {
+      throw new Error(`安全拦截：${label} 不是受支持的真实图片文件（魔数校验未通过，仅允许 PNG/JPEG/WEBP/GIF）`)
     }
     return detected
   }
@@ -215,9 +409,14 @@ export async function resolveMediaSourceBytes(source, opts = {}) {
   }
 
   if (/^https?:\/\//i.test(raw)) {
-    const res = await fetchImpl(raw, { signal })
-    if (!res.ok) throw new Error(`下载参考文件失败（HTTP ${res.status}）`)
-    const bytes = Buffer.from(await res.arrayBuffer())
+    const { bytes } = await fetchRemoteBytesSafe(raw, {
+      fetchImpl,
+      signal,
+      maxBytes,
+      allowPrivateHosts: opts.allowPrivateHosts === true,
+      lookupFn: opts.lookupFn,
+      label: '参考文件',
+    })
     const detected = enforceImageMagic(bytes, raw)
     let cleanName = 'media.png'
     try { cleanName = basename(new URL(raw).pathname) || cleanName } catch { /* ignore */ }

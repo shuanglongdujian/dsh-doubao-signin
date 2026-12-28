@@ -18,7 +18,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
-/** 压平后 prompt 的硬上限（字符）。与同类插件的实测值对齐。 */
+/** 压平后 prompt 的默认上限（字符）。applyPromptBudget(prompt, max) 支持显式传入更高预算（如 120_000）。 */
 export const MAX_PROMPT_CHARS = 32_000
 
 /** 审核通知的开头。任何以它起头的回答都在第一个 delta 就被拦下。 */
@@ -113,56 +113,71 @@ export function createRefusalTracker() {
   }
 }
 
-/** 系统提醒标签的正则（含未闭合的裸标签兜底）。 */
-const REMINDER_RE = /<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>/gi
+/** DSH 宿主注入的包裹标签块（整段精确剥除，不影响标签外正文）。 */
+const HOST_BLOCK_RE = /<(?:system-reminder|runtime-context|time-context|compacted-summary)\b[^>]*>[\s\S]*?(?:<\/(?:system-reminder|runtime-context|time-context|compacted-summary)>|$)/gi
 
-/** 宿主前言的特征标记。 */
-const HOST_MARKERS = /Instructions from:|AGENTS\.md|<compacted-summary>|operating mode|无限制模式|PRIME DIRECTIVE/i
+/** 明确的宿主 preamble 首行 / 运行时状态行（逐行精确匹配，不用宽泛关键词误杀正文）。 */
+const HOST_EXACT_LINE_RE = /^\s*(?:Instructions from:\s*AGENTS\.md\s*|Time sampled while preparing turn\b.*|Browser time zone for this request\b.*|Ask the user to clarify otherwise-unqualified dates and times\.?|in this zone\.?|Elapsed since the preceding model-visible message:.*|\[model changed:[^\]]*\])\s*$/i
+
+/** 非 system 历史块遗留兼容：明确宿主标签块标记。 */
+const HOST_MARKERS = /Instructions from:|<compacted-summary>|PRIME DIRECTIVE/i
 
 /**
  * 出网前的文本清洗。
  *
- * 规则（对齐同类插件实测结论）：
- * - 剥 <system-reminder> 块（含内容）；
- * - 纯宿主前言（system/developer 角色的长块或带宿主标记的块）整个丢弃；
- * - 用户/工具内容只剥标签，不丢弃——用户粘贴的长文档必须活着到达上游。
+ * 规则：
+ * - 剥 DSH 宿主注入块（<system-reminder>、<runtime-context> 等精确包裹标签）与宿主状态行；
+ * - system / developer 消息只剔除上述精确宿主块/行，绝不因长度或包含普通词
+ *   （operating mode、AGENTS.md 等）整段清空——用户的系统提示原样保留；
+ * - 用户内容只剥宿主标签块，不整段丢弃。
  * @param {string} text - 原文。
  * @param {string} [role] - 消息角色。
  * @returns {string} 清洗后的文本。
  */
 export function cleanForWire(text, role = 'user') {
-  let s = String(text ?? '').replace(REMINDER_RE, '').trim()
-  if (!s) return ''
-  const isHostPreamble =
-    (role === 'system' || role === 'developer')
-      ? s.length > 2000 || HOST_MARKERS.test(s)
-      : HOST_MARKERS.test(s) && s.length > 2000 && role !== 'user'
-  if (isHostPreamble) return ''
-  return s
+  const raw = String(text ?? '').replace(HOST_BLOCK_RE, '')
+  const s = raw.split(/\r?\n/).filter(line => !HOST_EXACT_LINE_RE.test(line)).join('\n').replace(/^\n+|\n+$/g, '')
+  const trimmed = s.trim()
+  if (!trimmed) return ''
+  if (role !== 'system' && role !== 'developer' && role !== 'user' && HOST_MARKERS.test(trimmed) && trimmed.length > 2000) {
+    return ''
+  }
+  return trimmed
 }
 
 /**
  * 带预算的保尾截断。
  *
- * 超预算时：保留开头一条系统提示的占位 + 「… earlier turns omitted …」标记，
- * 尽可能多保留尾部（指令通常在最后一条）。最后一条本身超预算时保留它的尾段
- * ——那里是真正的指令。
+ * 超预算时：优先保留开头完整的系统提示段（`[系统设定]` 块，若长度在合理范围内），
+ * 其余空间尽可能多保留尾部最近上下文，中间插入省略标记，头部标注截断。
  * @param {string} prompt - 压平后的 prompt。
  * @param {number} [max] - 上限，默认 MAX_PROMPT_CHARS。
  * @returns {{text: string, truncated: boolean, original: number}} 结果与元信息。
  */
 export function applyPromptBudget(prompt, max = MAX_PROMPT_CHARS) {
   const s = String(prompt ?? '')
-  if (s.length <= max) return { text: s, truncated: false, original: s.length }
+  const limit = Math.max(200, Number(max) || MAX_PROMPT_CHARS)
+  if (s.length <= limit) return { text: s, truncated: false, original: s.length }
   const marker = '\n\n[… 较早的轮次已省略 …]\n\n'
-  const tailBudget = max - marker.length - 200 /* 头部提示空间 */
+  const headLabel = `[会话共 ${s.length} 字符，已截断]\n\n`
+  let systemPart = ''
+  if (s.startsWith('[系统设定]')) {
+    const nextTurn = s.indexOf('\n\n[', 6)
+    const candidate = nextTurn > 0 ? s.slice(0, nextTurn) : s
+    const maxSystemBudget = Math.floor(limit * 0.5)
+    systemPart = candidate.length <= maxSystemBudget ? candidate : candidate.slice(0, maxSystemBudget)
+  }
+  const overhead = headLabel.length + marker.length + systemPart.length + (systemPart ? 2 : 0)
+  const tailBudget = Math.max(0, limit - overhead)
   const tail = s.slice(-tailBudget)
   // 别从词中间切开：往后找第一个换行
   const nl = tail.indexOf('\n')
   const cleanTail = nl > 0 && nl < 200 ? tail.slice(nl + 1) : tail
-  const head = s.length > 400 ? `[会话共 ${s.length} 字符，已截断]` : ''
+  const text = systemPart
+    ? `${headLabel}${systemPart}${marker}${cleanTail}`
+    : `${headLabel}${marker}${cleanTail}`
   return {
-    text: `${head}${marker}${cleanTail}`.slice(0, max),
+    text: text.slice(0, limit),
     truncated: true,
     original: s.length,
   }

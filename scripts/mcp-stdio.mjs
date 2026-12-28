@@ -46,11 +46,38 @@ function logErr(msg) {
   process.stderr.write(`[doubao-muse-mcp] ${msg}\n`)
 }
 
+function isLoopbackGatewayUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl)
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1'
+  } catch {
+    return false
+  }
+}
+
+function assertGatewayForwardingAllowed(targetUrl) {
+  if (isLoopbackGatewayUrl(targetUrl)) return
+  if (process.env.DOUBAO_MCP_ALLOW_REMOTE !== '1') {
+    throw new Error(`安全拦截：拒绝向非本机回环 MCP 网关转发请求（${targetUrl}）。如确需远程转发，请显式设置 DOUBAO_MCP_ALLOW_REMOTE=1 并使用 HTTPS 地址。`)
+  }
+  if (new URL(targetUrl).protocol !== 'https:') {
+    throw new Error(`安全拦截：远程 MCP 网关必须使用 HTTPS（当前为 ${new URL(targetUrl).protocol}），拒绝携带 Bearer Key 明文传输`)
+  }
+}
+
 async function isGatewayAlive(mcpUrl) {
   const healthUrl = mcpUrl.replace(/\/mcp$/, '/health')
   try {
     const r = await fetch(healthUrl, { signal: AbortSignal.timeout(1500) })
-    return r.ok
+    if (!r.ok) return false
+    const body = await r.json().catch(() => null)
+    // 校验健康检查响应确实来自本插件网关，避免把任意 200 页面误认为本网关后转发 Bearer Key
+    return Boolean(body && typeof body === 'object' && (
+      body.service === 'dsh-doubao-signin' ||
+      body.role === 'free-media-hub' ||
+      (body.ok === true && (body.role || body.service))
+    ))
   } catch {
     return false
   }
@@ -58,6 +85,7 @@ async function isGatewayAlive(mcpUrl) {
 
 async function ensureBackend() {
   if (embeddedServer) return activeMcpUrl
+  assertGatewayForwardingAllowed(activeMcpUrl)
   if (await isGatewayAlive(activeMcpUrl)) return activeMcpUrl
   if (noAutostart) return activeMcpUrl
 

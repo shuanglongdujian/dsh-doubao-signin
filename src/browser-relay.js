@@ -10,8 +10,9 @@
  *
  * @module src/browser-relay.js
  */
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import net from 'node:net'
 import { join } from 'node:path'
 import { accountBrowserProfileDir, browserProfileDir, findBrowser } from './login.js'
 import { CdpClient, listTargets } from './checkin.js'
@@ -20,9 +21,72 @@ export const RELAY_CHAT_URL = 'https://www.doubao.com/chat/'
 export const DEFAULT_RELAY_PORT = 9334
 
 let relayQueue = Promise.resolve()
+/** 本插件进程拉起的浏览器实例集合：{ child, port, profile }。 */
+const ownedBrowsers = new Set()
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+function canBindPort(port) {
+  return new Promise(resolve => {
+    const srv = net.createServer()
+    srv.once('error', () => resolve(false))
+    srv.once('listening', () => srv.close(() => resolve(true)))
+    srv.listen(port, '127.0.0.1')
+  })
+}
+
+function pickFreePort() {
+  return new Promise(resolve => {
+    const srv = net.createServer()
+    srv.once('error', () => resolve(0))
+    srv.once('listening', () => {
+      const addr = srv.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      srv.close(() => resolve(port))
+    })
+    srv.listen(0, '127.0.0.1')
+  })
+}
+
+function isAlive(entry) {
+  return entry?.child && entry.child.exitCode === null && entry.child.signalCode === null
+}
+
+function killOwnedEntry(entry) {
+  if (!entry || !entry.child || !isAlive(entry)) return
+  const pid = entry.child.pid
+  try {
+    if (process.platform === 'win32' && pid) {
+      spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+    } else {
+      entry.child.kill('SIGTERM')
+    }
+  } catch { /* 已退出 */ }
+  ownedBrowsers.delete(entry)
+}
+
+/**
+ * 关闭本插件拉起的全部独立中转浏览器子进程（插件卸载/退出时调用）。
+ * 不会关闭外部已存在的非本插件浏览器。
+ */
+export async function closeBrowserRelay() {
+  const entries = [...ownedBrowsers]
+  ownedBrowsers.clear()
+  for (const entry of entries) killOwnedEntry(entry)
+  const deadline = Date.now() + 2500
+  while (Date.now() < deadline && entries.some(isAlive)) await sleep(100)
+  for (const entry of entries) {
+    if (isAlive(entry) && entry.child.exitCode === null) {
+      try { entry.child.kill('SIGKILL') } catch { /* ignore */ }
+    }
+  }
+}
+
+/** 测试辅助：当前插件托管的浏览器实例数。 */
+export function _ownedRelayBrowserCount() {
+  return [...ownedBrowsers].filter(isAlive).length
 }
 
 /**
@@ -41,22 +105,46 @@ export function browserRelayAvailable(opts = {}) {
 }
 
 async function ensureRelayTarget(opts = {}) {
-  const port = opts.port ?? DEFAULT_RELAY_PORT
-  const findPage = async () => {
+  const explicitPort = Number.isInteger(opts.port) && opts.port > 0 ? opts.port : null
+  const findPage = async port => {
     const targets = await listTargets(port)
     return targets.find(t => t.type === 'page' && /^https:\/\/www\.doubao\.com\//i.test(t.url ?? ''))
   }
 
-  try {
-    const existing = await findPage()
-    if (existing?.webSocketDebuggerUrl) return existing
-  } catch {
-    // 尚无运行中的中转浏览器，下面启动一个
+  // 1. 优先复用本插件已拉起的浏览器实例（同 profile），避免重复开窗口和端口冲突。
+  const profile = opts.accountId ? accountBrowserProfileDir(opts.accountId) : browserProfileDir()
+  for (const entry of [...ownedBrowsers]) {
+    if (!isAlive(entry) || entry.profile !== profile) {
+      if (!isAlive(entry)) ownedBrowsers.delete(entry)
+      continue
+    }
+    if (explicitPort && entry.port !== explicitPort) continue
+    try {
+      const existing = await findPage(entry.port)
+      if (existing?.webSocketDebuggerUrl) {
+        opts._resolvedPort = entry.port
+        return existing
+      }
+    } catch { /* 进程还活着但页面还没出来，继续尝试重启 */ }
+    killOwnedEntry(entry)
+  }
+
+  // 2. 显式指定了 port 且外部已有可访问的同源页面时直接复用（兼容高级用户外部指定端口）。
+  if (explicitPort) {
+    try {
+      const existing = await findPage(explicitPort)
+      if (existing?.webSocketDebuggerUrl) return existing
+    } catch { /* 端口未监听 */ }
+  }
+
+  // 3. 选择端口：默认端口空闲则用，被其他进程占用则自动分配空闲端口，避免冲突或误连别人的调试端口。
+  let port = explicitPort ?? DEFAULT_RELAY_PORT
+  if (!(await canBindPort(port))) {
+    port = (await pickFreePort()) || DEFAULT_RELAY_PORT
   }
 
   const exe = opts.browserPath || findBrowser(opts.env, opts.platform)
   if (!exe) throw new Error('找不到 Chrome 或 Edge，无法启动独立浏览器中转')
-  const profile = opts.accountId ? accountBrowserProfileDir(opts.accountId) : browserProfileDir()
   const child = spawn(exe, [
     `--remote-debugging-port=${port}`,
     `--user-data-dir=${profile}`,
@@ -65,19 +153,27 @@ async function ensureRelayTarget(opts = {}) {
     '--no-default-browser-check',
     '--disable-features=Translate',
     RELAY_CHAT_URL,
-  ], { detached: true, stdio: 'ignore' })
-  child.unref()
+  ], { stdio: 'ignore', windowsHide: true })
+  const entry = { child, port, profile }
+  ownedBrowsers.add(entry)
+  const drop = () => ownedBrowsers.delete(entry)
+  child.once('exit', drop)
+  child.once('error', drop)
 
   const deadline = Date.now() + (opts.launchTimeoutMs ?? 20_000)
   while (Date.now() < deadline) {
     try {
-      const target = await findPage()
-      if (target?.webSocketDebuggerUrl) return target
+      const target = await findPage(port)
+      if (target?.webSocketDebuggerUrl) {
+        opts._resolvedPort = port
+        return target
+      }
     } catch {
       // 启动中
     }
     await sleep(400)
   }
+  killOwnedEntry(entry)
   throw new Error(`独立中转浏览器调试端口(${port})未就绪；若「扫码登录」窗口仍开着或浏览器目录被占用，请先关闭后重试`)
 }
 
@@ -111,7 +207,7 @@ async function waitForComposer(cdp, timeoutMs) {
     })
     const val = res?.result?.value
     if (val?.captchaWall) {
-      throw new Error('独立浏览器页面弹出人机验证（滑块），请先在打开的浏览器窗口手工完成验证，再点击设置页「解除风控冷却」重试（插件不会绕过验证码）')
+      throw new Error('独立中转浏览器弹出人机验证（滑块）。中转窗口默认在后台无界面运行，无法直接拖动滑块；请稍后再试，或先在设置页点「扫码登录」完成一次验证（插件不会自动绕过验证码）')
     }
     if (val?.ready) return
     if (val?.loginWall) throw new Error('独立浏览器需要重新扫码登录后才能中转请求')

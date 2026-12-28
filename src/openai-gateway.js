@@ -10,7 +10,8 @@
 import pluginPackage from '../package.json' with { type: 'json' }
 import { createServer } from 'node:http'
 import { timingSafeEqual, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { basename, extname, resolve, sep } from 'node:path'
 import { CREATIVE_MODELS, MODELS, isGptImageModel, isMuseModel } from './protocol.js'
 import { parseModelMode } from './doubao-engine.js'
@@ -44,6 +45,32 @@ function sniffImageExt(buf, fallback = 'png') {
  * @param {string} mediaRoot - 媒体根目录。
  * @returns {string} 可直接交给 studio 的路径或 URL。
  */
+let lastUploadCleanupAt = 0
+const UPLOAD_CLEANUP_INTERVAL_MS = 10 * 60_000
+const UPLOAD_MAX_AGE_MS = 24 * 60 * 60_000
+
+/** 轻量清理 uploads 下超过 24h 的临时参考图 ref-*（每 10 分钟最多扫一次，失败静默）。 */
+export function cleanupExpiredUploads(mediaRoot, { force = false, now = Date.now() } = {}) {
+  if (!force && now - lastUploadCleanupAt < UPLOAD_CLEANUP_INTERVAL_MS) return 0
+  lastUploadCleanupAt = now
+  let removed = 0
+  try {
+    const dir = resolve(mediaRoot, 'uploads')
+    for (const name of readdirSync(dir)) {
+      if (!name.startsWith('ref-')) continue
+      try {
+        const filePath = resolve(dir, name)
+        const st = statSync(filePath)
+        if (st.isFile() && now - st.mtimeMs > UPLOAD_MAX_AGE_MS) {
+          unlinkSync(filePath)
+          removed += 1
+        }
+      } catch { /* 单个文件清理失败忽略 */ }
+    }
+  } catch { /* 目录不存在或不可读时忽略 */ }
+  return removed
+}
+
 export function materializeReferenceInput(raw, mediaRoot) {
   const val = String(raw ?? '').trim()
   if (!val) return ''
@@ -58,6 +85,7 @@ export function materializeReferenceInput(raw, mediaRoot) {
   }
   const ext = sniffImageExt(buf, declared)
   if (!ext) throw new RequestError(400, 'unsupported_image_type', '不支持的参考图格式，仅支持 PNG/JPEG/WebP/GIF。')
+  cleanupExpiredUploads(mediaRoot)
   const dir = resolve(mediaRoot, 'uploads')
   mkdirSync(dir, { recursive: true })
   const filePath = resolve(dir, `ref-${Date.now()}-${randomUUID().slice(0, 8)}.${ext}`)
@@ -84,6 +112,22 @@ function safeEqual(a, b) {
   return bufA.length === bufB.length && timingSafeEqual(bufA, bufB)
 }
 
+/** 脱敏错误消息里的本机绝对路径，避免通过 5xx 响应泄漏目录结构。 */
+function redactLocalPaths(raw) {
+  const text = String(raw ?? '')
+  const home = homedir()
+  let out = home && text.includes(home) ? outSplitReplace(text, home, '<HOME>') : text
+  out = out
+    .replace(/[A-Za-z]:\\(?:[^\\/\s:*?"<>|]+\\)*[^\\/\s:*?"<>|]*/g, '<path>')
+    .replace(/\/(?:Users|home|root|tmp|var|private)\/[^\s'"<>]*/g, '<path>')
+    .replace(/\\\\[^\s'"<>]+/g, '<path>')
+  return out
+}
+
+function outSplitReplace(text, search, replacement) {
+  return text.split(search).join(replacement)
+}
+
 async function readJsonBody(request) {
   let size = 0
   const parts = []
@@ -105,6 +149,20 @@ async function readJsonBody(request) {
  * @param {Set<string>} allowedModels - 允许的模型集合。
  * @returns {object} 归一化参数。
  */
+const CLOUD_MODEL_ALIASES = Object.freeze({
+  'doubao-pro-chat': 'doubao',
+  'doubao-lite': 'doubao-2.1-lite',
+  'doubao-work-auto': 'doubao-auto',
+})
+
+function isModelAllowed(modelId, allowedModels) {
+  if (typeof modelId !== 'string') return false
+  if (allowedModels.has(modelId)) return true
+  // 仅放行映射到白名单内云端模型的显式别名；绝不因 canonical 存在而放行 `:local` 变体。
+  const aliasTarget = CLOUD_MODEL_ALIASES[modelId]
+  return Boolean(aliasTarget && allowedModels.has(aliasTarget))
+}
+
 function parseOpenAIChatBody(body, allowedModels) {
   if (typeof body?.model !== 'string' || !Array.isArray(body.messages) || body.messages.length === 0) {
     throw new RequestError(400, 'invalid_request', '请提供 model 和非空 messages 数组。')
@@ -114,7 +172,7 @@ function parseOpenAIChatBody(body, allowedModels) {
   }
   const parsedMode = parseModelMode(body.model)
   const canonical = parsedMode.baseModel
-  if (!canonical || (!allowedModels.has(body.model) && !allowedModels.has(canonical))) {
+  if (!canonical || !isModelAllowed(body.model, allowedModels)) {
     throw new RequestError(404, 'model_not_found', `未知或未开放模型: ${body.model}。请先 GET /v1/models 查看可用模型。`)
   }
 
@@ -154,7 +212,7 @@ function parseAnthropicBody(body, allowedModels) {
   }
   const parsedMode = parseModelMode(body.model)
   const canonical = parsedMode.baseModel
-  if (!canonical || (!allowedModels.has(body.model) && !allowedModels.has(canonical))) {
+  if (!canonical || !isModelAllowed(body.model, allowedModels)) {
     throw new RequestError(404, 'model_not_found', `未知或未开放模型: ${body.model}。请先 GET /v1/models 查看可用模型。`)
   }
 
@@ -235,25 +293,28 @@ function parseAnthropicBody(body, allowedModels) {
   }
 }
 
-function allowedModelMap({ modelIds = [], includeWorkModels = true, includeLocalModels = true } = {}) {
-  const filter = Array.isArray(modelIds) && modelIds.length ? new Set(modelIds) : null
+function allowedModelMap({ modelIds = [], includeWorkModels = true, includeLocalModels = true, hiddenModels = [] } = {}) {
+  const filter = Array.isArray(modelIds) && modelIds.length ? new Set(modelIds.map(String)) : null
+  const hidden = new Set(Array.isArray(hiddenModels) ? hiddenModels.map(String) : [])
+  const isHidden = id => hidden.has(id) || hidden.has(id.replace(/:local$/, ''))
   const catalog = getEffectiveModels()
   const out = new Map()
   for (const [id, profile] of Object.entries(catalog)) {
     if (!includeWorkModels && profile.agentMode === 1) continue
-    if (!filter || filter.has(id)) {
+    if ((!filter || filter.has(id)) && !isHidden(id)) {
       out.set(id, { ...profile, mode: 'cloud', name: `${profile.name}（云端）` })
     }
     if (includeLocalModels) {
       const localId = `${id}:local`
-      if (!filter || filter.has(localId) || filter.has(id)) {
+      // 白名单必须显式列出 :local 才开放本地模式，防止通过 :local 绕过 modelIds 限制
+      if ((!filter || filter.has(localId)) && !isHidden(localId)) {
         out.set(localId, { ...profile, mode: 'local', name: `${profile.name}（本地）` })
       }
     }
   }
   if (includeWorkModels) {
     for (const [id, profile] of Object.entries(CREATIVE_MODELS)) {
-      if (!filter || filter.has(id)) {
+      if ((!filter || filter.has(id)) && !isHidden(id)) {
         out.set(id, { ...profile, mode: 'cloud' })
       }
     }
@@ -262,8 +323,14 @@ function allowedModelMap({ modelIds = [], includeWorkModels = true, includeLocal
 }
 
 function writeSseEvent(response, eventName, payload) {
-  if (eventName) response.write(`event: ${eventName}\n`)
-  response.write(`data: ${typeof payload === 'string' ? payload : JSON.stringify(payload)}\n\n`)
+  if (response.writableEnded || response.destroyed) return false
+  try {
+    if (eventName) response.write(`event: ${eventName}\n`)
+    response.write(`data: ${typeof payload === 'string' ? payload : JSON.stringify(payload)}\n\n`)
+    return true
+  } catch {
+    return false
+  }
 }
 
 function gatewayFullUserPrompt(parsed) {
@@ -396,7 +463,31 @@ function buildGptImageChatAdapter(parsed, gptEngine, studio, originHost) {
   }
 }
 
-async function handleOpenAIChat(response, parsed, engine, studio, signal, keepaliveMs = 15_000) {
+function raceWithAbort(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+  let onAbort
+  const abortPromise = new Promise((_, reject) => {
+    onAbort = () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+  return Promise.race([promise, abortPromise]).finally(() => signal.removeEventListener('abort', onAbort))
+}
+
+async function nextWithAbort(iterator, signal) {
+  try {
+    return await raceWithAbort(iterator.next(), signal)
+  } catch (error) {
+    if (signal?.aborted || error?.name === 'AbortError') return { done: true, aborted: true }
+    throw error
+  }
+}
+
+function clientDisconnected(response, cancelSignal) {
+  return Boolean(response.writableEnded || response.destroyed || cancelSignal?.aborted)
+}
+
+async function handleOpenAIChat(response, parsed, engine, studio, signal, keepaliveMs = 15_000, cancelSignal) {
   const opts = {
     model: parsed.canonicalModel,
     executionMode: parsed.executionMode,
@@ -408,7 +499,8 @@ async function handleOpenAIChat(response, parsed, engine, studio, signal, keepal
   const mediaTracker = { startedAt: Date.now(), jobId: '', prompt: undefined }
 
   if (!parsed.stream) {
-    const res = await engine.chatOnce(opts)
+    const res = await raceWithAbort(Promise.resolve().then(() => engine.chatOnce(opts)), signal)
+    if (clientDisconnected(response, cancelSignal)) return
     for (const m of res.media ?? []) recordGatewayMediaItem(studio, mediaTracker, parsed, m)
     const openaiUsage = res.usage?.openai ?? resolveChatUsage({
       messages: parsed.messages,
@@ -469,9 +561,24 @@ async function handleOpenAIChat(response, parsed, engine, studio, signal, keepal
     : null
   keepaliveTimer?.unref?.()
 
+  const finishWithTimeoutError = () => {
+    if (clientDisconnected(response, cancelSignal)) return
+    writeSseEvent(response, null, { error: { code: 'gateway_timeout', message: '网关等待上游响应超时。', type: 'server_error' } })
+    writeSseEvent(response, null, '[DONE]')
+    if (!response.writableEnded) response.end()
+  }
+
+  const iterator = engine.streamChat(opts)[Symbol.asyncIterator]()
   try {
-    for await (const ev of engine.streamChat(opts)) {
-      if (signal.aborted) return
+    while (true) {
+      const next = await nextWithAbort(iterator, signal)
+      if (next.aborted || signal.aborted) {
+        finishWithTimeoutError()
+        return
+      }
+      if (next.done) break
+      if (clientDisconnected(response, cancelSignal)) return
+      const ev = next.value
       if (ev.type === 'think') {
         streamedThinking += ev.text ?? ''
         writeSseEvent(response, null, chunk({ reasoning_content: ev.text }))
@@ -505,6 +612,7 @@ async function handleOpenAIChat(response, parsed, engine, studio, signal, keepal
         streamedUsage = ev.usage
       }
     }
+    if (clientDisconnected(response, cancelSignal)) return
     writeSseEvent(response, null, chunk({}, toolIndex > 0 ? 'tool_calls' : 'stop'))
     const finalOpenaiUsage = streamedUsage?.openai ?? resolveChatUsage({
       messages: parsed.messages,
@@ -525,18 +633,24 @@ async function handleOpenAIChat(response, parsed, engine, studio, signal, keepal
       })
     }
     writeSseEvent(response, null, '[DONE]')
-    response.end()
+    if (!response.writableEnded) response.end()
   } catch (error) {
-    if (signal.aborted || response.destroyed) return
-    writeSseEvent(response, null, { error: { code: error.code ?? 'doubao_upstream_error', message: error.message } })
+    if (signal.aborted || error?.name === 'AbortError') {
+      finishWithTimeoutError()
+      return
+    }
+    if (clientDisconnected(response, cancelSignal)) return
+    writeSseEvent(response, null, { error: { code: error.code ?? 'doubao_upstream_error', message: redactLocalPaths(error.message) } })
     writeSseEvent(response, null, '[DONE]')
-    response.end()
+    if (!response.writableEnded) response.end()
   } finally {
     if (keepaliveTimer) clearInterval(keepaliveTimer)
+    // 不 await：挂死的生成器内部 await 未结束时，iterator.return() 会排队永久阻塞
+    try { void Promise.resolve(iterator.return?.()).catch(() => {}) } catch { /* ignore */ }
   }
 }
 
-async function handleAnthropicMessages(response, parsed, engine, studio, signal, keepaliveMs = 15_000) {
+async function handleAnthropicMessages(response, parsed, engine, studio, signal, keepaliveMs = 15_000, cancelSignal) {
   const opts = {
     model: parsed.canonicalModel,
     executionMode: parsed.executionMode,
@@ -550,7 +664,8 @@ async function handleAnthropicMessages(response, parsed, engine, studio, signal,
   const mediaTracker = { startedAt: Date.now(), jobId: '', prompt: undefined }
 
   if (!parsed.stream) {
-    const res = await engine.chatOnce(opts)
+    const res = await raceWithAbort(Promise.resolve().then(() => engine.chatOnce(opts)), signal)
+    if (clientDisconnected(response, cancelSignal)) return
     for (const m of res.media ?? []) recordGatewayMediaItem(studio, mediaTracker, parsed, m)
     const content = []
     if (res.thinking) content.push({ type: 'thinking', thinking: res.thinking })
@@ -660,9 +775,26 @@ async function handleAnthropicMessages(response, parsed, engine, studio, signal,
     })
   }
 
+  const finishWithTimeoutError = () => {
+    if (clientDisconnected(response, cancelSignal)) return
+    writeSseEvent(response, 'error', {
+      type: 'error',
+      error: { type: 'api_error', code: 'gateway_timeout', message: '网关等待上游响应超时。' },
+    })
+    if (!response.writableEnded) response.end()
+  }
+
+  const iterator = engine.streamChat(opts)[Symbol.asyncIterator]()
   try {
-    for await (const ev of engine.streamChat(opts)) {
-      if (signal.aborted) return
+    while (true) {
+      const next = await nextWithAbort(iterator, signal)
+      if (next.aborted || signal.aborted) {
+        finishWithTimeoutError()
+        return
+      }
+      if (next.done) break
+      if (clientDisconnected(response, cancelSignal)) return
+      const ev = next.value
       if (ev.type === 'think') {
         streamedThinking += ev.text ?? ''
         if (activeKind !== 'thinking') {
@@ -707,6 +839,7 @@ async function handleAnthropicMessages(response, parsed, engine, studio, signal,
         streamedUsage = ev.usage
       }
     }
+    if (clientDisconnected(response, cancelSignal)) return
     closeActive()
     const finalAnthropicUsage = streamedUsage?.anthropic ?? resolveChatUsage({
       messages: parsed.messages,
@@ -723,16 +856,21 @@ async function handleAnthropicMessages(response, parsed, engine, studio, signal,
       usage: { output_tokens: finalAnthropicUsage.output_tokens },
     })
     writeSseEvent(response, 'message_stop', { type: 'message_stop' })
-    response.end()
+    if (!response.writableEnded) response.end()
   } catch (error) {
-    if (signal.aborted || response.destroyed) return
+    if (signal.aborted || error?.name === 'AbortError') {
+      finishWithTimeoutError()
+      return
+    }
+    if (clientDisconnected(response, cancelSignal)) return
     writeSseEvent(response, 'error', {
       type: 'error',
-      error: { type: 'api_error', message: error.message },
+      error: { type: 'api_error', message: redactLocalPaths(error.message) },
     })
-    response.end()
+    if (!response.writableEnded) response.end()
   } finally {
     if (keepaliveTimer) clearInterval(keepaliveTimer)
+    try { void Promise.resolve(iterator.return?.()).catch(() => {}) } catch { /* ignore */ }
   }
 }
 
@@ -1046,9 +1184,11 @@ export function createOpenAIGateway({
   modelIds = [],
   includeWorkModels = true,
   includeLocalModels = true,
+  hiddenModels = [],
   timeoutMs = 180_000,
   keepaliveMs = 15_000,
   hubActions = {},
+  requireKey = false,
 } = {}) {
   if (!engine || typeof engine.streamChat !== 'function' || typeof engine.chatOnce !== 'function') {
     throw new Error('createOpenAIGateway 需要有效的 DoubaoEngine 实例')
@@ -1063,6 +1203,9 @@ export function createOpenAIGateway({
   }
 
   const trimmedKey = String(key ?? '').trim()
+  if (requireKey && !trimmedKey) {
+    throw new Error('requireKey=true 时必须配置非空网关 API Key')
+  }
   if (allowRemote && !trimmedKey) {
     throw new Error('开启局域网/远程访问（allowRemote）时必须配置非空网关 API Key（--key / DOUBAO_GATEWAY_KEY）')
   }
@@ -1070,6 +1213,7 @@ export function createOpenAIGateway({
     modelIds: modelIds.map(s => s.trim()),
     includeWorkModels,
     includeLocalModels,
+    hiddenModels,
   })
   const buildHubStatus = () => {
     const models = getGatewayModels()
@@ -1108,6 +1252,7 @@ export function createOpenAIGateway({
   const server = createServer(async (request, response) => {
     const cancel = new AbortController()
     response.once('close', () => { if (!response.writableFinished) cancel.abort() })
+    request.once('aborted', () => cancel.abort())
     const timeout = AbortSignal.timeout(timeoutMs)
     const signal = AbortSignal.any([cancel.signal, timeout])
 
@@ -1257,7 +1402,15 @@ export function createOpenAIGateway({
           sendJson(response, 200, { ok: false, error: '当前网关实例未挂载 gpt-image 第三引擎' })
         } else {
           const body = await readJsonBody(request)
-          sendJson(response, 200, gptEngine.saveConfig(body ?? {}))
+          const patch = { ...(body ?? {}) }
+          const currentBaseUrl = String(gptEngine.getStatus?.()?.baseUrl ?? '').trim().replace(/\/+$/, '')
+          const nextBaseUrl = patch.baseUrl !== undefined ? String(patch.baseUrl ?? '').trim().replace(/\/+$/, '') : currentBaseUrl
+          const newKey = typeof patch.apiKey === 'string' && patch.apiKey.trim().length > 0
+          // 防盗 key：baseUrl 变更时必须显式提供新的非空 apiKey，否则清空旧凭据
+          if (patch.baseUrl !== undefined && nextBaseUrl !== currentBaseUrl && !newKey) {
+            patch.apiKey = ''
+          }
+          sendJson(response, 200, gptEngine.saveConfig(patch))
         }
       } else if (pathname === '/v1/models' && request.method === 'GET') {
         sendJson(response, 200, {
@@ -1280,7 +1433,7 @@ export function createOpenAIGateway({
           : isMuseModel(parsed.canonicalModel)
             ? buildMuseChatAdapter(parsed, museEngine, studio, request.headers.host)
             : engine
-        await handleOpenAIChat(response, parsed, targetEngine, studio, signal, keepaliveMs)
+        await handleOpenAIChat(response, parsed, targetEngine, studio, signal, keepaliveMs, cancel.signal)
       } else if (pathname === '/v1/messages' && request.method === 'POST') {
         const body = await readJsonBody(request)
         const parsed = parseAnthropicBody(body, allowedIds)
@@ -1289,7 +1442,7 @@ export function createOpenAIGateway({
           : isMuseModel(parsed.canonicalModel)
             ? buildMuseChatAdapter(parsed, museEngine, studio, request.headers.host)
             : engine
-        await handleAnthropicMessages(response, parsed, targetEngine, studio, signal, keepaliveMs)
+        await handleAnthropicMessages(response, parsed, targetEngine, studio, signal, keepaliveMs, cancel.signal)
       } else if ((pathname === '/v1/images/generations' || pathname === '/v1/images/edits') && request.method === 'POST') {
         const body = await readJsonBody(request)
         await handleImageGenerations(response, body, studio, signal, request.headers.host, mediaRoot)
@@ -1321,13 +1474,46 @@ export function createOpenAIGateway({
           throw new RequestError(404, 'media_not_found', `未找到媒体文件: ${rawName}`)
         }
         const ext = extname(rawName).toLowerCase()
-        const buf = readFileSync(full)
-        response.writeHead(200, {
+        const total = statSync(full).size
+        const range = request.headers.range
+        let status = 200
+        let start = 0
+        let end = Math.max(0, total - 1)
+        if (range !== undefined) {
+          const m = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim())
+          if (!m || (m[1] === '' && m[2] === '')) {
+            response.writeHead(416, { 'content-range': `bytes */${total}`, 'cache-control': 'no-store' })
+            response.end()
+            return
+          }
+          if (m[1] === '') {
+            const suffix = Number(m[2])
+            if (!suffix) {
+              response.writeHead(416, { 'content-range': `bytes */${total}`, 'cache-control': 'no-store' })
+              response.end()
+              return
+            }
+            start = Math.max(0, total - suffix)
+          } else {
+            start = Number(m[1])
+          }
+          if (m[1] !== '' && m[2] !== '') end = Math.min(end, Number(m[2]))
+          if (start >= total || start > end || total === 0) {
+            response.writeHead(416, { 'content-range': `bytes */${total}`, 'cache-control': 'no-store' })
+            response.end()
+            return
+          }
+          status = 206
+        }
+        const headers = {
           'content-type': MIME_BY_EXT[ext] ?? 'application/octet-stream',
-          'content-length': String(buf.length),
-          'cache-control': 'public, max-age=3600',
-        })
-        response.end(buf)
+          'content-length': String(end - start + 1),
+          'cache-control': 'private, max-age=3600',
+          'accept-ranges': 'bytes',
+        }
+        if (status === 206) headers['content-range'] = `bytes ${start}-${end}/${total}`
+        response.writeHead(status, headers)
+        createReadStream(full, { start, end }).pipe(response)
       } else if (pathname === '/v1/vision/analyze' && request.method === 'POST') {
         const body = await readJsonBody(request)
         const rawList = []
@@ -1361,23 +1547,36 @@ export function createOpenAIGateway({
         throw new RequestError(404, 'not_found', '没有这个接口。可用接口：GET /health、GET /v1/hub/status、GET /v1/models、POST /v1/chat/completions、POST /v1/messages、POST /v1/images/generations、POST /v1/videos、POST /v1/vision/analyze、GET /v1/media/:name、POST /mcp。')
       }
     } catch (error) {
-      if (response.destroyed || cancel.signal.aborted) return
+      if (response.writableEnded || response.destroyed || cancel.signal.aborted) return
+      const timedOut = timeout.aborted || (error?.name === 'TimeoutError')
       const failure = error instanceof RequestError
         ? error
-        : timeout.aborted
-          ? new RequestError(504, 'upstream_timeout', '豆包请求超时。')
+        : timedOut
+          ? new RequestError(504, 'gateway_timeout', '网关等待上游响应超时。')
           : isRefusal(error?.message)
             ? new RequestError(400, 'CONTENT_BLOCKED', error.message)
-            : new RequestError(502, error.code ?? 'doubao_upstream_error', error.message || '豆包请求失败。')
+            : new RequestError(502, 'doubao_upstream_error', '上游请求失败，请稍后重试。')
+      if (!(error instanceof RequestError)) {
+        console.error(`[doubao-gateway] ${failure.status} ${error?.code ?? 'upstream_error'}: ${error?.message ?? error}`)
+      }
       if (!response.headersSent) {
-        sendJson(response, failure.status, {
+        const payload = {
           error: {
             code: failure.code,
-            message: failure.message,
+            message: failure.status >= 500 ? redactLocalPaths(failure.message || '网关处理请求失败。') : failure.message,
             type: failure.status >= 500 ? 'server_error' : 'invalid_request_error',
-            advice: explainError(error),
           },
-        })
+        }
+        if (failure.status < 500) payload.error.advice = explainError(error)
+        sendJson(response, failure.status, payload)
+      } else if (timeout.aborted) {
+        if (request.url?.split('?', 1)[0] === '/v1/messages') {
+          writeSseEvent(response, 'error', { type: 'error', error: { type: 'api_error', code: 'gateway_timeout', message: '网关等待上游响应超时。' } })
+        } else {
+          writeSseEvent(response, null, { error: { code: 'gateway_timeout', message: '网关等待上游响应超时。', type: 'server_error' } })
+          writeSseEvent(response, null, '[DONE]')
+        }
+        response.end()
       } else {
         response.destroy()
       }

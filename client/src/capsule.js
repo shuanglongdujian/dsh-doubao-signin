@@ -46,7 +46,7 @@ function DoubaoQuotaCapsule() {
 
   if (!snap.loaded || (!snap.quotaOk && !snap.museUsable && !snap.checkinState)) return null
 
-  const canSign = snap.checkinState === 'claimable' || snap.checkinState === 'available'
+  const canSign = snap.checkinState === 'can_sign' || snap.checkinState === 'claimable' || snap.checkinState === 'available'
   const signed = ['already', 'already_signed', 'signed', 'claimed'].includes(snap.checkinState)
   const dotCls = snap.busy
     ? 'is-pending'
