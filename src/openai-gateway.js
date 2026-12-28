@@ -293,28 +293,27 @@ function parseAnthropicBody(body, allowedModels) {
   }
 }
 
-function allowedModelMap({ modelIds = [], includeWorkModels = true, includeLocalModels = true, hiddenModels = [] } = {}) {
+function allowedModelMap({ modelIds = [], includeWorkModels = true, includeLocalModels = true } = {}) {
   const filter = Array.isArray(modelIds) && modelIds.length ? new Set(modelIds.map(String)) : null
-  const hidden = new Set(Array.isArray(hiddenModels) ? hiddenModels.map(String) : [])
-  const isHidden = id => hidden.has(id) || hidden.has(id.replace(/:local$/, ''))
   const catalog = getEffectiveModels()
   const out = new Map()
   for (const [id, profile] of Object.entries(catalog)) {
     if (!includeWorkModels && profile.agentMode === 1) continue
-    if ((!filter || filter.has(id)) && !isHidden(id)) {
+    // hiddenModels 只控制 DSH 模型选择器是否显示，不再影响本机网关；网关白名单由 openaiGatewayModelIds 独立控制。
+    if (!filter || filter.has(id)) {
       out.set(id, { ...profile, mode: 'cloud', name: `${profile.name}（云端）` })
     }
     if (includeLocalModels) {
       const localId = `${id}:local`
       // 白名单必须显式列出 :local 才开放本地模式，防止通过 :local 绕过 modelIds 限制
-      if ((!filter || filter.has(localId)) && !isHidden(localId)) {
+      if (!filter || filter.has(localId)) {
         out.set(localId, { ...profile, mode: 'local', name: `${profile.name}（本地）` })
       }
     }
   }
   if (includeWorkModels) {
     for (const [id, profile] of Object.entries(CREATIVE_MODELS)) {
-      if ((!filter || filter.has(id)) && !isHidden(id)) {
+      if (!filter || filter.has(id)) {
         out.set(id, { ...profile, mode: 'cloud' })
       }
     }
@@ -1184,7 +1183,6 @@ export function createOpenAIGateway({
   modelIds = [],
   includeWorkModels = true,
   includeLocalModels = true,
-  hiddenModels = [],
   timeoutMs = 180_000,
   keepaliveMs = 15_000,
   hubActions = {},
@@ -1213,7 +1211,6 @@ export function createOpenAIGateway({
     modelIds: modelIds.map(s => s.trim()),
     includeWorkModels,
     includeLocalModels,
-    hiddenModels,
   })
   const buildHubStatus = () => {
     const models = getGatewayModels()

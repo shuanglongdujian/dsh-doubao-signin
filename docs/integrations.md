@@ -59,7 +59,7 @@
 凡是支持自定义 OpenAI 兼容端点的工作台或软件，按如下填写即可直接白嫖豆包与 Muse 免费算力：
 
 - **Base URL**：`http://127.0.0.1:8793/v1`
-- **API Key**：本机免密时填任意非空字符串（如 `local`）；若配置了 `--key` 则填对应密钥
+- **API Key**：填写设置页「反代网关」面板复制出来的本地网关密钥（`~/.dsh/doubao-signin/gateway-local-token`），或自己配置的 `--key` / `DOUBAO_GATEWAY_KEY`；不再接受任意非空值
 - **生图模型**：`doubao-image`（豆包 Seedream）、`muse-image`（Muse 生图）
 - **生视频模型**：`doubao-video`（豆包 Seedance）、`muse-video`（Muse 生视频）
 - **对话/编剧模型**：`doubao`、`doubao-expert`、`deepseek-v4.1-flash`、`muse-spark` 等全部可用模型

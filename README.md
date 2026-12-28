@@ -126,8 +126,8 @@ npm run gateway
 
 完整对接文档（含 Docker / 局域网 / ComfyUI 节点说明）见 **[docs/integrations.md](docs/integrations.md)**。
 
-- **Cherry Studio / Cursor / Cline / Toonflow（OpenAI 协议）**：Base URL `http://127.0.0.1:8793/v1`，Key 填任意非空值（如 `local`），模型可用 `doubao-smart`、`doubao-image`、`doubao-video` 及全部豆包模型。
-- **Claude Code（Anthropic 协议）**：`ANTHROPIC_BASE_URL=http://127.0.0.1:8793`、`ANTHROPIC_AUTH_TOKEN=local`。
+- **Cherry Studio / Cursor / Cline / Toonflow（OpenAI 协议）**：Base URL `http://127.0.0.1:8793/v1`，Key 填设置页「反代网关」面板复制出来的本地网关密钥（`~/.dsh/doubao-signin/gateway-local-token`；不再接受任意值），模型可用 `doubao-smart`、`doubao-image`、`doubao-video` 及全部豆包模型。
+- **Claude Code（Anthropic 协议）**：`ANTHROPIC_BASE_URL=http://127.0.0.1:8793`、`ANTHROPIC_AUTH_TOKEN=` 填同一个本地网关密钥。
 - **Claude Code / Cursor（标准 `stdio` MCP，未开网关自动内嵌拉起）**：
   ```json
   {
@@ -223,8 +223,8 @@ curl -s http://127.0.0.1:8793/mcp -H "Content-Type: application/json" -d '{"json
 | 配置项 / 环境变量 | 默认值 | 说明 |
 |---|---|---|
 | `ephemeral` / `DOUBAO_EPHEMERAL` | `true` (`1`) | 优先使用原生无痕。工作模型完成后尝试用原账号清理本次会话，清理失败时上游可能保留记录。 |
-| `autoCheckin` | `false` | 是否在插件启动后自动执行每日签到（默认关闭，可在设置页开启） |
-| `hiddenModels` | 非核心模型列表 | 默认只让 `doubao-smart`、`doubao`、`doubao-expert` 出现在模型选择器；其余模型在设置页「模型」里勾选即可重新显示 |
+| `autoCheckin` | `true` | 是否在插件启动后自动执行每日签到；设置页开关热生效，无需重启 |
+| `hiddenModels` | `[]` | 只影响 DSH 模型选择器里的显示（不隐藏任何模型为默认，不限制网关调用）；可在设置页「模型」里逐个开关 |
 | `openaiGatewayEnabled` | `false`（patch 同样为 `false`） | 是否随 DSH 启动本机 OpenAI / Anthropic / Vision / MCP 网关（修改后热生效） |
 | `openaiGatewayPort` / `DOUBAO_GATEWAY_PORT` | `8793` | 网关监听端口（默认仅绑定 `127.0.0.1`） |
 | `openaiGatewayKey` / `DOUBAO_GATEWAY_KEY` | `""`（自动生成） | 网关访问密钥；留空时自动读写 `~/.dsh/doubao-signin/gateway-local-token` 并强制 Bearer/x-api-key 鉴权，设置页网关面板可复制 |

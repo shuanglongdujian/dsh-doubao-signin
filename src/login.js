@@ -18,7 +18,7 @@
  * @module src/login.js
  */
 import { waitForManualCheck, VERIFY_HINTS } from './manual-verification.js'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
@@ -202,6 +202,48 @@ export function findBrowser(env = process.env, platform = process.platform) {
 }
 
 /**
+ * 解析 Chromium 的 DevToolsActivePort 文件内容（第一行是调试端口，第二行是浏览器 ws 路径）。
+ * @param {string} text - 文件内容。
+ * @returns {number} 合法端口；无效返回 0。
+ */
+export function parseDevToolsPort(text) {
+  const first = String(text ?? '').split(/\r?\n/, 1)[0]?.trim() ?? ''
+  const port = Number(first)
+  return Number.isInteger(port) && port > 0 && port < 65536 ? port : 0
+}
+
+/**
+ * 结束本插件拉起的独立浏览器进程树（Windows 用 taskkill /T /F，类 Unix 杀进程组）。
+ * 只应传入本插件 spawn 出来的 pid，绝不能对用户日常浏览器使用。
+ * @param {number} pid - 子进程 pid。
+ * @param {string} [platform] - 平台（测试可注入）。
+ * @returns {boolean} 是否发出了结束请求。
+ */
+export function killBrowserTree(pid, platform = process.platform) {
+  const id = Number(pid)
+  if (!Number.isInteger(id) || id <= 0) return false
+  try {
+    if (platform === 'win32') {
+      const result = spawnSync('taskkill', ['/PID', String(id), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 5000,
+      })
+      // 0 = 已结束；128 = 进程已不存在（同样视为清理完成）。
+      return !result.error && (result.status === 0 || result.status === 128)
+    }
+    try {
+      process.kill(-id, 'SIGTERM')
+      return true
+    } catch {
+      try { process.kill(id, 'SIGTERM'); return true } catch { return false }
+    }
+  } catch {
+    return false
+  }
+}
+
+/**
  * 用浏览器扫码登录并抓回会话 cookie。
  *
  * 流程：拉起独立浏览器 → 打开登录页 → 轮询 cookie 直到核心会话齐备（用户完成扫码）
@@ -222,6 +264,10 @@ export function findBrowser(env = process.env, platform = process.platform) {
 export async function loginWithBrowser(opts = {}) {
   const env = opts.env ?? process.env
   const platform = opts.platform ?? process.platform
+  const spawnImpl = opts.spawnImpl ?? spawn
+  const listTargetsImpl = opts.listTargetsImpl ?? listTargets
+  const CdpClientCtor = opts.CdpClientImpl ?? CdpClient
+  const killTree = opts.killTreeImpl ?? killBrowserTree
   const port = opts.port ?? 0
   const verifying = opts.verifyUid != null
   const cancelled = { ok: false, message: verifying ? '已取消验证。' : '已取消扫码登录。' }
@@ -239,9 +285,12 @@ export async function loginWithBrowser(opts = {}) {
   mkdirSync(profile, { recursive: true })
   const endpoint = join(profile, 'DevToolsActivePort')
   const previousEndpoint = !port && existsSync(endpoint) ? readFileSync(endpoint, 'utf8') : ''
+  const pagePollMs = Number.isFinite(opts.pagePollMs) && opts.pagePollMs >= 0 ? opts.pagePollMs : 1000
+  const cookiePollMs = Number.isFinite(opts.cookiePollMs) && opts.cookiePollMs >= 0 ? opts.cookiePollMs : 2000
+  const auxGraceMs = Number.isFinite(opts.auxCookieGraceMs) ? Math.max(0, opts.auxCookieGraceMs) : 6000
 
   say(`启动浏览器: ${browserPath}`)
-  const child = spawn(browserPath, [
+  const child = spawnImpl(browserPath, [
     `--remote-debugging-port=${port}`,
     `--user-data-dir=${profile}`,
     '--no-first-run',
@@ -255,10 +304,15 @@ export async function loginWithBrowser(opts = {}) {
   let conn = null
   let stopped = false
   let keepWindow = false
+  let stopCalled = false
   const stop = () => {
+    if (stopCalled) return
+    stopCalled = true
     stopped = true
     conn?.close()
-    if (!keepWindow && !child.killed) child.kill()
+    // Windows 下 Edge/Chrome 启动器会派生渲染/GPU 子进程，普通 child.kill() 只杀启动器；
+    // 必须按进程树结束，否则残留窗口会锁住 profile 目录导致下次扫码秒退。只结束本次 spawn 的子进程树。
+    if (!keepWindow && child.exitCode === null && child.pid) killTree(child.pid, platform)
   }
   child.once('error', () => { stopped = true })
   child.once('exit', () => { stopped = true; conn?.close() })
@@ -267,24 +321,26 @@ export async function loginWithBrowser(opts = {}) {
   try {
     // 等页面起来
     let page
+    let coreReadySince = 0
     while (!stopped && Date.now() < deadline) {
       try {
-        const current = port ? '' : readFileSync(endpoint, 'utf8')
-        const activePort = port || (current !== previousEndpoint && Number(current.split('\n')[0]))
-        const targets = activePort ? await listTargets(activePort) : []
+        const current = port ? '' : (existsSync(endpoint) ? readFileSync(endpoint, 'utf8') : '')
+        // 始终尝试读取当前端口；即使内容与上次相同（复用残留浏览器进程），也要探测其 CDP 是否可用。
+        const activePort = port || parseDevToolsPort(current) || parseDevToolsPort(previousEndpoint)
+        const targets = activePort ? await listTargetsImpl(activePort) : []
         page = targets.find(t => t.type === 'page' && /^https:\/\/(?:[\w-]+\.)*doubao\.com\//i.test(t.url ?? ''))
         if (page) break
       } catch {
         // 浏览器还没开调试口
       }
-      await sleep(1000)
+      await sleep(pagePollMs)
     }
     if (stopped) return interrupted()
     if (!page) {
       return { ok: false, message: `浏览器起来了但没找到豆包页面（${timeoutMs}ms 内）。可能被安全软件拦了调试端口。` }
     }
 
-    conn = new CdpClient(page.webSocketDebuggerUrl)
+    conn = new CdpClientCtor(page.webSocketDebuggerUrl)
     await conn.connect()
     // Network.getCookies 是 browser-level 命令，通常不需要 enable；
     // 但部分 Chromium 版本要求先开启 Network domain，否则返回空列表。
@@ -310,12 +366,18 @@ export async function loginWithBrowser(opts = {}) {
         cookies = []
       }
       if (stopped) return interrupted()
-      if (sessionReadiness(cookies).ok) {
-        const pairs = cookies.map(({ name, value }) => ({ name, value }))
-        const saved = opts.persist ? opts.persist(pairs) : { path: saveCredentials(pairs, accountId) }
-        return { ok: true, message: '扫码登录成功，凭据已保存。', cookieCount: pairs.length, ...saved }
+      const ready = sessionReadiness(cookies)
+      if (ready.ok) {
+        // 核心 cookie 齐了先给页面一个短暂宽限期补齐辅助 cookie，避免直连模式刚登录就因缺 ttwid/s_v_web_id 等被判风控；
+        // 宽限期内仍不齐也照常保存核心登录态（不阻塞扫码成功）。
+        if (!coreReadySince) coreReadySince = Date.now()
+        if (ready.missingAux.length === 0 || Date.now() - coreReadySince >= auxGraceMs) {
+          const pairs = cookies.map(({ name, value }) => ({ name, value }))
+          const saved = opts.persist ? opts.persist(pairs) : { path: saveCredentials(pairs, accountId) }
+          return { ok: true, message: '扫码登录成功，凭据已保存。', cookieCount: pairs.length, ...saved }
+        }
       }
-      await sleep(2000)
+      await sleep(cookiePollMs)
     }
 
     if (stopped) return interrupted()

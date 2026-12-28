@@ -13,6 +13,9 @@
  *   node scripts/mcp-stdio.mjs [--url http://127.0.0.1:8793/mcp] [--key sk-xxx] [--no-autostart]
  */
 import readline from 'node:readline'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { createDoubaoEngine } from '../src/doubao-engine.js'
 import { createOpenAIGateway } from '../src/openai-gateway.js'
 import { createMuseStore } from '../src/muse-store.js'
@@ -34,8 +37,24 @@ const argVal = name => {
 }
 
 const configuredUrl = (argVal('url') ?? process.env.DOUBAO_GATEWAY_URL ?? 'http://127.0.0.1:8793/mcp').trim()
-const gatewayKey = (argVal('key') ?? process.env.DOUBAO_GATEWAY_KEY ?? '').trim()
 const noAutostart = hasFlag('no-autostart') || process.env.DOUBAO_MCP_NO_AUTOSTART === '1'
+
+function readLocalGatewayToken() {
+  try {
+    const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+    const tokenFile = path.join(home, 'doubao-signin', 'gateway-local-token')
+    return fs.existsSync(tokenFile) ? String(fs.readFileSync(tokenFile, 'utf8')).trim() : ''
+  } catch {
+    return ''
+  }
+}
+
+/** 显式 --key / 环境变量优先；本机回环网关未显式给 Key 时自动复用插件生成的 gateway-local-token。 */
+function currentGatewayKey() {
+  const explicit = String(argVal('key') ?? process.env.DOUBAO_GATEWAY_KEY ?? '').trim()
+  if (explicit) return explicit
+  return isLoopbackGatewayUrl(activeMcpUrl) || isLoopbackGatewayUrl(configuredUrl) ? readLocalGatewayToken() : ''
+}
 
 let activeMcpUrl = configuredUrl.endsWith('/mcp') ? configuredUrl : `${configuredUrl.replace(/\/+$/, '')}/mcp`
 let embeddedServer = null
@@ -165,7 +184,8 @@ async function ensureBackend() {
 async function forwardRpc(payload) {
   const url = await ensureBackend()
   const headers = { 'content-type': 'application/json' }
-  if (gatewayKey && !embeddedServer) headers.authorization = `Bearer ${gatewayKey}`
+  const key = embeddedServer ? '' : currentGatewayKey()
+  if (key) headers.authorization = `Bearer ${key}`
   const res = await fetch(url, {
     method: 'POST',
     headers,
@@ -174,16 +194,35 @@ async function forwardRpc(payload) {
   })
   if (res.status === 204) return null
   const text = await res.text()
-  if (!text) return null
+  const jsonRpcError = (code, message) => ({
+    jsonrpc: '2.0',
+    id: payload?.id ?? null,
+    error: { code, message },
+  })
+  if (!text) {
+    if (!res.ok) return jsonRpcError(-32603, `网关请求失败（HTTP ${res.status}）：响应为空${res.status === 401 ? '，请检查 gateway-local-token 或 --key 是否与网关一致' : ''}`)
+    return null
+  }
+  let reply
   try {
-    return JSON.parse(text)
+    reply = JSON.parse(text)
   } catch {
+    return jsonRpcError(-32603, `网关返回非 JSON（HTTP ${res.status}）: ${text.slice(0, 200)}`)
+  }
+  // 网关错误响应是 OpenAI 风格的 { error: { message } }，不是合法 JSON-RPC，直接透传会让 MCP 客户端解析失败。
+  if (!res.ok || !reply || typeof reply !== 'object' || Array.isArray(reply) || reply.jsonrpc !== '2.0') {
+    const detail = reply?.error?.message || reply?.message || text.slice(0, 200)
+    const hint = res.status === 401 ? '；请检查 gateway-local-token 或 --key 是否与网关一致' : ''
+    return jsonRpcError(res.status === 401 ? -32001 : -32603, `网关请求失败（HTTP ${res.status}）: ${detail}${hint}`)
+  }
+  if (reply.error && typeof reply.error === 'object' && typeof reply.error.message === 'string'
+    && (reply.id === undefined || reply.id === null) && payload?.id !== undefined) {
     return {
-      jsonrpc: '2.0',
+      ...reply,
       id: payload?.id ?? null,
-      error: { code: -32603, message: `网关返回非 JSON（HTTP ${res.status}）: ${text.slice(0, 200)}` },
     }
   }
+  return reply
 }
 
 function writeMessage(obj) {

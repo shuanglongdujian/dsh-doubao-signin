@@ -61,7 +61,7 @@ test('toLlmFailureError：分类码、own failure 快照与 retryableCodes 对�
     [Object.assign(new Error('访问频繁 710022002'), { code: '710022002' }), 'RATE_LIMIT', true],
     [new Error('空响应'), 'EMPTY_RESPONSE', true],
     [Object.assign(new Error('not login 710012001'), { code: 'DOUBAO_UPSTREAM_ERROR', upstreamCode: '710012001' }), 'ACCOUNT_SIGN_IN_REQUIRED', false],
-    [Object.assign(new Error('710022004 风控'), { code: 'DOUBAO_RISK_VERIFY' }), 'ACCOUNT_RATE_LIMIT', false],
+    [Object.assign(new Error('710022004 风控'), { code: 'DOUBAO_RISK_VERIFY' }), 'RATE_LIMIT', true],
   ]
   for (const [err, expected, hostDefaultRetry] of cases) {
     const out = toLlmFailureError(err)
@@ -69,11 +69,9 @@ test('toLlmFailureError：分类码、own failure 快照与 retryableCodes 对�
     assert.equal(HOST_DEFAULT_RETRYABLE.has(out.code), hostDefaultRetry, `${expected} 重试属性不符合预期`)
   }
 
-  // 710022004 / ACCOUNT_RATE_LIMIT 不在适配器与宿主默认可重试码中
+  // 710022004 风控冷却映射为宿主标准 RATE_LIMIT，但适配器与宿主默认都不自动重试
   const adapter = createDoubaoAdapter({ engine: { async *streamChat() {}, async chatOnce() { return { text: '' } } } })
   const policy = adapter.providerRetryPolicy('doubao')
-  assert.equal(policy.retryableCodes.includes('ACCOUNT_RATE_LIMIT'), false)
-  assert.equal(HOST_DEFAULT_RETRYABLE.has('ACCOUNT_RATE_LIMIT'), false)
   assert.equal(policy.retryableCodes.includes('RATE_LIMIT'), false, 'RATE_LIMIT 不进自动重试集以防加深风控')
   assert.ok(policy.retryableCodes.includes('STREAM_CLOSED'))
 

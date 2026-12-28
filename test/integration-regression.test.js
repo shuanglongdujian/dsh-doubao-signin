@@ -22,13 +22,13 @@ async function getFreePort() {
   })
 }
 
-test('cordis.patch.yml 的网关与自动签到默认值与 DEFAULTS 一致（默认都关闭）', () => {
+test('cordis.patch.yml 的网关与自动签到默认值与 DEFAULTS 一致（自动签到默认开启，模型默认不隐藏）', () => {
   const raw = fs.readFileSync(path.join(ROOT, 'cordis.patch.yml'), 'utf8')
   assert.equal(DEFAULTS.openaiGatewayEnabled, false)
-  assert.equal(DEFAULTS.autoCheckin, false)
+  assert.equal(DEFAULTS.autoCheckin, true)
   assert.match(raw, /openaiGatewayEnabled:\s*false/)
-  assert.match(raw, /autoCheckin:\s*false/)
-  assert.ok(DEFAULTS.hiddenModels.includes('doubao-image') && !DEFAULTS.hiddenModels.includes('doubao'))
+  assert.match(raw, /autoCheckin:\s*true/)
+  assert.deepEqual(DEFAULTS.hiddenModels, [])
 })
 
 test('resolvePnpmCommand 找到可用运行时（内置 pnpm.cjs 或随 Node 的 npm-cli.js）', () => {
@@ -186,7 +186,7 @@ test('index.js 网关热启停：配置开启自动监听+本地 Key 鉴权，�
   assert.equal(off, 0, '关闭开关后网关应自动停止监听')
 })
 
-test('npm pack 离线包不含 docs/screenshots 冗余且包含核心入口（可独立 import）', async () => {
+test('npm pack 离线包包含 README/screenshots.json 引用的截图与核心入口（可独立 import）', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pack-reg-'))
   try {
     const npmCli = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
@@ -199,13 +199,13 @@ test('npm pack 离线包不含 docs/screenshots 冗余且包含核心入口（�
     assert.equal(res.status, 0, res.stderr)
     assert.ok(name && fs.existsSync(path.join(tmp, name)), 'npm pack 应产出 tgz')
     const listing = spawnSync('tar', ['-tzf', path.join(tmp, name)], { encoding: 'utf8' }).stdout
-    assert.ok(!listing.includes('package/docs/screenshots/'), 'tarball 不应包含 docs/screenshots')
+    assert.ok(listing.includes('package/docs/screenshots/01-studio-gallery.png'), 'tarball 应包含 README/screenshots.json 引用的截图')
     assert.ok(listing.includes('package/client/doubao-card.js'))
     assert.ok(listing.includes('package/index.js'))
 
     spawnSync('tar', ['-xzf', path.join(tmp, name), '-C', tmp], { encoding: 'utf8' })
     const pkgDir = path.join(tmp, 'package')
-    assert.ok(!fs.existsSync(path.join(pkgDir, 'docs', 'screenshots')))
+    assert.ok(fs.existsSync(path.join(pkgDir, 'docs', 'screenshots', '04-models-catalog.png')))
     const mod = await import(pathToFileURL(path.join(pkgDir, 'index.js')).href + `?pack=${Date.now()}`)
     assert.equal(typeof mod.apply, 'function')
     assert.equal(typeof mod.DEFAULTS, 'object')

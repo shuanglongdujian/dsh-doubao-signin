@@ -300,10 +300,10 @@ export function renderHubDashboardHtml({ version = pluginPackage.version, port =
           try {
             const p = await api('/v1/hub/login/poll')
             $('login-msg').textContent = p.data.message || p.data.phase
-            if (p.data.phase === 'done' || p.data.phase === 'error' || p.data.phase === 'idle') {
+            if (p.data.phase === 'done' || p.data.phase === 'success' || p.data.phase === 'error' || p.data.phase === 'idle') {
               clearInterval(loginTimer)
               $('btn-login-cancel').style.display = 'none'
-              if (p.data.phase === 'done') { loadAll(); checkStatus(); loadTasks() }
+              if (p.data.phase === 'done' || p.data.phase === 'success') { loadAll(); checkStatus(); loadTasks() }
             }
           } catch { clearInterval(loginTimer) }
         }, 1500)

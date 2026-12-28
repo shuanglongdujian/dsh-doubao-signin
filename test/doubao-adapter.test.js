@@ -273,7 +273,7 @@ test('circuit.open 保留风控冷却剩余秒数与恢复路径，不被通用 
   await assert.rejects(
     () => collect(adapter.stream({ model: 'doubao', messages: [{ role: 'user', content: '什么意思' }] })),
     error => {
-      assert.equal(error.code, 'ACCOUNT_RATE_LIMIT')
+      assert.equal(error.code, 'RATE_LIMIT')
       assert.equal(error.engineCode, 'DOUBAO_CIRCUIT_OPEN')
       assert.match(error.message, /熔断冷却中/)
       assert.match(error.message, /解除风控冷却/)

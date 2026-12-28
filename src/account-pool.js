@@ -195,7 +195,11 @@ export function createLoginSession({ login = loginAccount, successPhase = 'succe
         if (current !== controller) return
         const phase = verify && result.noChallenge ? 'no_challenge' : result.ok ? successPhase : 'error'
         state = { phase, ok: result.ok, message: result.message }
-        onResult?.(result)
+        // 后置通知（活动日志/额度刷新等）失败不能反过来覆盖已经成功的登录结果。
+        try {
+          const notified = onResult?.(result)
+          if (notified && typeof notified.catch === 'function') notified.catch(() => {})
+        } catch { /* 通知失败不影响登录结果 */ }
       }).catch(error => {
         if (current === controller) state = { phase: 'error', ok: false, message: error.message }
       }).finally(() => {

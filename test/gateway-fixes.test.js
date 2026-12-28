@@ -63,23 +63,24 @@ test('openaiGatewayModelIds 白名单不被 :local 或 :cloud 后缀绕过', asy
   })).status, 404)
 })
 
-test('hiddenModels 不出现在 /v1/models 且 POST 拒绝（含 :local 一并隐藏）', async t => {
+test('hiddenModels 只影响 DSH 选择器显示，不再让网关 /v1/models 隐藏或 POST 404', async t => {
   let called = 0
   const { baseV1 } = await startGateway(t, {
-    hiddenModels: ['doubao-auto'],
+    hiddenModels: ['doubao-auto', 'doubao', 'doubao-expert'],
     engine: makeEngine({ async chatOnce() { called += 1; return { text: 'x' } } }),
   })
   const list = await (await fetch(baseV1 + '/models')).json()
-  assert.ok(!list.data.some(m => m.id === 'doubao-auto' || m.id === 'doubao-auto:local'))
+  assert.ok(list.data.some(m => m.id === 'doubao-auto' || m.id === 'doubao-auto:local'))
   assert.ok(list.data.some(m => m.id === 'doubao'))
+  assert.ok(list.data.some(m => m.id === 'doubao-expert'))
   const headers = { 'content-type': 'application/json' }
-  for (const model of ['doubao-auto', 'doubao-auto:local']) {
+  for (const model of ['doubao-auto', 'doubao', 'doubao-expert']) {
     const res = await fetch(baseV1 + '/chat/completions', {
       method: 'POST', headers, body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }] }),
     })
-    assert.equal(res.status, 404)
+    assert.equal(res.status, 200)
   }
-  assert.equal(called, 0)
+  assert.equal(called, 3)
 })
 
 test('超时 SSE（OpenAI）：不结束的 generator 收到 gateway_timeout + [DONE] 且响应正常关闭', async t => {

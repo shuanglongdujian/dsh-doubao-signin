@@ -385,15 +385,17 @@ export function classifyDoubaoLlmFailure(err, signal) {
   }
   if (rawCode === 'DOUBAO_CIRCUIT_OPEN') {
     if (/710022002/.test(haystack)) return finish('RATE_LIMIT')
-    if (/710022004/.test(haystack) || /冷却|熔断/.test(msg)) return finish('ACCOUNT_RATE_LIMIT', msg)
+    // 宿主 LLM_FAILURE_CODES 没有 ACCOUNT_RATE_LIMIT，风控冷却统一用宿主标准 RATE_LIMIT；
+    // 适配器的 retryableCodes 特意不含 RATE_LIMIT，因此不会被自动重试，原始原因保留在 engineCode。
+    if (/710022004/.test(haystack) || /冷却|熔断/.test(msg)) return finish('RATE_LIMIT', msg)
     return finish('SERVER')
   }
   if (rawCode === 'DOUBAO_RISK_VERIFY' || /710022004|710010702/.test(haystack)) {
-    return finish('ACCOUNT_RATE_LIMIT', RISK_MESSAGE)
+    return finish('RATE_LIMIT', RISK_MESSAGE)
   }
   if (/710022002/.test(haystack)) return finish('RATE_LIMIT')
   if (rawCode === 'DOUBAO_RISK' || (err?.kind === 'risk' && !/710022002/.test(haystack))) {
-    return finish('ACCOUNT_RATE_LIMIT', msg)
+    return finish('RATE_LIMIT', msg)
   }
   if (/710020202|invalid param|common invalid param/i.test(haystack) || status === 400) {
     return finish('INVALID_REQUEST')
@@ -825,9 +827,12 @@ export function createDoubaoEngine(deps) {
         circuit.trip(710022002, 'direct')
         throw upstreamError(UPSTREAM_ERROR_MESSAGES['710022002'], directRes.requestId, '710022002')
       }
-      if (directRes.kind === 'risk') {
+      // 只有上游明确返回了风控错误码才标记账号风险；本地 cookie 不齐没有 code，不应记成 710022004。
+      if (directRes.kind === 'risk' && Number(directRes.code) > 0) {
         circuit.flagAccount(primaryAccountKey)
-        log(`账号(${primaryAccountKey})直连触发 710022004，已记入短时效直连避让标记`)
+        log(`账号(${primaryAccountKey})直连触发 ${directRes.code}，已记入短时效直连避让标记`)
+      } else if (directRes.kind === 'risk') {
+        log(`本地会话 cookie 不完整（${directRes.message}），未向上游发请求，不标记风控`)
       }
 
       lastDirectErr = directRes
@@ -867,11 +872,11 @@ export function createDoubaoEngine(deps) {
             )
           }
         }
-        if (directRes.kind === 'risk') {
+        if (directRes.kind === 'risk' && Number(directRes.code) > 0) {
           circuit.trip(directRes.code, 'direct')
           log('直连触发 710022004 且未启用可用中转，已进入风控熔断冷却')
         }
-        const msg = directRes.kind === 'risk' ? RISK_MESSAGE : directRes.message
+        const msg = directRes.kind === 'risk' && Number(directRes.code) > 0 ? RISK_MESSAGE : directRes.message
         if (directRes.kind === 'auth') {
           throw upstreamError(directRes.message || msg, directRes.requestId, '710012001')
         }

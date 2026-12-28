@@ -711,7 +711,9 @@ function Doubaocard(props) {
       if (!response.ok) throw new Error('取消扫码失败，请重试。')
       if (quotaMounted.current && attempt === loginAttempt.current) setLogin({ phase: 'idle' })
     } catch (error) {
-      if (quotaMounted.current && attempt === loginAttempt.current) setLogin({ phase: 'waiting', message: error.message })
+      if (quotaMounted.current && attempt === loginAttempt.current) {
+        setLogin({ phase: 'error', message: `取消失败：${error.message || error}。可关闭弹出的浏览器窗口后重试。` })
+      }
     }
   }
 

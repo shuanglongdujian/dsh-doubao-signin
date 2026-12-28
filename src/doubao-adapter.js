@@ -150,8 +150,8 @@ export function createDoubaoAdapter(deps) {
     },
 
     /**
-     * 重试策略：延迟字段摊平在顶层；RATE_LIMIT 与 710022004（ACCOUNT_RATE_LIMIT）均不进重试集，
-     * 避免自动重试加深豆包风控（限流交由号池换号或熔断冷却处理）。
+     * 重试策略：延迟字段摊平在顶层；RATE_LIMIT（含 710022004 风控冷却，engineCode 保留原业务码）
+     * 不进重试集，避免自动重试加深豆包风控（限流交由号池换号或熔断冷却处理）。
      * @param {string} _provider - 路由 id。
      * @returns {object} 已解析的重试策略。
      */

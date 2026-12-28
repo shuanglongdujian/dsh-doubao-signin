@@ -17,7 +17,7 @@ import fs from 'node:fs'
 import { spawn } from 'node:child_process'
 import { CdpClient, listTargets } from './checkin.js'
 import { installSystemCaCertificates } from './direct.js'
-import { browserProfileDir, findBrowser, loadCredentials, saveCredentials, sessionReadiness, cookieHeaderOf } from './login.js'
+import { browserProfileDir, findBrowser, killBrowserTree, loadCredentials, saveCredentials, sessionReadiness, cookieHeaderOf } from './login.js'
 
 /** 登录失效的错误码。 */
 export const LOGIN_INVALID = 710012001
@@ -146,7 +146,8 @@ export async function refreshSessionSilently(opts = {}) {
     return { ok: false, message: `静默续期失败: ${error.message}` }
   } finally {
     try { conn?.close() } catch { /* 已断开 */ }
-    try { child.kill() } catch { /* 可能已退出 */ }
+    // 与扫码登录一致：Windows 下按进程树结束，避免残留 Edge/Chrome 锁住 profile。
+    if (child.exitCode === null && child.pid) killBrowserTree(child.pid)
   }
 }
 

@@ -97,8 +97,8 @@ export const DEFAULTS = {
   directFirst: true,
   /** 是否允许在直连失败后拉起/借助豆包桌面客户端 CDP 页面中继（默认 false，避免选豆包模型自动弹出桌面软件）。 */
   allowBridgeFallback: false,
-  /** 每日自动签到（默认关闭；开启后启动延迟 autoCheckinDelayMs 跑一次，今天跑过就跳过）。 */
-  autoCheckin: false,
+  /** 每日自动签到（默认开启，保持 v1.7.4 行为；关闭后在设置页关掉，启动延迟 autoCheckinDelayMs 跑一次，今天跑过就跳过）。 */
+  autoCheckin: true,
   /** 自动签到启动延迟（毫秒）。 */
   autoCheckinDelayMs: 30_000,
   /** 遇到 710010702 且本机未安装豆包桌面版时，是否允许尝试无头 Edge/Chrome 浏览器通道（SamanthaDoubao UA + bdms 签名）。 */
@@ -110,14 +110,8 @@ export const DEFAULTS = {
   /** 暂不在选择器与网关默认暴露「本地（:local）」模式（需开启时在配置里设为 true）。 */
   includeLocalModels: false,
   /** 在模型选择器中隐藏的模型 id（不含 :local 后缀）；设置页「模型」里逐个开关，隐藏后不影响 :local 与云端。 */
-  hiddenModels: [
-    'doubao-auto', 'doubao-2.1-lite', 'doubao-2.1-pro',
-    'deepseek-v4.1-flash', 'qwen4-max', 'kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed', 'kimi-k3',
-    'glm-5.3', 'glm-5.3-flash', 'deepseek-v4-pro', 'qwen3.8-max', 'qwen3.8-flash',
-    'doubao-image', 'doubao-video',
-    'muse-image', 'muse-video', 'muse-spark', 'muse-spark-1.3-contributor', 'muse-spark-1.3',
-    'muse-wonder-1.0', 'muse-ember-1.0', 'gpt-image',
-  ],
+  // 默认不隐藏任何模型（保持 v1.7.4 兼容，避免升级后已有会话选中模型被隐藏而报 model-unavailable）。
+  hiddenModels: [],
   /**
    * 无痕对话模式（默认 true，账号不留对话记录）：
    * - 对话面模型走 `/samantha/chat/completion` (`memory_type=2`)，服务端不建档；
@@ -740,6 +734,8 @@ export async function apply(ctx, rawConfig = {}) {
   let gatewayBoundPort = 0
   let gatewayFingerprint = ''
   let gatewayActiveKey = ''
+  let gatewayRetryAt = 0
+  let sharedLogin = null
   const gatewayTokenFile = path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'doubao-signin', 'gateway-local-token')
   const resolveGatewayKey = () => {
     const explicit = String(process.env.DOUBAO_GATEWAY_KEY ?? config.openaiGatewayKey ?? '').trim()
@@ -784,12 +780,12 @@ export async function apply(ctx, rawConfig = {}) {
       port,
       key,
       modelIds: Array.isArray(config.openaiGatewayModelIds) ? config.openaiGatewayModelIds : [],
-      hiddenModels: Array.isArray(config.hiddenModels) ? config.hiddenModels : [],
       includeWorkModels: config.includeWorkModels !== false,
       includeLocalModels: config.includeLocalModels !== false,
       timeoutMs: config.timeoutMs,
     })
     if (nextFp === gatewayFingerprint) return
+    if (gatewayRetryAt && Date.now() < gatewayRetryAt) return
     closeGatewayServer()
     gatewayFingerprint = nextFp
     if (!enabled) return
@@ -808,11 +804,15 @@ export async function apply(ctx, rawConfig = {}) {
         key,
         requireKey: Boolean(key),
         modelIds: config.openaiGatewayModelIds,
-        hiddenModels: config.hiddenModels,
         includeWorkModels: config.includeWorkModels !== false,
         includeLocalModels: config.includeLocalModels !== false,
         timeoutMs: config.timeoutMs,
         hubActions: {
+          startLogin: opts => sharedLogin
+            ? sharedLogin.start(opts ?? {})
+            : { ok: false, phase: 'unsupported', message: '扫码登录尚未就绪，请稍后重试。' },
+          pollLogin: () => sharedLogin ? sharedLogin.poll() : { phase: 'idle', message: '' },
+          cancelLogin: () => { sharedLogin?.cancel(); return { ok: true, phase: 'idle' } },
           readQuota: sig => readQuota(sig),
           readDoctor: () => runDoctor({
             cookieSource,
@@ -859,12 +859,19 @@ export async function apply(ctx, rawConfig = {}) {
       return
     }
     server.on('error', error => {
+      if (gatewayServer !== server) return
       gatewayListening = false
+      gatewayBoundPort = 0
+      gatewayServer = null
+      // 监听失败（如 EADDRINUSE）后清空指纹并退避重试，避免网关永久停摆到下次改配置。
+      gatewayFingerprint = ''
+      gatewayRetryAt = Date.now() + 5000
       log('反代网关监听失败：' + (error.code ?? error.name))
     })
     server.listen(port, '127.0.0.1', () => {
       if (gatewayServer !== server) return
       gatewayListening = true
+      gatewayRetryAt = 0
       const addr = server.address()
       gatewayBoundPort = typeof addr === 'object' && addr ? addr.port : port
       log(`豆包反代网关已启动：OpenAI http://127.0.0.1:${gatewayBoundPort}/v1 | Anthropic http://127.0.0.1:${gatewayBoundPort}${key ? '' : '（仅本机回环免密）'}`)
@@ -1734,6 +1741,7 @@ export async function apply(ctx, rawConfig = {}) {
         }
       },
     })
+    sharedLogin = login
     const verification = createLoginSession({
       purpose: 'verify',
       login: async opts => {
@@ -1762,7 +1770,11 @@ export async function apply(ctx, rawConfig = {}) {
         activityLog.record({ action: 'verify', status: result.ok ? 'ok' : 'warn', summary: result.message })
       },
     })
-    scoped.effect?.(() => () => { login.cancel(); verification.cancel() })
+    scoped.effect?.(() => () => {
+      login.cancel()
+      verification.cancel()
+      if (sharedLogin === login) sharedLogin = null
+    })
 
     registerQuotaRoute(scoped, {
       webServer: server,
@@ -2348,15 +2360,17 @@ export async function apply(ctx, rawConfig = {}) {
   }
 
   // —— 每日自动签到（隐身无头浏览器免客户端优先，多账号错峰，遇 710010702/里程碑待补领自动退避重试，插件卸载自动清理定时器）——
-  if (config.autoCheckin !== false) {
+  {
     let activeCheckinTimer = null
     let disposed = false
+    let enabledSeen = config.autoCheckin !== false
     const scheduleAutoCheckin = delayMs => {
       if (disposed) return
+      if (config.autoCheckin === false) return
       if (activeCheckinTimer) clearTimeout(activeCheckinTimer)
       activeCheckinTimer = setTimeout(() => {
         activeCheckinTimer = null
-        if (disposed) return
+        if (disposed || config.autoCheckin === false) return
         runAutoCheckin({
           delayMs: 0,
           log: m => log('自动签到: ' + m),
@@ -2414,7 +2428,7 @@ export async function apply(ctx, rawConfig = {}) {
               webhookUrl: config.notifyWebhookUrl,
             }).catch(() => {})
           }
-          if (!disposed && outcome?.nextRetryAt && outcome.nextRetryAt > Date.now()) {
+          if (!disposed && config.autoCheckin !== false && outcome?.nextRetryAt && outcome.nextRetryAt > Date.now()) {
             const waitMs = Math.min(Math.max(outcome.nextRetryAt - Date.now(), 60_000), 6 * 3600_000)
             scheduleAutoCheckin(waitMs)
           }
@@ -2422,11 +2436,26 @@ export async function apply(ctx, rawConfig = {}) {
       }, delayMs)
       activeCheckinTimer.unref?.()
     }
+    // 宿主对 volatile 配置热更新不会重跑 apply；轮询开关变化，让设置页的 autoCheckin 开关无需重启即可生效。
+    const watchAutoCheckinToggle = () => {
+      if (disposed) return
+      const enabledNow = config.autoCheckin !== false
+      if (enabledNow === enabledSeen) return
+      enabledSeen = enabledNow
+      if (activeCheckinTimer) {
+        clearTimeout(activeCheckinTimer)
+        activeCheckinTimer = null
+      }
+      if (enabledNow) scheduleAutoCheckin(Math.min(config.autoCheckinDelayMs ?? 30_000, 2000))
+    }
     if (typeof ctx.effect === 'function') {
       ctx.effect(() => {
-        scheduleAutoCheckin(config.autoCheckinDelayMs ?? 30_000)
+        if (enabledSeen) scheduleAutoCheckin(config.autoCheckinDelayMs ?? 30_000)
+        const toggleWatcher = setInterval(watchAutoCheckinToggle, 1500)
+        toggleWatcher.unref?.()
         return () => {
           disposed = true
+          clearInterval(toggleWatcher)
           if (activeCheckinTimer) {
             clearTimeout(activeCheckinTimer)
             activeCheckinTimer = null
@@ -2434,7 +2463,7 @@ export async function apply(ctx, rawConfig = {}) {
         }
       }, 'doubao: auto-checkin scheduler')
     } else {
-      scheduleAutoCheckin(config.autoCheckinDelayMs ?? 30_000)
+      if (enabledSeen) scheduleAutoCheckin(config.autoCheckinDelayMs ?? 30_000)
     }
   }
 }
