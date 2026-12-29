@@ -112,11 +112,14 @@ const IMAGE_KEY_ORDER = [
   'ori',
   'original',
   'raw',
+  'full_size_url',
   'url',
   'src',
+  'uri',
   'image_preview',
   'preview',
   'image_thumb',
+  'thumb_url',
   'thumb',
 ]
 
@@ -164,6 +167,13 @@ const FILE_KEY_ORDER = [
  */
 export function decodeMediaUrl(value) {
   if (!value) return ''
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const url = decodeMediaUrl(item)
+      if (url) return url
+    }
+    return ''
+  }
   if (typeof value === 'object') {
     return decodeMediaUrl(
       value.main_url ?? value.url ?? value.backup_url ?? value.play_url ?? value.download_url ?? value.src,
@@ -252,7 +262,7 @@ export function imageUrlQualityScore(url) {
   if (!lower) return 0
   if (lower.includes('wm0.png')) return 4
   if (lower.includes('wm0')) return 3
-  if (lower.includes('lwm')) return 1
+  if (lower.includes('lwm') || lower.includes('watermark') || lower.includes('downsize')) return 1
   return 2
 }
 
@@ -587,6 +597,15 @@ export function extractMediaFromObject(root, state) {
       }
     }
 
+    // 新版（2026-12）结构：content_block 10084 的 content JSON 里是
+    // {"media":[{"creation":{"id":"...","image":{...}}}]}；图片字段同样可能出现在单数 creation 对象里。
+    const singleCreation = maybeParseJson(parsed.creation ?? parsed.creationInfo)
+    if (singleCreation && typeof singleCreation === 'object') {
+      const res = extractFromCreationEntry(singleCreation)
+      if (res.pending) pending = true
+      for (const item of res.items) recordItem(item)
+    }
+
     for (const key of ['video_block', 'videoBlock', 'video', 'video_model', 'play_info']) {
       if (parsed[key] != null) {
         const sub = maybeParseJson(parsed[key])
@@ -669,7 +688,12 @@ export function extractMediaFromObject(root, state) {
       if (img) recordItem(img)
     }
 
-    for (const childKey of ['content', 'patch_value', 'patchValue', 'media_block', 'mediaBlock', 'media', 'output', 'result', 'data']) {
+    for (const childKey of [
+      'content', 'patch_value', 'patchValue', 'media_block', 'mediaBlock', 'media',
+      // rich_media_layout_block 是新版最终交付块（10084，含 image_ori_raw 无水印原图）；
+      // gen_image_block 只是 10010 的带水印预览，不单独提取，避免先输出一张带水印图再输出原图。
+      'rich_media_layout_block', 'richMediaLayoutBlock', 'output', 'result', 'data',
+    ]) {
       if (parsed[childKey] != null) walk(parsed[childKey], depth + 1)
     }
     if (Array.isArray(parsed.content_block)) walk(parsed.content_block, depth + 1)

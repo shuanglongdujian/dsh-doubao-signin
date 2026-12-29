@@ -2,6 +2,13 @@
 
 All notable changes to `dsh-doubao-signin` are documented in this file.
 
+## [1.7.7] - 2026-12-29
+
+### Fixed
+- Parse Doubao's 2026-12 media blocks: SSE `patch_op` → `content_block[block_type=10084].content.rich_media_layout_block.media[].creation.image` (and message-list 10084 `content` JSON string `{"media":[{"creation":...}]}`), plus `block_type=10010` `images[].full_size_url` arrays. Previously only the old `creation_block.creations[]` shape was recognized, so real image/video responses always reported `媒体=0` even though the SSE carried `rc_gen_image` URLs and the image was actually generated.
+- Skip the watermarked preview wrapper `gen_image_block` (block 10010) in streaming SSE, emitting only the single watermark-free original from block 10084 (`image_ori_raw`); message-list dedupe still prefers the highest-quality URL.
+- Regression coverage for the real 10084/10010 block shapes and wrapped SSE frames (full suite now 566 tests).
+
 ## [1.7.6] - 2026-12-29
 
 ### Fixed
