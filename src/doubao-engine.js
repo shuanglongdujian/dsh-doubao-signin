@@ -37,6 +37,7 @@ import {
   formatMediaMarkdown,
   imageUrlQualityScore,
   isCreationClarifyingNotice,
+  isCreationCompletedNotice,
   isGeneratingMediaNotice,
   isMediaCreationPrompt,
   isVideoCreationPrompt,
@@ -1614,7 +1615,10 @@ export function createDoubaoEngine(deps) {
       const hasVideo = emittedMedia.some(m => m.kind === 'video')
       const shouldPollMessages = !isLocalMode && Boolean(capturedCid) && !hasVideo && !stillAwaitingConfirm && (
         pendingMedia
-        || (!emittedMedia.length && isGeneratingMediaNotice(effectiveNoticeText))
+        || (!emittedMedia.length && (
+          isGeneratingMediaNotice(effectiveNoticeText)
+          || (Boolean(prepared.effectiveSkill) && isCreationCompletedNotice(effectiveNoticeText))
+        ))
       )
 
       if (shouldPollMessages) {

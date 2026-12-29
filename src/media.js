@@ -891,6 +891,22 @@ export function isCreationClarifyingNotice(text) {
   return /(?:视频生成参数确认|确认后我再开始生成|请先确认(?:以下)?参数|回复.?确认.?后.{0,8}开始生成)/.test(s)
 }
 
+/**
+ * 判断模型首轮文本回复是否已经声称「媒体已生成完成」。
+ * 豆包生图/生视频是异步任务：SSE 首轮往往只回文字（"已生成……"），
+ * 真正的图片/视频稍后才出现在会话消息列表里 —— 需要据此触发轮询补抓。
+ * @param {string} text - 首轮累计回复文本。
+ * @returns {boolean} 是否为生成完成话术。
+ */
+export function isCreationCompletedNotice(text) {
+  const s = String(text ?? '')
+  if (!s || isCreationClarifyingNotice(s)) return false
+  return (
+    /已(?:经)?(?:为你|帮你)?(?:成功)?(?:生成|制作|创作|绘制|画)(?:好|完|成)?/
+    || /生成(?:完成|好了|成功)|(?:已)?画(?:好|完)了|(?:image|picture|photo|video)\s+(?:is\s+)?(?:ready|generated|done)/i
+  ).test(s)
+}
+
 /** 支持本地预览与 Range 流播放的媒体扩展名分类表。 */
 export const MEDIA_KIND_BY_EXT = {
   '.png': 'image',
