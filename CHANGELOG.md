@@ -2,6 +2,12 @@
 
 All notable changes to `dsh-doubao-signin` are documented in this file.
 
+## [1.7.6] - 2026-12-29
+
+### Fixed
+- Doubao image/video generation is async upstream: the SSE first round often only returns the completion claim text ("已生成……") and the real image/video appears later in the conversation. When no media was emitted and the reply reads as a creation-completion claim (or a pending/notice), the engine now polls the conversation message list (up to 180s images / 600s videos) and streams the finished media into the chat. Previously the poll never triggered for completion-claim replies, the ephemeral conversation was deleted ~250ms later, and generated media was silently lost.
+- Polling trigger is limited to `doubao-image` / `doubao-video` skills (and explicit skill options), so ordinary chat models that merely say "已生成" are unaffected; clarifying replies ("你想生成什么内容……") never poll.
+
 ## [1.7.5] - 2026-12-28
 
 ### Added
